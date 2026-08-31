@@ -64,7 +64,7 @@
 >    를 여러 스레드에서 동시 호출하는 것 자체가 안전하지 않다 (파손은 타이밍 의존 — 통과 ≠ 안전).
 > 9. (§14) 확장 로더는 pthread 부트스트랩 **이후**에 붙는다 (그 전엔 child SP 초기값이 전부 동일).
 >
-> **함정 4종 (각 § 상세 — 전부 근원 수술 완료):**
+> **함정 6종 (각 § 상세 — 1~4 근원 수술 완료, 5~6 은 §14 트랙에서 해소 예정):**
 > - 함정 1 (§7): chicory-wasi fd table thread-unsafe → 공유 WASI 1 + synchronized/RW-락.
 > - 함정 2 (§8): 단일 워드 양방향 futex 신호 = wakeup 도둑질 → (현재는 모델 자체가 소멸).
 > - 함정 3 (§9.1): ByteBufferMemory 벌크의 position 레이스 → StatelessBulkMemory (Chicory 이슈 후보).
@@ -72,9 +72,11 @@
 > - 함정 5 (§14, **미해소**): endive `call_indirect` 가 함수 타입을 **타입 인덱스 숫자로** 비교 →
 >   모듈 경계를 못 넘는다 (같은 시그니처가 main type[1] / 확장 type[5]). dylink 의 진짜 블로커.
 >   채택 경로 = 로더가 확장 타입 섹션을 main 기준으로 리맵 (endive 무수정).
+> - 함정 6 (§14): data 세그먼트가 **매 인스턴스화마다 재적용** → child 당 1 인스턴스(불변식 8)와
+>   맞물려 확장의 정적 상태를 새 워커가 리셋. 로더는 2번째 이후 child 에 **data 제거 변종**을 쓴다.
 >
-> **검증 그물:** :modules:sqlite **65** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
-> dylink 스파이크 8 포함) + :modules:sqlite-jdbc **464**
+> **검증 그물:** :modules:sqlite **66** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
+> dylink 스파이크 9 포함) + :modules:sqlite-jdbc **464**
 > (스킵 23 = 업스트림 자체 + 저널 시맨틱 2 — 상시 WAL 에선 우리가 정답). JDBC 코퍼스 = xerial 무수정.
 > 빌드: `WASI_SDK=… ./wasm-lib/build.sh` → out/*.wasm 을 chicory-aot/ 복사 → gradle 이 AOT 재생성.
 >
@@ -98,9 +100,9 @@
 > ③ Chicory 업스트림 이슈 (함정 3) ④ sqlite4j 업스트림 기여 (THREADSAFE=1 반증 + 함정 4 — 그들도
 > lib.malloc+FREEONCLOSE 패턴) ⑤ SqliteWal 빌림 API 공개 / mainLock 도메인 재검토.
 > **⑥ dylink 확장 로더 (§14, 진행 중 — 현 최우선)**: 타당성 실증 완료(end-to-end 그린) + `--growable-table`
-> 재빌드 반영 ✓. 남은 순서 = ⓐ 타입 섹션 리맵 리라이터(함정 5 해소, endive 무수정) + 공유메모리 import
-> 바이트 패치 → ⓑ data 세그먼트 재적용 여부 확인 → ⓒ child 팬아웃을 §9 spawn 경로에 배선 →
-> ⓓ sqlite-vec 실물. endive 업스트림 이슈(함정 5)는 별건으로 제기하되 **의존하지 않는다.**
+> 재빌드 반영 ✓. data 세그먼트 재적용 확인 **완료 ✓**(함정 6). 남은 순서 = ⓐ wasm 리라이터
+> (타입 섹션 리맵 = 함정 5 해소 + 공유메모리 import 바이트 패치 + data 섹션 제거 변종 = 함정 6 해소
+> — 셋이 같은 도구) → ⓑ child 팬아웃을 §9 spawn 경로에 배선 → ⓒ sqlite-vec 실물. endive 업스트림 이슈(함정 5)는 별건으로 제기하되 **의존하지 않는다.**
 > 참고: os_jvm/helpers 를 dylink 로 빼는 것은 **이 트랙의 payload 가 아니다** — VFS 는 핫패스이고,
 > 그쪽 목표(순정·경계 위생)는 "C 글루 제거 → Kotlin VFS/콜백"이 더 직접적이다 (별도 검토 대상).
 >
@@ -1027,11 +1029,19 @@ wasm 명세상 funcref 호출의 타입 일치는 구조적이어야 하므로 �
 - **공유메모리 import 패치 필요**: `-fPIC -shared` 산출물의 `env.memory` 는 non-shared `[1,max]` 로 나와
   endive 가 거부한다(`incompatible import type ... host shared: true`). shared + main 과 같은 limits 로
   고쳐야 한다. wat 왕복으로 통과 확인했으나 **왕복은 `dylink.0` 를 날린다** — 실제로는 바이트 패치.
-- **미확인(다음 확인 1순위)**: child 마다 인스턴스를 만들 때 **data 세그먼트가 매번 재적용**되는지.
-  그렇다면 새 워커가 붙을 때마다 확장의 정적 상태가 초기화된다 → 로더가 첫 인스턴스만 적용하도록
-  data 세그먼트를 제거한 모듈 변종을 따로 써야 한다.
+- **함정 6 (확인됨)**: **data 세그먼트는 매 인스턴스화마다 재적용된다.** 불변식 8(확장 인스턴스는
+  child 당 1개)의 직접적 대가 — 워커가 지연 생성되는 우리 구조에서는 **이미 돌고 있는 확장의 정적
+  상태를 새 워커가 붙는 순간 날린다**(조용한 데이터 손실). 실측: 초기값 42 → 99 로 변경 → 두 번째
+  인스턴스화 후 다시 42.
+  → **로더 요구사항**: 첫 인스턴스만 원본 모듈로 로드(+`__wasm_apply_data_relocs`)하고, 이후 child
+  인스턴스는 **data 섹션을 제거한 모듈 변종**으로 만든다. base 가 전 인스턴스 동일이라 재적용 없이도
+  메모리 내용은 이미 올바르다. 대안인 "인스턴스화 전후 데이터 영역 저장/복원"은 다른 워커가 동시에
+  도는 공유 메모리에서 경합이라 **기각**. (`data 세그먼트는 인스턴스마다 재적용된다` 가 회귀 감시)
+  참고: shared 메모리 모듈이면 LLD 가 `__wasm_init_memory`(once-only data init) 를 start 로 달지만,
+  우리는 `withStart(false)` 이고 endive 가 active data 세그먼트를 자체 적용하므로 그 경로는 안 탄다.
 - 스파이크 자산 `src/test/resources/`: `probe.wasm` = 손으로 쓴 wat(PIC side module 흉내).
   `ext_stack.wasm` / `ext_aligned.wasm` = wasi-sdk 33 `-fPIC -shared` 산출물을 **wat 왕복으로
   공유메모리 import 패치**한 것(그래서 `dylink.0` 가 없다 — 값은 원본에서 읽어 테스트에 하드코딩:
   mem_size=12, table_size=1). `ext_aligned` 는 거기서 타입 순서까지 main 에 맞춘 변종(함정 5 우회).
+  `probe_data.wasm` = 초기값 42 짜리 data 세그먼트만 가진 최소 모듈(함정 6 재현용).
   로더를 제대로 만들 땐 왕복 대신 바이트 패치라 `dylink.0` 가 보존된다.

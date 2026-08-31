@@ -391,6 +391,61 @@ class DylinkProbeSpikeTest {
         }
     }
 
+    /**
+     * **불변식 8 의 대가 (확인됨 — 함정 6)**: 확장 인스턴스를 child 마다 만들면
+     * **data 세그먼트가 매 인스턴스화마다 재적용되어 확장의 정적 상태를 초기값으로 되돌린다.**
+     *
+     * 워커가 지연 생성되는 우리 구조에서는 조용한 데이터 손실이다 — 이미 돌고 있는 확장의 상태를
+     * 새 워커가 붙는 순간 날린다. probe_data.wasm 은 초기값 42 를 갖고, 99 로 바꾼 뒤 두 번째
+     * 인스턴스를 만들면 42 로 되돌아온다 (실측).
+     *
+     * → **로더 요구사항**: 첫 인스턴스만 원본 모듈로 로드(+`__wasm_apply_data_relocs`)하고,
+     *   이후 child 인스턴스는 **data 섹션을 제거한 모듈 변종**으로 만들어야 한다. base 가 모든
+     *   인스턴스에서 동일하므로 재적용 없이도 메모리 내용은 이미 올바르다.
+     *   (대안인 "인스턴스화 전후로 데이터 영역 저장/복원"은 다른 워커가 동시에 도는 공유
+     *    메모리에서 경합이라 기각.)
+     *
+     * 이 테스트는 endive 의 현 동작을 못박는 회귀 가드다 — 동작이 바뀌면 로더 요구사항도 바뀐다.
+     */
+    @Test
+    fun `data 세그먼트는 인스턴스마다 재적용된다`() {
+        JvmVfsRuntime().use { rt ->
+            val mem = rt.main.memory()
+            val mod = javaClass.getResourceAsStream("/probe_data.wasm").use { Parser.parse(it) }
+            val base = rt.exports.malloc(16)
+
+            fun load() = Instance.builder(mod)
+                .withImportValues(
+                    ImportValues.builder()
+                        .addMemory(ImportMemory("env", "memory", mem))
+                        .addGlobal(
+                            ImportGlobal(
+                                "env", "__memory_base",
+                                GlobalInstance.builder().valueLow(base.toLong())
+                                    .valType(ValType.I32).mutabilityType(MutabilityType.Const).build()
+                            )
+                        )
+                        .build()
+                )
+                .withStart(false).build()
+
+            val first = load()
+            assertEquals(42L, first.export("read").apply()[0], "초기 data 세그먼트 적용")
+
+            first.export("write").apply(99L)
+            assertEquals(99L, mem.readI32(base), "공유 메모리에 99 기록됨")
+
+            val second = load()                       // ← child 2 를 흉내: 같은 base 로 두 번째 인스턴스
+            val after = mem.readI32(base)
+            println("[spike] 두 번째 인스턴스화 후 값 = $after (42=재적용/상태 리셋, 99=보존)")
+            assertEquals(
+                42L, after,
+                "재적용이 사라졌다면 로더의 'data 제거 변종' 요구사항도 함께 재검토할 것",
+            )
+            assertEquals(42L, second.export("read").apply()[0])
+        }
+    }
+
     /** side module 의 `env.<sqlite3_*>` import 를 main 의 같은 이름 export 로 잇는다 (로더가 할 일). */
     private fun mainFunctionImports(rt: JvmVfsRuntime, mod: run.endive.wasm.WasmModule): Array<ImportFunction> =
         mod.importSection().stream().toList()
