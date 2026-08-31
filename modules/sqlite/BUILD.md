@@ -3,7 +3,7 @@
 순수 JVM에서 동작하는 전체 기능 SQLite. 네이티브 코드/JNI 없음.
 파이프라인: **SQLite(C) → wasm32-wasi(.wasm) → Chicory AOT(JVM 바이트코드) → Kotlin C API 래퍼**
 
-> **상태 스냅샷 — 2026-06-12 통합 (이어서 작업 시 이 블록 → 필요 시 § 상세 순으로 읽을 것)**
+> **상태 스냅샷 — 2026-08-31 갱신 (2026-06-12 통합 + §14 dylink 트랙; 이어서 작업 시 이 블록 → 필요 시 § 상세 순)**
 >
 > **한 줄 요약**: 단일 JVM 프로세스 안에서, 검증된 메모리 모델 위에, WAL 이론 그대로의 동시성을 내는
 > 순수 JVM SQLite — xerial 호환 JDBC 드라이버까지. 모듈 2개: `modules/sqlite`(코어, Kotlin) +
@@ -41,7 +41,8 @@
 >      ├ WASI 공유 1 + RW-락 └ vfs imports: JvmVfsLocks + ShmArena(8MB arena)
 > L1   StatelessBulkMemory — 벌크 = 단건 absolute 합성 (함정 3 근원 수술)
 > L0   sqlite3-jvmvfs.wasm = sqlite 3.53(THREADSAFE=1) + os_jvm.c + helpers.c(재링크 2회: pthread_detach
->      keep-alive + 콜백 13종 env import/*Ptr() export) — **--export-all 유지 필수**, wasi-sdk-33, 자기재현 md5
+>      keep-alive + 콜백 13종 env import/*Ptr() export) — **--export-all + --growable-table 유지 필수**
+>      (후자는 dylink 확장 로드용 테이블 증설 여지 — §14), wasi-sdk-33, 자기재현 md5
 > ```
 >
 > **동시성 (전부 실측 검증):** WAL 이론 그대로 — reader N 동시 + writer 1 상호 불간섭, JVM 레벨 락 0개
@@ -58,15 +59,22 @@
 >    버퍼 = sqlite3_free. libc free/malloc 과 섞으면 힙 메타데이터 오염 → "보유자 없는 락" 지연 발화.
 > 5. 콜백 디스패치 키 = user_data (스레드 무관 — sorter VT 콜레이션). 콜백 안에서 자기 워커 락/큐 재진입 금지.
 > 6. main 인스턴스 export 동시 호출 금지 — mainLock (spawn/interrupt 만 잔존).
-> 7. wasm 재빌드 시 --export-all + 동일 링크 플래그 (§2 build.sh 에 코드화).
+> 7. wasm 재빌드 시 --export-all + --growable-table + 동일 링크 플래그 (§2 build.sh 에 코드화).
+> 8. (§14) dylink 확장 인스턴스는 **child 당 1개 + 그 child 의 __stack_pointer 바인딩**. 단일 Instance
+>    를 여러 스레드에서 동시 호출하는 것 자체가 안전하지 않다 (파손은 타이밍 의존 — 통과 ≠ 안전).
+> 9. (§14) 확장 로더는 pthread 부트스트랩 **이후**에 붙는다 (그 전엔 child SP 초기값이 전부 동일).
 >
 > **함정 4종 (각 § 상세 — 전부 근원 수술 완료):**
 > - 함정 1 (§7): chicory-wasi fd table thread-unsafe → 공유 WASI 1 + synchronized/RW-락.
 > - 함정 2 (§8): 단일 워드 양방향 futex 신호 = wakeup 도둑질 → (현재는 모델 자체가 소멸).
 > - 함정 3 (§9.1): ByteBufferMemory 벌크의 position 레이스 → StatelessBulkMemory (Chicory 이슈 후보).
 > - 함정 4 (§11.3): libc/sqlite malloc 혼합 → 힙 오염 (진단법: jcmd VT 덤프 + wasm-objdump 함수명 역해석).
+> - 함정 5 (§14, **미해소**): endive `call_indirect` 가 함수 타입을 **타입 인덱스 숫자로** 비교 →
+>   모듈 경계를 못 넘는다 (같은 시그니처가 main type[1] / 확장 type[5]). dylink 의 진짜 블로커.
+>   채택 경로 = 로더가 확장 타입 섹션을 main 기준으로 리맵 (endive 무수정).
 >
-> **검증 그물:** :modules:sqlite 56 (활성 50: 크래시 복구 4종 포함 + 스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2) + :modules:sqlite-jdbc **437**
+> **검증 그물:** :modules:sqlite **65** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
+> dylink 스파이크 8 포함) + :modules:sqlite-jdbc **464**
 > (스킵 23 = 업스트림 자체 + 저널 시맨틱 2 — 상시 WAL 에선 우리가 정답). JDBC 코퍼스 = xerial 무수정.
 > 빌드: `WASI_SDK=… ./wasm-lib/build.sh` → out/*.wasm 을 chicory-aot/ 복사 → gradle 이 AOT 재생성.
 >
@@ -89,8 +97,14 @@
 > 테스트 **완료 ✓**(§13 — wal-index 재구성/찢어진 프레임/stale 락/진짜 kill-9 4종). 다음 리드 =
 > ③ Chicory 업스트림 이슈 (함정 3) ④ sqlite4j 업스트림 기여 (THREADSAFE=1 반증 + 함정 4 — 그들도
 > lib.malloc+FREEONCLOSE 패턴) ⑤ SqliteWal 빌림 API 공개 / mainLock 도메인 재검토.
+> **⑥ dylink 확장 로더 (§14, 진행 중 — 현 최우선)**: 타당성 실증 완료(end-to-end 그린) + `--growable-table`
+> 재빌드 반영 ✓. 남은 순서 = ⓐ 타입 섹션 리맵 리라이터(함정 5 해소, endive 무수정) + 공유메모리 import
+> 바이트 패치 → ⓑ data 세그먼트 재적용 여부 확인 → ⓒ child 팬아웃을 §9 spawn 경로에 배선 →
+> ⓓ sqlite-vec 실물. endive 업스트림 이슈(함정 5)는 별건으로 제기하되 **의존하지 않는다.**
+> 참고: os_jvm/helpers 를 dylink 로 빼는 것은 **이 트랙의 payload 가 아니다** — VFS 는 핫패스이고,
+> 그쪽 목표(순정·경계 위생)는 "C 글루 제거 → Kotlin VFS/콜백"이 더 직접적이다 (별도 검토 대상).
 >
-> **역사적 § 포인터:** §9 부트스트랩 원리 / §9.1 시간순 증거 로그(클로저→바인딩→ResultSet→detached→
+> **역사적 § 포인터:** §14 dylink 확장 스파이크(최신) / §9 부트스트랩 원리 / §9.1 시간순 증거 로그(클로저→바인딩→ResultSet→detached→
 > ScopedValue) / **§9.2 park-carrier(현행 모델)** / §10 생태계(sqlite4j·redline·ZeroFs) / §11 JDBC 벤더링 /
 > §11.1 코퍼스 이식 / §11.2 콜백 / §11.3 backup·serialize + 함정 4.
 
@@ -932,3 +946,92 @@ static mem0 mutex**(SQLITE_MUTEX_STATIC_MEM)를 잡아 메모리 통계(used/hig
 OverlappingFileLockException 으로 잡혀 in-JVM 재오픈 불가 — 진짜 "프로세스 사망"은 파일 스냅샷/자식
 프로세스로만 충실히 모사된다(그래서 위 두 경로로 분리). 체크포인트-중-크래시는 별도 미작성(checkpoint
 는 멱등 — 재오픈이 -wal 전체로 다시 복구하므로 같은 경로로 수렴, 저위험).
+
+## §14. dylink 스파이크 — 런타임 로드형 sqlite 확장 (2026-08-31)
+
+**질문**: sqlite-vec 같은 서드파티 확장을 **빌드타임 고정이 아니라 런타임에** 끼울 수 있는가?
+(동기: 업스트림 순정 유지 + 교체 가능한 확장점 + 모듈 경계 위생 — 빌드 속도가 아님)
+**답**: 가능. `SELECT length(vecish('abc'))` = 128 로 end-to-end 실증 — 런타임에 로드한 별도 wasm 안의
+C 함수를 sqlite 가 공유 테이블 `call_indirect` 로 호출했다. (`DylinkProbeSpikeTest`, 8 테스트)
+
+### 빌드 레시피 (확장 쪽)
+
+```bash
+# 확장은 non-threads 로 빌드한다. threads 는 불가:
+#   wasm32-wasi-threads 의 libc.a(__init_tls.c.obj) 가 PIC 이 아니라 링크 실패
+#   ("relocation R_WASM_MEMORY_ADDR_SLEB ... recompile with -fPIC")
+# 확장 자체는 스레드를 안 쓰므로 무해 — 산출물에 정의된 global 이 0개(TLS 없음)임을 확인.
+clang --target=wasm32-wasip1 -O2 -fPIC -shared \
+      -Wl,--unresolved-symbols=import-dynamic -o ext.wasm ext.c -I<amalg>
+```
+
+산출물 구조 (실측, wasi-sdk 33):
+- `dylink.0` (mem_size / mem_p2align / table_size / table_p2align / needed=[libc.so])
+- import: `env.memory`, `env.__indirect_function_table`, `env.__stack_pointer`(스택 쓰는 코드가 있을 때만),
+  `env.__memory_base`, `env.__table_base`, 그리고 **`env.<sqlite3_*>` 함수 import** — main 이
+  `--export-all` 로 전부 export 하므로 그대로 연결된다 (`__wasi_init_tp` 포함).
+- **GOT.mem / GOT.func 이 아예 없다.** 함수 포인터는 elem 세그먼트(offset=`__table_base`), 정적 데이터는
+  data 세그먼트(offset=`__memory_base`)로 나오고 **endive 가 인스턴스화 때 알아서 적용**한다.
+  → 로더가 GOT 해소 로직을 짤 필요가 없다 (당초 예상보다 훨씬 작음).
+
+### 로더 6단계
+
+① `dylink.0` 파싱 → ② `malloc(mem_size)` = `__memory_base` → ③ 테이블 `grow(table_size)` = `__table_base`
+→ ④ base 2개 주입 + SP 바인딩 → ⑤ `env.<sqlite3_*>` import 를 main export 로 연결
+→ ⑥ 진입점 호출. 이후 커넥션별 등록은 **`sqlite3_auto_extension`** 이 채널 —
+`OMIT_LOAD_EXTENSION=1` 에서도 쓸 수 있다 (sqlite3.c 의 auto-extension 절이 그 `#endif` **바깥**).
+
+### 빌드 변경 — `--growable-table` (필수)
+
+배포 wasm 의 `__indirect_function_table` 이 `min=max=782` 로 고정이라 확장 함수를 넣을 자리가 없었다.
+`build.sh` 의 jvmvfs 링크에 **`-Wl,--growable-table`** 추가 → `min=782, max=없음`
+(endive `TableLimits` 는 max 없으면 `MAX_TABLE_ENTRIES` 로 잡아 `grow` 허용).
+교체 전 **플래그 없이 재빌드해 기존 바이너리와 md5 완전 일치**를 확인했다(툴체인 동일성).
+회귀: sqlite 65 / sqlite-jdbc 464, 실패 0 (스킵 6 / 23 — 종전과 동일).
+
+### 신규 불변식 (전부 실측 근거)
+
+8. **확장 인스턴스는 워커(child)마다 1개**, 각자 **그 child 의 `__stack_pointer`** 에 묶는다.
+   근거 ⓐ PIC side module 은 자기 스택이 없고 호출자의 SP 를 import 한다 — SP 를 공유하면 스택 오염
+   (20만 회 검사 중 20만 회 오염). ⓑ 그 이전에 **endive `Instance` 하나를 여러 스레드에서 동시 호출하는
+   것 자체가 안전하지 않다** (`InterpreterMachine` 의 `stack`/`callStack` 이 인스턴스 필드 — 20라운드 중
+   20라운드 파손). 주의: ⓑ 는 **타이밍 의존**이라 단발 시도는 조용히 통과할 수 있다(실측) — 통과가
+   안전을 뜻하지 않는다.
+9. **로더는 pthread 부트스트랩(§9) 이후에 붙는다.** 부트스트랩 전 child 는 SP 초기값이 전부 같다
+   (실측 [65536, 65536]) — 인스턴스를 나눠도 SP 를 그 child 것으로 세팅하지 않으면 무의미.
+
+### 함정 5 — endive `call_indirect` 가 모듈 경계를 못 넘는다 (진짜 블로커)
+
+`verifyIndirectCallByTypeIdx` (AOT 의 `Shaded.callIndirect` 도 동일)가 함수 타입을 **타입 인덱스 숫자로**
+비교한다. 인덱스는 모듈마다 자기 타입 섹션 기준이라 교차 모듈에선 의미가 없다.
+
+> 실측: `vecish` 는 `(i32,i32,i32)->nil`. **main 에선 type[1], 확장에선 type[5].** 시그니처는 완전히
+> 같은데 `indirect call type mismatch` 로 트랩. 타입 순서만 손으로 맞춘 `ext_aligned.wasm` 은 통과 —
+> **다른 문제는 하나도 없었다.** (`타입 인덱스가 어긋난 side module 은 교차 호출이 막힌다` 가 회귀 감시)
+
+wasm 명세상 funcref 호출의 타입 일치는 구조적이어야 하므로 이건 endive 쪽 버그다. 다만 **수정을 기다릴
+필요는 없다** — 해소 경로 3종 중 ⓒ 를 택한다:
+
+- ⓐ endive 를 구조적 비교로 고쳐 업스트림 기여. 깨끗하지만 우리 일정이 남에게 묶인다.
+- ⓑ 로더가 `env.sqlite3_create_function` 등 등록 호출을 가로채 main 의 기존 콜백 슬롯으로 치환 +
+  user_data 라우팅 (§11.2 재사용). **기각** — UDF/콜레이션/훅 13종만 커버되고 vtab(`sqlite3_module`
+  ~25 시그니처)은 helpers.c 재링크가 또 필요하다. sqlite-vec 의 `vec0` 가 vtab 이라 정면으로 걸린다.
+- **ⓒ 로더가 확장의 타입 섹션을 main 기준으로 리맵**(채택 후보). main 타입 92개 ++ 확장 고유분으로
+  새 타입 섹션을 만들고 typeidx 참조를 치환 후 재조립. 참조 위치는 import 함수 서술자 / function 섹션 /
+  code 의 `call_indirect` · typeidx 블록타입 넷뿐(실측: 확장 wasm 의 `call_indirect` 0개, LLVM 이
+  typeidx 블록타입을 내는 일도 드묾). **endive 무수정, 업그레이드 내성, 시그니처 종류 무관(vtab OK),
+  helpers.c 재링크 불필요.** 어차피 필요한 아래 리라이터와 같은 도구에 얹힌다.
+
+### 그 밖의 실측 메모
+
+- **공유메모리 import 패치 필요**: `-fPIC -shared` 산출물의 `env.memory` 는 non-shared `[1,max]` 로 나와
+  endive 가 거부한다(`incompatible import type ... host shared: true`). shared + main 과 같은 limits 로
+  고쳐야 한다. wat 왕복으로 통과 확인했으나 **왕복은 `dylink.0` 를 날린다** — 실제로는 바이트 패치.
+- **미확인(다음 확인 1순위)**: child 마다 인스턴스를 만들 때 **data 세그먼트가 매번 재적용**되는지.
+  그렇다면 새 워커가 붙을 때마다 확장의 정적 상태가 초기화된다 → 로더가 첫 인스턴스만 적용하도록
+  data 세그먼트를 제거한 모듈 변종을 따로 써야 한다.
+- 스파이크 자산 `src/test/resources/`: `probe.wasm` = 손으로 쓴 wat(PIC side module 흉내).
+  `ext_stack.wasm` / `ext_aligned.wasm` = wasi-sdk 33 `-fPIC -shared` 산출물을 **wat 왕복으로
+  공유메모리 import 패치**한 것(그래서 `dylink.0` 가 없다 — 값은 원본에서 읽어 테스트에 하드코딩:
+  mem_size=12, table_size=1). `ext_aligned` 는 거기서 타입 순서까지 main 에 맞춘 변종(함정 5 우회).
+  로더를 제대로 만들 땐 왕복 대신 바이트 패치라 `dylink.0` 가 보존된다.

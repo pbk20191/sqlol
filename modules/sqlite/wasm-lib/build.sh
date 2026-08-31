@@ -13,6 +13,8 @@
 #   - --export-all 필수: pthread_create/__indirect_function_table/TLS globals export 가
 #     순수 JVM pthread 부트스트랩(§9)의 기반.
 #   - threads 링크 플래그(공유메모리/initial/max)는 JvmVfsRuntime 의 MemoryLimits 와 짝.
+#   - --growable-table 필수: 없으면 __indirect_function_table 이 min=max 로 고정돼 런타임에
+#     함수 슬롯을 추가할 수 없다 (dylink side module 로드 시 elem 세그먼트 자리가 없음).
 set -euxo pipefail
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
@@ -58,7 +60,7 @@ FEATURES=(
   -I"$AMALG"
 "$CLANG" --target=wasm32-wasi-threads -pthread -mexec-model=reactor \
   -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/os_jvm.o" "$OUT/helpers.o" \
-  -Wl,--shared-memory,--import-memory,--export-all,--allow-undefined,--initial-memory=33554432,--max-memory=2147483648
+  -Wl,--shared-memory,--import-memory,--export-all,--allow-undefined,--growable-table,--initial-memory=33554432,--max-memory=2147483648
 
 ls -la "$OUT"/*.wasm
 echo "다음 단계: out/*.wasm 을 ../chicory-aot/ 로 복사 후 gradle 빌드(AOT 자동 재생성) + 전체 테스트"
