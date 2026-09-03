@@ -75,8 +75,8 @@
 > - 함정 6 (§14): data 세그먼트가 **매 인스턴스화마다 재적용** → child 당 1 인스턴스(불변식 8)와
 >   맞물려 확장의 정적 상태를 새 워커가 리셋. 로더는 2번째 이후 child 에 **data 제거 변종**을 쓴다.
 >
-> **검증 그물:** :modules:sqlite **66** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
-> dylink 스파이크 9 포함) + :modules:sqlite-jdbc **464**
+> **검증 그물:** :modules:sqlite **67** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
+> dylink 스파이크 10 포함) + :modules:sqlite-jdbc **464**
 > (스킵 23 = 업스트림 자체 + 저널 시맨틱 2 — 상시 WAL 에선 우리가 정답). JDBC 코퍼스 = xerial 무수정.
 > 빌드: `WASI_SDK=… ./wasm-lib/build.sh` → out/*.wasm 을 chicory-aot/ 복사 → gradle 이 AOT 재생성.
 >
@@ -86,7 +86,19 @@
 > 단일 워커 INSERT -6%, 동시 GROUP/ORDER 읽기 -4% (작지만 무손실; 지배 비용이 wasm 실행임을 재확인).
 >
 > **기각/보류 (재논의 방지):** unix-excl 대체 기각(WASI 에 파일락 시스콜 없음 — os_jvm 이 그 대체물),
-> poll_oneoff 락 면제 기각(이득 0), WASI p2/p3 보류(스레드 없음 — wasi-threads 는 p1 전용),
+> poll_oneoff 락 면제 기각(이득 0),
+> **CM/WASI p2·p3 보류 (2026-09-03 근거 갱신 — 종전 "스레드 없음"은 부정확했다)**: 컴포넌트 모델의
+> 협력적 스레딩(🧵; wasi-sdk 34 의 `experimental-coop-threads` 사이스루트, Wasmtime
+> `-W component-model-threading`)은 **concurrency 이지 parallelism 이 아니다.** 명세가 명시한다 —
+> *"cooperative threads do not allow a single component instance to increase its internal parallelism"*
+> (component-model `design/mvp/Concurrency.md`). 우리 헤드라인이 **병렬** WAL(reader N 동시 + writer 1)
+> 이라 채택 = 다운그레이드. 게다가 컴포넌트는 linear memory 를 공유하지 않아 sqlite 확장(raw 포인터·
+> 함수 포인터 공유)과 애초에 안 맞는다(§14). **지켜볼 것은 CM threading 이 아니라 core
+> `shared-everything-threads` 제안** — 그게 현재 wasi-threads/p1 + shared memory 의 정통 후계다.
+> 자료: `docs/CoopThreading.md`(wasi-sdk 문서 사본), `roastedroot/endive-cm`(endive 의 CM 지원, 초기
+> 단계 — instantiation phase 05 / WASI p2 phase 06, p3·CM threading 미착수). 부수: 함정 5(교차 모듈
+> `call_indirect`)는 CM 의 core module 합성에서도 터질 문제라 그쪽에 이슈를 제기할 가치가 있다
+> (roastedroot = sqlite4j 조직이므로 §10 ④ 기여 창구와 동일).
 > **chicory-redline 보류 (2026-06-12, §10)**: ⓐ FFM 다운콜은 VT 를 핀 — JEP 491 은 synchronized 만 풀고
 > 네이티브 프레임은 여전히 핀하므로, park-carrier 의 "블로킹 지점에서 언마운트" 전제가 깨져 캐리어
 > 스타베이션 위험 (피하려 워커를 플랫폼 스레드로 빼면 park-carrier→큐 모델 회귀). ⓑ 네이티브 머신코드
@@ -101,8 +113,9 @@
 > lib.malloc+FREEONCLOSE 패턴) ⑤ SqliteWal 빌림 API 공개 / mainLock 도메인 재검토.
 > **⑥ dylink 확장 로더 (§14, 진행 중 — 현 최우선)**: 타당성 실증 완료(end-to-end 그린) + `--growable-table`
 > 재빌드 반영 ✓. data 세그먼트 재적용 확인 **완료 ✓**(함정 6). 남은 순서 = ⓐ wasm 리라이터
-> (타입 섹션 리맵 = 함정 5 해소 + 공유메모리 import 바이트 패치 + data 섹션 제거 변종 = 함정 6 해소
-> — 셋이 같은 도구) → ⓑ child 팬아웃을 §9 spawn 경로에 배선 → ⓒ sqlite-vec 실물. endive 업스트림 이슈(함정 5)는 별건으로 제기하되 **의존하지 않는다.**
+> (타입 섹션 리맵 = 함정 5 해소 + data 섹션 제거 변종 = 함정 6 해소 — 둘이 같은 도구.
+> ~~공유메모리 import 패치~~ 는 확장 툴체인을 sdk 34 threads-PIC 으로 확정하면서 **불필요**)
+> → ⓑ child 팬아웃을 §9 spawn 경로에 배선 → ⓒ sqlite-vec 실물. endive 업스트림 이슈(함정 5)는 별건으로 제기하되 **의존하지 않는다.**
 > 참고: os_jvm/helpers 를 dylink 로 빼는 것은 **이 트랙의 payload 가 아니다** — VFS 는 핫패스이고,
 > 그쪽 목표(순정·경계 위생)는 "C 글루 제거 → Kotlin VFS/콜백"이 더 직접적이다 (별도 검토 대상).
 >
@@ -956,16 +969,40 @@ OverlappingFileLockException 으로 잡혀 in-JVM 재오픈 불가 — 진짜 "�
 **답**: 가능. `SELECT length(vecish('abc'))` = 128 로 end-to-end 실증 — 런타임에 로드한 별도 wasm 안의
 C 함수를 sqlite 가 공유 테이블 `call_indirect` 로 호출했다. (`DylinkProbeSpikeTest`, 8 테스트)
 
-### 빌드 레시피 (확장 쪽)
+### 빌드 레시피 (확장 쪽) — **툴체인 = wasi-sdk 34, main 은 33 유지**
 
 ```bash
-# 확장은 non-threads 로 빌드한다. threads 는 불가:
-#   wasm32-wasi-threads 의 libc.a(__init_tls.c.obj) 가 PIC 이 아니라 링크 실패
-#   ("relocation R_WASM_MEMORY_ADDR_SLEB ... recompile with -fPIC")
-# 확장 자체는 스레드를 안 쓰므로 무해 — 산출물에 정의된 global 이 0개(TLS 없음)임을 확인.
-clang --target=wasm32-wasip1 -O2 -fPIC -shared \
+# 확장 전용 툴체인은 wasi-sdk 34. main(sqlite3-jvmvfs.wasm) 은 33 빌드 그대로 둔다 —
+# 확장과 main 은 env.sqlite3_*/memory/table 로만 만나므로 툴체인이 같을 필요가 없다(실측).
+$SDK34/bin/clang --target=wasm32-wasip1-threads -pthread -O2 -fPIC -shared \
       -Wl,--unresolved-symbols=import-dynamic -o ext.wasm ext.c -I<amalg>
 ```
+
+**왜 34 + threads 인가 (2026-09-03 실측)**:
+
+| | sdk 33 | sdk 34 |
+|---|---|---|
+| `wasip1-threads` + `-fPIC -shared` | ❌ 링크 실패 (`libc.a(__init_tls.c.obj)` 가 PIC 아님) | ✅ 성공 |
+| 산출물의 `env.memory` 선언 | non-shared `[1,max]` → **endive 거부** | **shared `[1,65536]`** |
+| host 메모리(shared 512/32767)에 붙나 | 패치 필요 | ✅ **패치 없이 붙음** |
+| `needed_dynlibs` | `[libc.so]` | **비어 있음** |
+
+마지막 항목이 중요하다: non-threads 산출물이 요구하는 `libc.so`(sdk 34 가 wasip1/p2/p3 용으로 실제
+배포)를 **별도 side module 로 로드하면 같은 메모리 위에 힙이 둘이 된다 — 함정 4 의 최악 형태.**
+확장의 libc 심볼은 반드시 **main 의 export** 로 해소한다. threads 타깃은 `needed` 가 비어 있어
+그 유혹 자체가 없다.
+
+**새 제약**: threads-PIC 산출물은 `__tls_base` 를 **정의된 global(init 0)** 로 갖고 초기화 코드가
+없다(`__wasm_init_tls` export 없음). → **확장은 `thread_local` 을 쓰면 안 된다.** 쓰려면 로더가
+child 마다 TLS 블록을 잡아 `__tls_base` 를 세팅해야 한다. (sqlite-vec 은 안 씀)
+
+**방향성**: sdk 34 가 `libc.so` / `libdl.so` 를 wasip1·p2·p3·coop-threads 전부에 배포하기 시작했다 —
+wasi-libc 가 진짜 동적 링킹을 만드는 중이고, 이 트랙이 업스트림과 같은 방향이라는 신호.
+
+main 자체의 34 업그레이드는 **별개 과제**로 남긴다: clang 22→23 코드젠 + wasi-libc 갱신이 §9
+부트스트랩(musl `struct pthread`, `start_args{stack@0,tls@4,fn@8,arg@12}`)을 건드릴 수 있다 —
+`ARG_SENTINEL` 자가검증이 정확히 그걸 잡는 장치다. `--target=wasm32-wasi-threads` 별칭은 34 에서도
+유효하므로 `build.sh` 는 그대로 쓸 수 있다. (34 도 macOS 는 `xattr -dr com.apple.quarantine` 필요 — §1)
 
 산출물 구조 (실측, wasi-sdk 33):
 - `dylink.0` (mem_size / mem_p2align / table_size / table_p2align / needed=[libc.so])
@@ -1026,9 +1063,9 @@ wasm 명세상 funcref 호출의 타입 일치는 구조적이어야 하므로 �
 
 ### 그 밖의 실측 메모
 
-- **공유메모리 import 패치 필요**: `-fPIC -shared` 산출물의 `env.memory` 는 non-shared `[1,max]` 로 나와
-  endive 가 거부한다(`incompatible import type ... host shared: true`). shared + main 과 같은 limits 로
-  고쳐야 한다. wat 왕복으로 통과 확인했으나 **왕복은 `dylink.0` 를 날린다** — 실제로는 바이트 패치.
+- ~~공유메모리 import 패치 필요~~ → **해소**: 확장 툴체인을 sdk 34 threads-PIC 으로 확정하면 산출물이
+  이미 shared 로 선언한다(위 표). sdk 33 시절 스파이크 자산(`ext_stack`/`ext_aligned`)은 wat 왕복으로
+  패치한 것이고 그 왕복이 `dylink.0` 를 날렸다 — 신규 자산은 그럴 필요가 없다.
 - **함정 6 (확인됨)**: **data 세그먼트는 매 인스턴스화마다 재적용된다.** 불변식 8(확장 인스턴스는
   child 당 1개)의 직접적 대가 — 워커가 지연 생성되는 우리 구조에서는 **이미 돌고 있는 확장의 정적
   상태를 새 워커가 붙는 순간 날린다**(조용한 데이터 손실). 실측: 초기값 42 → 99 로 변경 → 두 번째
@@ -1044,4 +1081,5 @@ wasm 명세상 funcref 호출의 타입 일치는 구조적이어야 하므로 �
   공유메모리 import 패치**한 것(그래서 `dylink.0` 가 없다 — 값은 원본에서 읽어 테스트에 하드코딩:
   mem_size=12, table_size=1). `ext_aligned` 는 거기서 타입 순서까지 main 에 맞춘 변종(함정 5 우회).
   `probe_data.wasm` = 초기값 42 짜리 data 세그먼트만 가진 최소 모듈(함정 6 재현용).
+  `ext_thr34.wasm` = **wasi-sdk 34 threads-PIC 산출물**(무패치) — 교차 SDK 호환 회귀 감시용.
   로더를 제대로 만들 땐 왕복 대신 바이트 패치라 `dylink.0` 가 보존된다.

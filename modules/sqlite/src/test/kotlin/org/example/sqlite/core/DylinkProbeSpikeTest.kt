@@ -446,6 +446,50 @@ class DylinkProbeSpikeTest {
         }
     }
 
+    /**
+     * **확장 툴체인 계약**: 확장은 **wasi-sdk 34 의 `wasm32-wasip1-threads -fPIC -shared`** 로 빌드한다.
+     *
+     * 이 조합의 산출물은 `env.memory` 를 이미 **shared `[1, 65536]`** 로 선언하므로, host 메모리
+     * (shared `initial=512, max=32767`)에 **패치 없이** 붙는다. 대비: sdk 33 은 threads+PIC 링크
+     * 자체가 실패했고(sysroot libc 가 PIC 아님), non-threads 산출물은 memory 를 non-shared 로
+     * 선언해 endive 가 거부했다(`incompatible import type ... host shared: true`).
+     *
+     * main 은 sdk 33 빌드 그대로다 — 확장과 main 은 `env.sqlite3_*`/memory/table 로만 만나므로
+     * 툴체인이 같을 필요가 없다. 이 테스트가 그 **교차 SDK 호환**을 회귀로 감시한다.
+     */
+    @Test
+    fun `확장은 sdk34 threads-PIC 로 빌드하면 메모리 패치 없이 붙는다`() {
+        JvmVfsRuntime().use { rt ->
+            val mod = javaClass.getResourceAsStream("/ext_thr34.wasm").use { Parser.parse(it) }
+            val base = rt.exports.malloc(32)
+            val table = rt.main.table(0)
+            val tableBase = table.grow(1, REF_NULL, rt.main)
+
+            fun konst(v: Int) = GlobalInstance.builder()
+                .valueLow(v.toLong()).valType(ValType.I32)
+                .mutabilityType(MutabilityType.Const).build()
+
+            val r = runCatching {
+                Instance.builder(mod)
+                    .withImportValues(
+                        ImportValues.builder()
+                            .addMemory(ImportMemory("env", "memory", rt.main.memory()))
+                            .addTable(ImportTable("env", "__indirect_function_table", table))
+                            .addGlobal(
+                                ImportGlobal("env", "__memory_base", konst(base)),
+                                ImportGlobal("env", "__table_base", konst(tableBase)),
+                                ImportGlobal("env", "__stack_pointer", rt.main.exports().global("__stack_pointer")),
+                            )
+                            .addFunction(*mainFunctionImports(rt, mod))
+                            .build()
+                    )
+                    .withStart(false).build()
+            }
+            println("[spike] sdk34 threads-PIC 교차 SDK 인스턴스화 = " + (r.exceptionOrNull()?.message ?: "성공(패치 불필요)"))
+            assertTrue(r.isSuccess, "메모리 import 거부: ${r.exceptionOrNull()?.message}")
+        }
+    }
+
     /** side module 의 `env.<sqlite3_*>` import 를 main 의 같은 이름 export 로 잇는다 (로더가 할 일). */
     private fun mainFunctionImports(rt: JvmVfsRuntime, mod: run.endive.wasm.WasmModule): Array<ImportFunction> =
         mod.importSection().stream().toList()
