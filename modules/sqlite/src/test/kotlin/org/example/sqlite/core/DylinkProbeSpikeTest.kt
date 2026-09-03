@@ -490,6 +490,102 @@ class DylinkProbeSpikeTest {
         }
     }
 
+    /**
+     * **함정 6 재검토 (sdk34 threads-PIC)**: 이 툴체인의 산출물은 data 세그먼트가 **passive** 이고
+     * `__wasm_init_memory` 를 start 함수로 갖는다 (공유메모리용 atomic once-only 프로토콜).
+     * sdk33 non-threads 산출물의 **active** 세그먼트와 대비된다.
+     *
+     * 그렇다면 인스턴스마다 재적용되지 않을 것이다 — 즉 **함정 6 이 이 경로에선 소멸**하고
+     * 로더의 "data 섹션 제거 변종"이 불필요해진다. 여기서 확정한다.
+     *
+     * 함께 확인: `mem_size`(16) > data 세그먼트(.data 4바이트) — 나머지는 **.bss** 다.
+     * 명세(`docs/DynamicLinking.md`)가 로더에게 예약 영역의 **zero 초기화**를 요구한다.
+     * malloc 은 0 을 보장하지 않으므로 로더는 명시적으로 0 을 채워야 한다.
+     */
+    @Test
+    fun `sdk34 threads-PIC 은 data 를 인스턴스마다 재적용하지 않는다`() {
+        JvmVfsRuntime().use { rt ->
+            val mem = rt.main.memory()
+            val mod = javaClass.getResourceAsStream("/pdata34.wasm").use { Parser.parse(it) }
+            val base = rt.exports.malloc(16)
+            mem.write(base, ByteArray(16))            // 로더가 해야 할 zero-init (malloc 은 0 을 보장 안 함)
+
+            fun load() = Instance.builder(mod)
+                .withImportValues(
+                    ImportValues.builder()
+                        .addMemory(ImportMemory("env", "memory", mem))
+                        .addTable(ImportTable("env", "__indirect_function_table", rt.main.table(0)))
+                        .addGlobal(
+                            ImportGlobal(
+                                "env", "__memory_base",
+                                GlobalInstance.builder().valueLow(base.toLong())
+                                    .valType(ValType.I32).mutabilityType(MutabilityType.Const).build()
+                            ),
+                            ImportGlobal(
+                                "env", "__table_base",
+                                GlobalInstance.builder().valueLow(0L)
+                                    .valType(ValType.I32).mutabilityType(MutabilityType.Const).build()
+                            ),
+                            ImportGlobal("env", "__stack_pointer", rt.main.exports().global("__stack_pointer")),
+                        )
+                        .build()
+                )
+                .withStart(true).build()          // ← __wasm_init_memory 를 돌린다
+
+            val first = load()
+            assertEquals(42L, first.export("probe_read").apply()[0], ".data 초기값이 적용돼야 함")
+            assertEquals(0L, first.export("probe_bss").apply()[0], ".bss 는 0 이어야 함")
+
+            first.export("probe_write").apply(99L)
+            val second = load()                    // ← child 2 를 흉내
+            val after = second.export("probe_read").apply()[0]
+            println("[spike] sdk34 threads-PIC 두 번째 인스턴스화 후 = $after (99=재적용 없음/함정6 소멸, 42=재적용)")
+            assertEquals(99L, after, "passive+__wasm_init_memory 인데 재적용됐다 — data 제거 변종이 여전히 필요")
+        }
+    }
+
+    /**
+     * **zero-init 은 선택이 아니다.** `__wasm_init_memory` 의 once-only 플래그가 예약 영역 안에
+     * 산다. 로더가 영역을 0 으로 채우지 않으면 쓰레기 값이 "이미 초기화됨"으로 읽혀
+     * `.data` 가 **영영 적용되지 않는다**. 명세(`docs/DynamicLinking.md`)의
+     * "reserve room ... and initialize it to zero" 요구가 여기에 걸린다.
+     */
+    @Test
+    fun `zero-init 을 빠뜨리면 data 초기화가 통째로 실패한다`() {
+        JvmVfsRuntime().use { rt ->
+            val mem = rt.main.memory()
+            val mod = javaClass.getResourceAsStream("/pdata34.wasm").use { Parser.parse(it) }
+            val base = rt.exports.malloc(16)
+            mem.write(base, ByteArray(16) { 0xFF.toByte() })   // ← 일부러 zero-init 생략
+
+            val inst = Instance.builder(mod)
+                .withImportValues(
+                    ImportValues.builder()
+                        .addMemory(ImportMemory("env", "memory", mem))
+                        .addTable(ImportTable("env", "__indirect_function_table", rt.main.table(0)))
+                        .addGlobal(
+                            ImportGlobal(
+                                "env", "__memory_base",
+                                GlobalInstance.builder().valueLow(base.toLong())
+                                    .valType(ValType.I32).mutabilityType(MutabilityType.Const).build()
+                            ),
+                            ImportGlobal(
+                                "env", "__table_base",
+                                GlobalInstance.builder().valueLow(0L)
+                                    .valType(ValType.I32).mutabilityType(MutabilityType.Const).build()
+                            ),
+                            ImportGlobal("env", "__stack_pointer", rt.main.exports().global("__stack_pointer")),
+                        )
+                        .build()
+                )
+                .withStart(true).build()
+
+            val v = inst.export("probe_read").apply()[0]
+            println("[spike] zero-init 생략 시 .data 값 = $v (42 가 아니면 초기화 실패)")
+            assertNotEquals(42L, v, "zero-init 없이도 초기화됐다 — 이 요구사항을 재검토할 것")
+        }
+    }
+
     /** side module 의 `env.<sqlite3_*>` import 를 main 의 같은 이름 export 로 잇는다 (로더가 할 일). */
     private fun mainFunctionImports(rt: JvmVfsRuntime, mod: run.endive.wasm.WasmModule): Array<ImportFunction> =
         mod.importSection().stream().toList()

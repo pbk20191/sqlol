@@ -64,7 +64,7 @@
 >    를 여러 스레드에서 동시 호출하는 것 자체가 안전하지 않다 (파손은 타이밍 의존 — 통과 ≠ 안전).
 > 9. (§14) 확장 로더는 pthread 부트스트랩 **이후**에 붙는다 (그 전엔 child SP 초기값이 전부 동일).
 >
-> **함정 6종 (각 § 상세 — 1~4 근원 수술 완료, 5~6 은 §14 트랙에서 해소 예정):**
+> **함정 7종 (각 § 상세 — 1~4 근원 수술 완료; 5 는 §14 리라이터로 해소 예정, 6 은 툴체인 고정으로 소멸, 7 은 로더 요구사항):**
 > - 함정 1 (§7): chicory-wasi fd table thread-unsafe → 공유 WASI 1 + synchronized/RW-락.
 > - 함정 2 (§8): 단일 워드 양방향 futex 신호 = wakeup 도둑질 → (현재는 모델 자체가 소멸).
 > - 함정 3 (§9.1): ByteBufferMemory 벌크의 position 레이스 → StatelessBulkMemory (Chicory 이슈 후보).
@@ -72,11 +72,14 @@
 > - 함정 5 (§14, **미해소**): endive `call_indirect` 가 함수 타입을 **타입 인덱스 숫자로** 비교 →
 >   모듈 경계를 못 넘는다 (같은 시그니처가 main type[1] / 확장 type[5]). dylink 의 진짜 블로커.
 >   채택 경로 = 로더가 확장 타입 섹션을 main 기준으로 리맵 (endive 무수정).
-> - 함정 6 (§14): data 세그먼트가 **매 인스턴스화마다 재적용** → child 당 1 인스턴스(불변식 8)와
->   맞물려 확장의 정적 상태를 새 워커가 리셋. 로더는 2번째 이후 child 에 **data 제거 변종**을 쓴다.
+> - 함정 6 (§14, **채택 툴체인에선 소멸**): sdk33 non-threads 산출물은 data 가 active 라 인스턴스마다
+>   재적용되어 확장의 정적 상태를 리셋한다. sdk34 threads-PIC 은 passive + `__wasm_init_memory`
+>   once-only 라 재적용 없음(실측) — 그래서 확장 툴체인을 34 로 고정한다.
+> - 함정 7 (§14): 예약 영역 **zero-init 누락 = data 초기화 통째 실패**. once-only 플래그가 그 영역에
+>   살아 쓰레기 값이 "초기화됨"으로 읽힌다(실측 -1). `mem_size` > data 세그먼트 합(=.bss)도 같은 이유.
 >
-> **검증 그물:** :modules:sqlite **67** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
-> dylink 스파이크 10 포함) + :modules:sqlite-jdbc **464**
+> **검증 그물:** :modules:sqlite **69** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
+> dylink 스파이크 12 포함) + :modules:sqlite-jdbc **464**
 > (스킵 23 = 업스트림 자체 + 저널 시맨틱 2 — 상시 WAL 에선 우리가 정답). JDBC 코퍼스 = xerial 무수정.
 > 빌드: `WASI_SDK=… ./wasm-lib/build.sh` → out/*.wasm 을 chicory-aot/ 복사 → gradle 이 AOT 재생성.
 >
@@ -113,8 +116,9 @@
 > lib.malloc+FREEONCLOSE 패턴) ⑤ SqliteWal 빌림 API 공개 / mainLock 도메인 재검토.
 > **⑥ dylink 확장 로더 (§14, 진행 중 — 현 최우선)**: 타당성 실증 완료(end-to-end 그린) + `--growable-table`
 > 재빌드 반영 ✓. data 세그먼트 재적용 확인 **완료 ✓**(함정 6). 남은 순서 = ⓐ wasm 리라이터
-> (타입 섹션 리맵 = 함정 5 해소 + data 섹션 제거 변종 = 함정 6 해소 — 둘이 같은 도구.
-> ~~공유메모리 import 패치~~ 는 확장 툴체인을 sdk 34 threads-PIC 으로 확정하면서 **불필요**)
+> = **타입 섹션 리맵(함정 5) 하나뿐**. ~~공유메모리 import 패치~~와 ~~data 섹션 제거 변종(함정 6)~~은
+> 확장 툴체인을 sdk 34 threads-PIC 으로 확정하면서 **둘 다 불필요해졌다**(§14). 대신 로더가
+> **예약 영역 zero-init**(함정 7)과 `withStart(true)` 를 지켜야 한다.
 > → ⓑ child 팬아웃을 §9 spawn 경로에 배선 → ⓒ sqlite-vec 실물. endive 업스트림 이슈(함정 5)는 별건으로 제기하되 **의존하지 않는다.**
 > 참고: os_jvm/helpers 를 dylink 로 빼는 것은 **이 트랙의 payload 가 아니다** — VFS 는 핫패스이고,
 > 그쪽 목표(순정·경계 위생)는 "C 글루 제거 → Kotlin VFS/콜백"이 더 직접적이다 (별도 검토 대상).
@@ -996,8 +1000,10 @@ $SDK34/bin/clang --target=wasm32-wasip1-threads -pthread -O2 -fPIC -shared \
 없다(`__wasm_init_tls` export 없음). → **확장은 `thread_local` 을 쓰면 안 된다.** 쓰려면 로더가
 child 마다 TLS 블록을 잡아 `__tls_base` 를 세팅해야 한다. (sqlite-vec 은 안 씀)
 
-**방향성**: sdk 34 가 `libc.so` / `libdl.so` 를 wasip1·p2·p3·coop-threads 전부에 배포하기 시작했다 —
-wasi-libc 가 진짜 동적 링킹을 만드는 중이고, 이 트랙이 업스트림과 같은 방향이라는 신호.
+**방향성**: wasi-sdk 는 **21.0 부터** `libc.so` / `libdl.so` 등 공유 빌드를 배포해 왔다
+(공식 `tool-conventions/DynamicLinking.md` — 사본 `docs/DynamicLinking.md`; 33 에도 있음을 확인).
+33→34 의 차이는 libc.so 유무가 아니라 **threads 타깃의 PIC 지원**이다. 어느 쪽이든 wasi-libc 가
+동적 링킹을 실제로 만들고 있다는 뜻이고, 이 트랙이 업스트림과 같은 방향이라는 신호.
 
 main 자체의 34 업그레이드는 **별개 과제**로 남긴다: clang 22→23 코드젠 + wasi-libc 갱신이 §9
 부트스트랩(musl `struct pthread`, `start_args{stack@0,tls@4,fn@8,arg@12}`)을 건드릴 수 있다 —
@@ -1061,12 +1067,52 @@ wasm 명세상 funcref 호출의 타입 일치는 구조적이어야 하므로 �
   typeidx 블록타입을 내는 일도 드묾). **endive 무수정, 업그레이드 내성, 시그니처 종류 무관(vtab OK),
   helpers.c 재링크 불필요.** 어차피 필요한 아래 리라이터와 같은 도구에 얹힌다.
 
+### 함정 7 — 예약 영역 zero-init 은 선택이 아니다 (2026-09-03)
+
+명세는 로더에게 `memorysize` 만큼 예약하고 **0 으로 초기화**하라고 요구한다. 두 가지 이유로
+지키지 않으면 조용히 깨진다:
+
+1. **`mem_size` > data 세그먼트 총량 = .bss** — 실측: `mem_size=20` vs `.rodata` 8바이트,
+   `mem_size=16` vs `.data` 4바이트. 나머지는 세그먼트가 없는 .bss 이므로 로더가 0 을 채워야 한다.
+   `malloc` 은 0 을 보장하지 않는다.
+2. **`__wasm_init_memory` 의 once-only 플래그가 그 예약 영역 안에 산다.** 0 으로 안 채우면 쓰레기
+   값이 "이미 초기화됨"으로 읽혀 **`.data` 가 영영 적용되지 않는다.** 실측: 영역을 0xFF 로 채우고
+   로드하면 `state` 가 42 가 아니라 **-1**. (`zero-init 을 빠뜨리면 data 초기화가 통째로 실패한다`)
+
+즉 zero-init 은 .bss 위생 문제가 아니라 **초기화 프로토콜의 전제**다.
+
+### 로더 요구사항 — 명세(`docs/DynamicLinking.md`) 대조 결과
+
+- **초기화 순서**: 인스턴스화(start = `__wasm_init_memory` 실행) → `__wasm_apply_data_relocs`
+  → `__wasm_call_ctors` / `_initialize`. 명세: relocs 는 "after the module is instantiated, and
+  **before any other function, including `__wasm_call_ctors`**".
+- **정렬**: `mem_p2align` / `table_p2align` 을 지켜 예약해야 한다 (2의 거듭제곱 인코딩).
+- **dylink.0 서브섹션은 5종**: MEM_INFO(1) / NEEDED(2) / EXPORT_INFO(3) / IMPORT_INFO(4) /
+  RUNTIME_PATH(5). 파서는 **미지 서브섹션을 건너뛸 수 있어야** 한다.
+  - `IMPORT_INFO` 의 `binding-weak` = **해소 실패를 허용해야 하는 약한 import** (실패가 아니라 null).
+  - `EXPORT_INFO` 의 `tls` = TLS 심볼 표시 — 위 `__tls_base` 제약과 연결된다.
+- **GOT.mem / GOT.func 글로벌은 `mut i32` 여야 한다** — "the dynamic linker might need to modify
+  the value after instantiation". 우리 시험 모듈엔 안 나왔지만 sqlite-vec 규모에선 나올 수 있다.
+- **export 된 데이터 주소는 relocation 전 값**이다 — 로더가 `__memory_base` 를 더해 최종 주소를 만든다.
+- **shared library 는 memory/table 을 import 한다**(export 하지 않는다) — 실측 산출물과 일치.
+
+**참고 구현**: toywasm 의 [`libdyld`](https://github.com/yamt/toywasm/tree/master/libdyld) 가
+PIE/non-PIE 양쪽 + dlopen 류 호스트 함수까지 구현한 동적 링커다. 우리 로더의 설계 대조군으로 쓸 것.
+
 ### 그 밖의 실측 메모
 
 - ~~공유메모리 import 패치 필요~~ → **해소**: 확장 툴체인을 sdk 34 threads-PIC 으로 확정하면 산출물이
   이미 shared 로 선언한다(위 표). sdk 33 시절 스파이크 자산(`ext_stack`/`ext_aligned`)은 wat 왕복으로
   패치한 것이고 그 왕복이 `dylink.0` 를 날렸다 — 신규 자산은 그럴 필요가 없다.
-- **함정 6 (확인됨)**: **data 세그먼트는 매 인스턴스화마다 재적용된다.** 불변식 8(확장 인스턴스는
+- **함정 6 (조건부 — 채택 툴체인에선 소멸)**: **sdk33 non-threads 산출물은 data 세그먼트가 active 라
+  매 인스턴스화마다 재적용된다.** 그러나 **sdk34 threads-PIC 산출물은 data 가 passive 이고
+  `__wasm_init_memory` 를 start 함수로 갖는다**(공유메모리용 atomic once-only) — 실측: 42 → 99 로
+  바꾼 뒤 두 번째 인스턴스화 후에도 **99 유지**. elem 은 양쪽 다 active 라 테이블은 인스턴스마다
+  제대로 채워진다(우리가 원하는 동작). → **채택 툴체인(sdk34 threads-PIC)에서는 "data 제거 변종"이
+  불필요**하고, 리라이터가 할 일은 **타입 리맵 하나**로 준다. 단 `withStart(true)` 로 인스턴스화해
+  `__wasm_init_memory` 를 돌려야 한다. 아래는 sdk33 경로의 기록이다.
+
+  (sdk33 non-threads 경로 기록) **data 세그먼트는 매 인스턴스화마다 재적용된다.** 불변식 8(확장 인스턴스는
   child 당 1개)의 직접적 대가 — 워커가 지연 생성되는 우리 구조에서는 **이미 돌고 있는 확장의 정적
   상태를 새 워커가 붙는 순간 날린다**(조용한 데이터 손실). 실측: 초기값 42 → 99 로 변경 → 두 번째
   인스턴스화 후 다시 42.
@@ -1082,4 +1128,5 @@ wasm 명세상 funcref 호출의 타입 일치는 구조적이어야 하므로 �
   mem_size=12, table_size=1). `ext_aligned` 는 거기서 타입 순서까지 main 에 맞춘 변종(함정 5 우회).
   `probe_data.wasm` = 초기값 42 짜리 data 세그먼트만 가진 최소 모듈(함정 6 재현용).
   `ext_thr34.wasm` = **wasi-sdk 34 threads-PIC 산출물**(무패치) — 교차 SDK 호환 회귀 감시용.
+  `pdata34.wasm` = sdk34 threads-PIC 의 `.data`(42) + `.bss` 모듈 — 함정 6 소멸과 함정 7 재현용.
   로더를 제대로 만들 땐 왕복 대신 바이트 패치라 `dylink.0` 가 보존된다.
