@@ -268,8 +268,9 @@ class DylinkProbeSpikeTest {
     fun `확장을 main 테이블에 끼워 SQL 로 호출한다`() {
         JvmVfsRuntime().use { rt ->
             val mem = rt.main.memory()
-            // 타입 인덱스를 main 과 맞춘 변종 (아래 주석 참조 — endive 가 인덱스로 비교하기 때문)
-            val mod = javaClass.getResourceAsStream("/ext_aligned.wasm").use { Parser.parse(it) }
+            // endive 1.1.0 이 교차 모듈 타입을 구조적으로 비교하므로 **미정렬 원본** 그대로 쓴다
+            // (1.0.1 에선 타입 순서를 맞춘 정렬 변종이 필요했다 — 함정 5)
+            val mod = javaClass.getResourceAsStream("/ext_stack.wasm").use { Parser.parse(it) }
 
             val memBase = rt.exports.malloc(16)                       // ② dylink mem_size=12
             val table = rt.main.table(0)
@@ -326,23 +327,19 @@ class DylinkProbeSpikeTest {
     }
 
     /**
-     * **핵심 제약(현행 endive)**: 공유 테이블을 통한 `call_indirect` 는 **모듈 경계를 못 넘는다.**
+     * **함정 5 해소 확인 (endive 1.1.0)**: 공유 테이블을 통한 `call_indirect` 가 **모듈 경계를 넘는다.**
      *
-     * `InterpreterMachine.verifyIndirectCallByTypeIdx` (및 AOT 의 같은 로직)가 함수 타입을
-     * **타입 인덱스 숫자로** 비교한다 — 구조적 비교가 아니다. 인덱스는 모듈마다 자기 타입
-     * 섹션 기준이라 교차 모듈에선 의미가 없다.
+     * 1.0.1 까지는 `verifyIndirectCallByTypeIdx`(및 AOT 의 같은 로직)가 함수 타입을 **타입 인덱스
+     * 숫자로** 비교했다. 인덱스는 모듈마다 자기 타입 섹션 기준이라 교차 모듈에선 의미가 없어,
+     * 같은 `(i32,i32,i32)->nil` 이 main 에선 type[1] / 확장에선 type[5] 라는 이유만으로
+     * "indirect call type mismatch" 로 트랩했다.
      *
-     * 실측: `vecish` 는 `(i32,i32,i32)->nil`. main 에선 type[1], side module 에선 type[5].
-     * 시그니처는 완전히 같은데 인덱스가 달라 "indirect call type mismatch" 로 트랩한다.
-     * ext_aligned.wasm 은 타입 순서만 손으로 맞춘 변종이고, 그것만으로 위 테스트가 통과한다.
-     *
-     * → dylink 로더의 실제 블로커는 relocation 도 SP 도 아니라 **이것**이다.
-     *   해소 경로: ⓐ endive 를 구조적 타입 비교로 고쳐 업스트림 기여, 또는
-     *   ⓑ 로더가 `sqlite3_create_function` 등 등록 호출을 가로채 main 의 기존 콜백 슬롯으로
-     *     치환하고 user_data 로 side 인스턴스에 라우팅(= 기존 §11.2 기계장치 재사용).
+     * endive 1.1.0 의 *Fix CALL_INDIRECT cross-module type index resolution (#88/#90)* 로 해소.
+     * → **로더의 타입 섹션 리맵 리라이터가 불필요해졌다.** 이 테스트는 그 사실을 못박는다
+     *   (`ext_stack.wasm` = 타입 순서를 맞추지 **않은** 원본 산출물).
      */
     @Test
-    fun `타입 인덱스가 어긋난 side module 은 교차 호출이 막힌다`() {
+    fun `타입 인덱스가 어긋난 side module 도 교차 호출된다`() {
         JvmVfsRuntime().use { rt ->
             val mem = rt.main.memory()
             val mod = javaClass.getResourceAsStream("/ext_stack.wasm").use { Parser.parse(it) }
@@ -381,12 +378,11 @@ class DylinkProbeSpikeTest {
             check(call("sqlite3_prepare_v2", db, cstr("SELECT vecish('abc')").toLong(), -1L, ppStmt.toLong(), 0L) == 0L)
             val stmt = mem.readI32(ppStmt)
 
-            val ex = runCatching { call("sqlite3_step", stmt) }.exceptionOrNull()
-            println("[spike] 타입 인덱스 불일치 시: ${ex?.message}")
-            assertTrue(
-                ex?.message?.contains("indirect call type mismatch") == true,
-                "endive 가 구조적 타입 비교로 바뀌었다면 이 테스트를 지우고 ext_aligned 우회도 제거할 것 (현재: ${ex?.message})",
-            )
+            assertEquals(SQLITE_ROW, call("sqlite3_step", stmt), "타입 인덱스가 어긋난 채로도 호출돼야 함")
+            val len = call("sqlite3_column_bytes", stmt, 0L)
+            println("[spike] 타입 미정렬 모듈 교차 호출 결과 = $len 바이트 (128 이면 함정 5 해소)")
+            assertEquals(128L, len)
+            call("sqlite3_finalize", stmt)
             call("sqlite3_close", db)
         }
     }

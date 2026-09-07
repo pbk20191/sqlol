@@ -64,14 +64,15 @@
 >    를 여러 스레드에서 동시 호출하는 것 자체가 안전하지 않다 (파손은 타이밍 의존 — 통과 ≠ 안전).
 > 9. (§14) 확장 로더는 pthread 부트스트랩 **이후**에 붙는다 (그 전엔 child SP 초기값이 전부 동일).
 >
-> **함정 7종 (각 § 상세 — 1~4 근원 수술 완료; 5 는 §14 리라이터로 해소 예정, 6 은 툴체인 고정으로 소멸, 7 은 로더 요구사항):**
+> **함정 7종 (각 § 상세 — 1~4 근원 수술 완료; 5 는 endive 1.1.0 이 해소, 6 은 툴체인 고정으로 소멸, 7 은 로더 요구사항):**
 > - 함정 1 (§7): chicory-wasi fd table thread-unsafe → 공유 WASI 1 + synchronized/RW-락.
 > - 함정 2 (§8): 단일 워드 양방향 futex 신호 = wakeup 도둑질 → (현재는 모델 자체가 소멸).
 > - 함정 3 (§9.1): ByteBufferMemory 벌크의 position 레이스 → StatelessBulkMemory (Chicory 이슈 후보).
 > - 함정 4 (§11.3): libc/sqlite malloc 혼합 → 힙 오염 (진단법: jcmd VT 덤프 + wasm-objdump 함수명 역해석).
-> - 함정 5 (§14, **미해소**): endive `call_indirect` 가 함수 타입을 **타입 인덱스 숫자로** 비교 →
->   모듈 경계를 못 넘는다 (같은 시그니처가 main type[1] / 확장 type[5]). dylink 의 진짜 블로커.
->   채택 경로 = 로더가 확장 타입 섹션을 main 기준으로 리맵 (endive 무수정).
+> - 함정 5 (§14, **해소 — endive 1.1.0**): 1.0.1 은 `call_indirect` 함수 타입을 타입 인덱스 숫자로
+>   비교해 모듈 경계를 못 넘었다(같은 시그니처가 main type[1] / 확장 type[5]). 1.1.0 의
+>   *Fix CALL_INDIRECT cross-module type index resolution*(#88/#90)으로 해소 — **타입 리맵 리라이터
+>   불필요**. 회귀 가드를 "고쳐지면 실패"로 심어둔 덕에 즉시 감지했다.
 > - 함정 6 (§14, **채택 툴체인에선 소멸**): sdk33 non-threads 산출물은 data 가 active 라 인스턴스마다
 >   재적용되어 확장의 정적 상태를 리셋한다. sdk34 threads-PIC 은 passive + `__wasm_init_memory`
 >   once-only 라 재적용 없음(실측) — 그래서 확장 툴체인을 34 로 고정한다.
@@ -116,9 +117,10 @@
 > lib.malloc+FREEONCLOSE 패턴) ⑤ SqliteWal 빌림 API 공개 / mainLock 도메인 재검토.
 > **⑥ dylink 확장 로더 (§14, 진행 중 — 현 최우선)**: 타당성 실증 완료(end-to-end 그린) + `--growable-table`
 > 재빌드 반영 ✓. data 세그먼트 재적용 확인 **완료 ✓**(함정 6). 남은 순서 = ⓐ wasm 리라이터
-> = **타입 섹션 리맵(함정 5) 하나뿐**. ~~공유메모리 import 패치~~와 ~~data 섹션 제거 변종(함정 6)~~은
-> 확장 툴체인을 sdk 34 threads-PIC 으로 확정하면서 **둘 다 불필요해졌다**(§14). 대신 로더가
-> **예약 영역 zero-init**(함정 7)과 `withStart(true)` 를 지켜야 한다.
+> = **없다.** ~~공유메모리 import 패치~~·~~data 섹션 제거 변종(함정 6)~~은 확장 툴체인을 sdk 34
+> threads-PIC 으로 확정하며, ~~타입 섹션 리맵(함정 5)~~은 endive 1.1.0 이 해소했다 — **신규 wasm
+> 리라이터 부품이 0개**다. 남은 것은 순수 로더 로직: 예약 영역 **zero-init**(함정 7) + 정렬 +
+> `withStart(true)` + **child 팬아웃**(불변식 8·9, §9 spawn 경로 배선).
 > → ⓑ child 팬아웃을 §9 spawn 경로에 배선 → ⓒ sqlite-vec 실물. endive 업스트림 이슈(함정 5)는 별건으로 제기하되 **의존하지 않는다.**
 > 참고: os_jvm/helpers 를 dylink 로 빼는 것은 **이 트랙의 payload 가 아니다** — VFS 는 핫패스이고,
 > 그쪽 목표(순정·경계 위생)는 "C 글루 제거 → Kotlin VFS/콜백"이 더 직접적이다 (별도 검토 대상).
@@ -1045,27 +1047,25 @@ main 자체의 34 업그레이드는 **별개 과제**로 남긴다: clang 22→
 9. **로더는 pthread 부트스트랩(§9) 이후에 붙는다.** 부트스트랩 전 child 는 SP 초기값이 전부 같다
    (실측 [65536, 65536]) — 인스턴스를 나눠도 SP 를 그 child 것으로 세팅하지 않으면 무의미.
 
-### 함정 5 — endive `call_indirect` 가 모듈 경계를 못 넘는다 (진짜 블로커)
+### 함정 5 — endive `call_indirect` 의 교차 모듈 타입 (해소됨: endive 1.1.0, 2026-09-07)
 
-`verifyIndirectCallByTypeIdx` (AOT 의 `Shaded.callIndirect` 도 동일)가 함수 타입을 **타입 인덱스 숫자로**
-비교한다. 인덱스는 모듈마다 자기 타입 섹션 기준이라 교차 모듈에선 의미가 없다.
+**1.0.1 까지의 문제**: `verifyIndirectCallByTypeIdx`(AOT 의 `Shaded.callIndirect` 도 동일)가 함수 타입을
+**타입 인덱스 숫자로** 비교했다. 인덱스는 모듈마다 자기 타입 섹션 기준이라 교차 모듈에선 의미가 없다.
 
-> 실측: `vecish` 는 `(i32,i32,i32)->nil`. **main 에선 type[1], 확장에선 type[5].** 시그니처는 완전히
-> 같은데 `indirect call type mismatch` 로 트랩. 타입 순서만 손으로 맞춘 `ext_aligned.wasm` 은 통과 —
-> **다른 문제는 하나도 없었다.** (`타입 인덱스가 어긋난 side module 은 교차 호출이 막힌다` 가 회귀 감시)
+> 실측(1.0.1): `vecish` 는 `(i32,i32,i32)->nil`. **main 에선 type[1], 확장에선 type[5].** 시그니처는
+> 완전히 같은데 `indirect call type mismatch` 로 트랩. 타입 순서만 손으로 맞춘 변종은 통과 —
+> **다른 문제는 하나도 없었다.**
 
-wasm 명세상 funcref 호출의 타입 일치는 구조적이어야 하므로 이건 endive 쪽 버그다. 다만 **수정을 기다릴
-필요는 없다** — 해소 경로 3종 중 ⓒ 를 택한다:
+**해소**: endive **1.1.0** 의 *Fix CALL_INDIRECT cross-module type index resolution* (#88 → #90).
+실측(1.1.0): 타입 순서를 맞추지 **않은** 원본 산출물(`ext_stack.wasm`)로 end-to-end SQL 이 그대로 돈다
+(`SELECT vecish('abc')` → 128 바이트). (`타입 인덱스가 어긋난 side module 도 교차 호출된다` 가 회귀 감시)
 
-- ⓐ endive 를 구조적 비교로 고쳐 업스트림 기여. 깨끗하지만 우리 일정이 남에게 묶인다.
-- ⓑ 로더가 `env.sqlite3_create_function` 등 등록 호출을 가로채 main 의 기존 콜백 슬롯으로 치환 +
-  user_data 라우팅 (§11.2 재사용). **기각** — UDF/콜레이션/훅 13종만 커버되고 vtab(`sqlite3_module`
-  ~25 시그니처)은 helpers.c 재링크가 또 필요하다. sqlite-vec 의 `vec0` 가 vtab 이라 정면으로 걸린다.
-- **ⓒ 로더가 확장의 타입 섹션을 main 기준으로 리맵**(채택 후보). main 타입 92개 ++ 확장 고유분으로
-  새 타입 섹션을 만들고 typeidx 참조를 치환 후 재조립. 참조 위치는 import 함수 서술자 / function 섹션 /
-  code 의 `call_indirect` · typeidx 블록타입 넷뿐(실측: 확장 wasm 의 `call_indirect` 0개, LLVM 이
-  typeidx 블록타입을 내는 일도 드묾). **endive 무수정, 업그레이드 내성, 시그니처 종류 무관(vtab OK),
-  helpers.c 재링크 불필요.** 어차피 필요한 아래 리라이터와 같은 도구에 얹힌다.
+**귀결: 로더의 타입 섹션 리맵 리라이터가 통째로 불필요해졌다.** 함정 5·6·7 을 거쳐 리라이터가 할 일이
+3 → 1 → **0** 이 됐다. 남은 것은 순수 로더 로직(zero-init / 정렬 / `withStart(true)` / child 팬아웃)뿐이고
+**신규 wasm 리라이터 부품은 없다.** 기각했던 우회(ⓑ 등록 호출 가로채기, ⓒ 타입 리맵)는 모두 불필요.
+
+> 교훈: 이 항목은 "업스트림 수정을 기다리지 말자"고 판단해 우회를 설계했었는데, 회귀 가드를
+> **"고쳐지면 실패하도록"** 심어둔 덕에 업스트림 수정을 즉시 감지해 우회를 통째로 버릴 수 있었다.
 
 ### 함정 7 — 예약 영역 zero-init 은 선택이 아니다 (2026-09-03)
 
@@ -1099,11 +1099,36 @@ wasm 명세상 funcref 호출의 타입 일치는 구조적이어야 하므로 �
 **참고 구현**: toywasm 의 [`libdyld`](https://github.com/yamt/toywasm/tree/master/libdyld) 가
 PIE/non-PIE 양쪽 + dlopen 류 호스트 함수까지 구현한 동적 링커다. 우리 로더의 설계 대조군으로 쓸 것.
 
+### endive 1.1.0 업그레이드 — 우리와 관련된 변경 (2026-09-07)
+
+`run.endive:{runtime,wasi,build-time-compiler}` 1.0.1 → **1.1.0**. 전체 회귀 그린
+(:modules:sqlite / :modules:sqlite-jdbc, 실패 0). 릴리스 노트 중 이 프로젝트에 걸리는 항목:
+
+- **`Fix CALL_INDIRECT cross-module type index resolution` (#88/#90)** — **함정 5 해소.** 위 참조.
+  단일 변경으로 dylink 트랙의 마지막 신규 부품(리라이터)이 사라졌다.
+- **`Runtime: fix lost wakeup from late-arriving atomicWait/notify` (#107)** — §7 `SqliteWalPool` 이
+  `atomicWriteInt(req)+atomicNotify(req)` → `atomicWait(done)` 무폴링 블로킹을 쓴다(§8 함정 2 의
+  해결책). **늦게 도착한 notify 의 lost wakeup** 은 정확히 그 경로의 실패 양식이므로, 우리에게는
+  기능 수정이 아니라 **잠재 행 버그 제거**다. (30s 데드락 워치독이 그동안 그물이었다.)
+- `Fix TableLimits#grow not ensuring min <= max` (#119) — `--growable-table` 의존과 인접. 우리 용례는
+  max 부재(=`MAX_TABLE_ENTRIES`)라 영향 없음을 회귀로 확인.
+- `Read data segments without copying` (#169) — 함정 6·7(data 세그먼트 적용/zero-init) 발견을 무효화할
+  수 있는 변경이라 재검증했다. 결과 동일: sdk34 threads-PIC 은 재적용 없음, zero-init 누락 시 초기화 실패.
+- `Decode block types as s33 and keep type indices distinct from value types` (#136) — 타입 인덱스
+  처리 정정. 위 #90 과 같은 계열.
+- `feat: optionally use WASM function names for compiled methods` (#168) — **함정 4 진단법이 쉬워진다.**
+  §11.3 의 진단 절차가 "jcmd VT 덤프 + wasm-objdump 함수명 역해석"인데, 컴파일된 메서드에 wasm 함수명을
+  붙일 수 있으면 스택 트레이스에서 바로 읽힌다. 다음 힙 오염류 조사 때 켤 것.
+- `Initial redline port`(#92) / `Redline maven plugin`(#131) / `Document the experimental Redline native
+  compiler`(#166) — redline 이 외부 프로젝트가 아니라 **endive 모듈**로 들어왔다. 다만 §10 의 보류 사유
+  (ⓐ FFM 다운콜이 VT 를 핀 → park-carrier 전제 붕괴, ⓑ "네이티브 코드 없음" 정체성 충돌)는 **그대로
+  유효**하므로 보류 유지. 접근성이 좋아졌다는 것이 채택 근거는 아니다.
+
 ### 그 밖의 실측 메모
 
 - ~~공유메모리 import 패치 필요~~ → **해소**: 확장 툴체인을 sdk 34 threads-PIC 으로 확정하면 산출물이
-  이미 shared 로 선언한다(위 표). sdk 33 시절 스파이크 자산(`ext_stack`/`ext_aligned`)은 wat 왕복으로
-  패치한 것이고 그 왕복이 `dylink.0` 를 날렸다 — 신규 자산은 그럴 필요가 없다.
+  이미 shared 로 선언한다(위 표). sdk 33 시절 스파이크 자산(`ext_stack`)은 wat 왕복으로 패치한 것이고
+  그 왕복이 `dylink.0` 를 날렸다 — 신규 자산은 그럴 필요가 없다.
 - **함정 6 (조건부 — 채택 툴체인에선 소멸)**: **sdk33 non-threads 산출물은 data 세그먼트가 active 라
   매 인스턴스화마다 재적용된다.** 그러나 **sdk34 threads-PIC 산출물은 data 가 passive 이고
   `__wasm_init_memory` 를 start 함수로 갖는다**(공유메모리용 atomic once-only) — 실측: 42 → 99 로
@@ -1123,9 +1148,10 @@ PIE/non-PIE 양쪽 + dlopen 류 호스트 함수까지 구현한 동적 링커�
   참고: shared 메모리 모듈이면 LLD 가 `__wasm_init_memory`(once-only data init) 를 start 로 달지만,
   우리는 `withStart(false)` 이고 endive 가 active data 세그먼트를 자체 적용하므로 그 경로는 안 탄다.
 - 스파이크 자산 `src/test/resources/`: `probe.wasm` = 손으로 쓴 wat(PIC side module 흉내).
-  `ext_stack.wasm` / `ext_aligned.wasm` = wasi-sdk 33 `-fPIC -shared` 산출물을 **wat 왕복으로
-  공유메모리 import 패치**한 것(그래서 `dylink.0` 가 없다 — 값은 원본에서 읽어 테스트에 하드코딩:
-  mem_size=12, table_size=1). `ext_aligned` 는 거기서 타입 순서까지 main 에 맞춘 변종(함정 5 우회).
+  `ext_stack.wasm` = wasi-sdk 33 `-fPIC -shared` 산출물을 **wat 왕복으로 공유메모리 import 패치**한 것
+  (그래서 `dylink.0` 가 없다 — 값은 원본에서 읽어 테스트에 하드코딩: mem_size=12, table_size=1).
+  타입 순서는 **맞추지 않은 원본**이라 함정 5 해소의 증거물 역할을 한다
+  (1.0.1 시절의 정렬 변종 `ext_aligned.wasm` 은 불필요해져 삭제).
   `probe_data.wasm` = 초기값 42 짜리 data 세그먼트만 가진 최소 모듈(함정 6 재현용).
   `ext_thr34.wasm` = **wasi-sdk 34 threads-PIC 산출물**(무패치) — 교차 SDK 호환 회귀 감시용.
   `pdata34.wasm` = sdk34 threads-PIC 의 `.data`(42) + `.bss` 모듈 — 함정 6 소멸과 함정 7 재현용.
