@@ -22,7 +22,8 @@ import kotlin.test.assertTrue
  * 요구하고, **import 는 함수 인덱스 공간 0..N-1 을 선점**한다. 그래서 "import 만 선언한 모듈"을
  * 하나 인스턴스화해 두면 그 인덱스를 슬롯에 심을 수 있다 — C 컴파일러 없이, 손으로 쓴 wat 로.
  *
- * `shim.wasm` 이 그것이다: **코드 0줄, import 선언 1개.**
+ * `callbacks.wasm`(= `wasm-lib/callbacks.wat`, endive wabt 로 빌드타임 생성)이 그것이다:
+ * **코드 0줄, import 선언 13개.** 이 스파이크는 그 중 첫 번째(`cb.xFunc`, 인덱스 0)만 쓴다.
  *
  * 이게 통과하면 `helpers.c` 의 콜백 절반은 **옮길 게 아니라 삭제 대상**이고,
  * (keep-alive 절반은 이미 `-Wl,-u,pthread_detach` 로 대체 가능함을 실증했다)
@@ -41,26 +42,34 @@ class HostFnSlotSpikeTest {
 
             // ① 코드 0줄 shim 을 JVM host function 하나에 붙여 인스턴스화한다.
             //    memory/table 조차 import 하지 않으므로 배선이 이것뿐이다.
-            val shimModule = javaClass.getResourceAsStream("/shim.wasm").use { Parser.parse(it) }
-            val hostFn = HostFunction(
-                "shim", "xFunc",
-                FunctionType.of(listOf(ValType.I32, ValType.I32, ValType.I32), listOf()),
-            ) { _: Instance, args: LongArray ->
-                calls.incrementAndGet()
-                lastArgc = args[1].toInt()
-                // sqlite_context 에 결과를 채운다 — main 의 export 를 재진입 호출 (§11.2 와 같은 방식)
-                rt.exports.sqlite3ResultInt(args[0].toInt(), 4242)
-                longArrayOf()
-            }
+            // 프로덕션 shim 을 그대로 쓴다 — 스파이크가 실제 배선을 검증한다.
+            val shimModule = javaClass.getResourceAsStream("/callbacks.wasm").use { Parser.parse(it) }
+            // import 13개를 **모듈 선언에서 읽어** 공급한다 — xFunc 만 실제 동작, 나머지는 스텁.
+            // (선언과 공급을 손으로 맞추지 않으므로 wat 이 바뀌어도 이 스파이크는 따라간다)
+            val imp = shimModule.importSection()
+            val ts = shimModule.typeSection()
+            val hostFns = (0 until imp.importCount()).map { k ->
+                val im = imp.getImport(k) as run.endive.wasm.types.FunctionImport
+                val sig = ts.getType(im.typeIndex())
+                HostFunction(im.module(), im.name(), sig) { _: Instance, args: LongArray ->
+                    if (im.name() == "xFunc") {
+                        calls.incrementAndGet()
+                        lastArgc = args[1].toInt()
+                        // sqlite_context 에 결과를 채운다 — main 의 export 재진입 호출 (§11.2 와 같은 방식)
+                        rt.exports.sqlite3ResultInt(args[0].toInt(), 4242)
+                    }
+                    LongArray(sig.returns().size)     // 스텁: 결과 개수만 맞춰 0 반환
+                }
+            }.toTypedArray()
             val shim = Instance.builder(shimModule)
-                .withImportValues(ImportValues.builder().addFunction(hostFn).build())
+                .withImportValues(ImportValues.builder().addFunction(*hostFns).build())
                 .build()
 
             // ② main 테이블에 한 칸 확보하고, shim 의 import 인덱스 0 을 심는다.
             val table = rt.main.table(0)
             val slot = table.grow(1, run.endive.wasm.types.Value.REF_NULL_VALUE, rt.main)
             assertTrue(slot >= 0, "테이블 증설 실패 (--growable-table 필요)")
-            table.setRef(slot, 0, shim)     // funcId 0 = shim 의 유일한 import
+            table.setRef(slot, 0, shim)     // funcId 0 = cb.xFunc (callbacks.wat 의 첫 import)
 
             // ③ 그 슬롯을 sqlite 에 **함수 포인터로** 넘겨 UDF 를 등록한다.
             val db = rt.openDb(":memory:")

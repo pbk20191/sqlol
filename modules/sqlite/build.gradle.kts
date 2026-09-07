@@ -1,6 +1,7 @@
 import run.endive.build.time.compiler.Config
 import run.endive.build.time.compiler.Generator
 import run.endive.compiler.InterpreterFallback
+import run.endive.wabt.Wat2Wasm
 import java.io.File
 
 buildscript {
@@ -11,6 +12,7 @@ buildscript {
         // 이 스크립트가 직접 호출하는 Config/Generator 를 buildscript classpath 에만 올린다
         // (project classpath 에는 안 실림 — 아래 dependencies 블록과 무관, 공개 API 오염 없음).
         classpath("run.endive:build-time-compiler:1.1.0")
+        classpath("run.endive:wabt:1.1.0")
     }
 }
 
@@ -37,6 +39,7 @@ dependencies {
     implementation("run.endive:wasi:1.1.0")
 
     testImplementation(kotlin("test"))
+    testImplementation("run.endive:compiler:1.1.0")
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
@@ -95,6 +98,47 @@ abstract class GenerateEndiveModules : DefaultTask() {
     }
 }
 
+/**
+ * `wasm-lib` 의 wat 파일들을 생성 리소스의 wasm 으로 변환한다.
+ *
+ * 손으로 쓴 wat(현재는 `callbacks.wat` — 콜백 13종 shim)을 **빌드에서** 바이너리로 바꾼다.
+ * endive 가 wabt 를 wasm 으로 컴파일해 배포하므로(`run.endive:wabt`) 외부 `wat2wasm` 설치도,
+ * 저장소에 체크인한 wasm 파일도 필요 없다 — **wat 이 단일 진실**이 되고 네이티브 의존은 0이다.
+ *
+ * 주의: Kotlin 은 블록 주석이 **중첩**되므로 주석 안에 슬래시+별 조합을 쓰면 안 된다.
+ * 그러면 주석이 닫히지 않아 스크립트 나머지가 통째로 먹히고, 태스크가 조용히 사라진다(경험).
+ */
+abstract class Wat2WasmTask : DefaultTask() {
+    @get:org.gradle.api.tasks.InputDirectory
+    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+    abstract val watDir: org.gradle.api.file.DirectoryProperty
+
+    @get:org.gradle.api.tasks.OutputDirectory
+    abstract val outputDir: org.gradle.api.file.DirectoryProperty
+
+    @org.gradle.api.tasks.TaskAction
+    fun convert() {
+        val out = outputDir.asFile.get()
+        out.mkdirs()
+        // 입력 .wat 이 사라지면 산출 .wasm 도 사라져야 한다 (잔재가 리소스로 실리는 것 방지).
+        out.listFiles()?.forEach { it.delete() }
+        val wats = watDir.asFile.get().listFiles()?.filter { it.name.endsWith(".wat") }?.sorted().orEmpty()
+        check(wats.isNotEmpty()) { "wasm-lib 에 .wat 이 없다" }
+        for (wat in wats) {
+            val wasm = Wat2Wasm.parse(wat.readText())
+            File(out, wat.name.removeSuffix(".wat") + ".wasm").writeBytes(wasm)
+            logger.lifecycle("wat2wasm: ${wat.name} (${wasm.size} bytes)")
+        }
+    }
+}
+
+val generateWatModules by tasks.registering(Wat2WasmTask::class) {
+    group = "code generation"
+    description = "wasm-lib/*.wat 을 endive wabt 로 .wasm 으로 변환"
+    watDir.set(layout.projectDirectory.dir("wasm-lib"))
+    outputDir.set(layout.buildDirectory.dir("generated/wat"))
+}
+
 val generateWasmAot by tasks.registering(GenerateEndiveModules::class) {
     group = "code generation"
     description = "endive build-time-compiler 를 인프로세스로 실행해 wasm → Java/클래스 생성"
@@ -118,8 +162,10 @@ sourceSets {
         // jar 에 머신 클래스를 포함시키기 위해 main output 에도 추가
         output.dir(generatedClassDir, "builtBy" to generateWasmAot)
         resources {
-            // src/main/resources 는 기본 포함. 생성된 AOT 리소스만 추가.
+            // src/main/resources 는 기본 포함. 생성된 AOT 리소스 + wat2wasm 산출물 추가.
+            // provider 로 넘기면 Gradle 이 태스크 의존까지 추론한다 (별도 dependsOn 불필요).
             srcDir(generatedResourcesDir)
+            srcDir(generateWatModules.map { it.outputDir })
         }
     }
 }
