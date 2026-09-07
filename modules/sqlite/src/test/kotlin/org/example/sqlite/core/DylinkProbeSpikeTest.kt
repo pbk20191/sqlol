@@ -12,6 +12,7 @@ import run.endive.runtime.ImportGlobal
 import run.endive.runtime.ImportMemory
 import run.endive.runtime.ImportValues
 import run.endive.runtime.Instance
+import run.endive.runtime.Store
 import run.endive.wasm.Parser
 import run.endive.wasm.types.MutabilityType
 import run.endive.wasm.types.ValType
@@ -86,6 +87,38 @@ class DylinkProbeSpikeTest {
                     .build()
             )
             .withStart(false).build()
+
+    /**
+     * **로더의 바인딩 단계** — endive `Store` 로 배선한다. 손수 만든 `HostFunction` 브리지보다 정확하다:
+     *  ⓐ `register` 가 export 타입을 `instance.exportType` 에서 그대로 가져온다(수동 타입섹션 조회 불필요)
+     *  ⓑ `ImportFunction.exportAsImport` 가 **`sourceInstance`** 를 채운다 — 주석 그대로
+     *     "source instance for cross-module canonical type matching", 즉 1.1.0 #90 이 쓰는 값이다
+     *  ⓒ `env.__indirect_function_table` / `env.__stack_pointer` 가 대상 인스턴스의 export 에서
+     *     자동으로 잡힌다 → **child 에 바인딩하면 그 child 의 테이블·SP 가 자동 선택**된다(불변식 8)
+     *  ⓓ main 이 export 하지 않는 심볼은 애초에 안 잡혀 **링크 시점에 크게 실패**한다 — 손수 배선은
+     *     없는 export 를 가리키는 죽은 바인딩을 만들어 호출 시점까지 숨겼다(실제로 `__wasi_init_tp` 로 겪음)
+     *
+     * ⚠️ 순서 주의: main 도 `__memory_base`/`__table_base` 를 export 한다(non-PIC 이라 값 0).
+     *   `register` 가 그걸 먼저 넣으므로 **반드시 뒤에서 덮어써야** 한다 (`addGlobal` = put, 나중 값 승리).
+     */
+    private fun bindToInstance(
+        rt: JvmVfsRuntime,
+        target: Instance,
+        memoryBase: Int,
+        tableBase: Int,
+    ): ImportValues {
+        fun konst(v: Int) = GlobalInstance.builder()
+            .valueLow(v.toLong()).valType(ValType.I32)
+            .mutabilityType(MutabilityType.Const).build()
+        return Store()
+            .register("env", target)                                      // ⓐⓑⓒ
+            .addMemory(ImportMemory("env", "memory", rt.main.memory()))    // main 은 memory 를 import 함
+            .addGlobal(                                                    // ⚠️ register 이후에
+                ImportGlobal("env", "__memory_base", konst(memoryBase)),
+                ImportGlobal("env", "__table_base", konst(tableBase)),
+            )
+            .toImportValues()
+    }
 
     private fun touchConcurrently(probes: List<Instance>): List<Long> {
         val barrier = CyclicBarrier(probes.size)
@@ -195,61 +228,6 @@ class DylinkProbeSpikeTest {
         }
     }
 
-    /**
-     * 실물 검증: wasi-sdk 33 의 `-fPIC -shared` 산출물(= 진짜 dylink side module)을
-     * endive 가 main 의 공유 메모리 위에 인스턴스화하는가.
-     *
-     * ext_stack.wasm 의 import: env.memory(initial=1, **non-shared 선언**) /
-     * env.__indirect_function_table / env.__stack_pointer / env.__memory_base /
-     * env.__table_base / env.sqlite3_* . main 은 이 심볼을 모두 export 한다.
-     *
-     * 테이블은 main 것(min=max=782, 증설 불가) 대신 별도 TableInstance 를 쓴다 —
-     * 여기서 확인하려는 건 "인스턴스화 + data/elem 세그먼트 적용"이고,
-     * 공유 테이블 연결은 main 을 `--growable-table` 로 재빌드한 뒤의 과제다.
-     */
-    @Test
-    fun `실제 PIC side module 이 main 메모리 위에 인스턴스화된다`() {
-        JvmVfsRuntime().use { rt ->
-            val mod = javaClass.getResourceAsStream("/ext_stack.wasm").use { Parser.parse(it) }
-            val base = rt.exports.malloc(4096)
-            val stackTop = rt.exports.malloc(STACK) + STACK
-            val sideTable = TableInstance(Table(ValType.FuncRef, TableLimits(64, 64)), 0)
-
-            fun konst(v: Int) = GlobalInstance.builder()
-                .valueLow(v.toLong()).valType(ValType.I32)
-                .mutabilityType(MutabilityType.Const).build()
-
-            val side = Instance.builder(mod)
-                .withImportValues(
-                    ImportValues.builder()
-                        .addMemory(ImportMemory("env", "memory", rt.main.memory()))
-                        .addTable(ImportTable("env", "__indirect_function_table", sideTable))
-                        .addGlobal(
-                            ImportGlobal("env", "__memory_base", konst(base)),
-                            ImportGlobal("env", "__table_base", konst(0)),
-                            ImportGlobal(
-                                "env", "__stack_pointer",
-                                GlobalInstance.builder()
-                                    .valueLow(stackTop.toLong()).valType(ValType.I32)
-                                    .mutabilityType(MutabilityType.Var).build()
-                            ),
-                        )
-                        .addFunction(*mainFunctionImports(rt, mod))
-                        .build()
-                )
-                .withStart(false).build()
-
-            // 데이터 재배치가 있는 모듈만 이 export 를 갖는다 (이 확장은 rodata 만 있어 없음).
-            val es = mod.exportSection()
-            val exportNames = (0 until es.exportCount()).map { es.getExport(it).name() }
-            if ("__wasm_apply_data_relocs" in exportNames) side.export("__wasm_apply_data_relocs").apply()
-
-            val entry = side.export("sqlite3_probe_init")   // 로더가 sqlite3_auto_extension 에 넘길 진입점
-            println("[spike] side module 인스턴스화 성공. exports=$exportNames, elem[0] ref=${sideTable.ref(0)}")
-            assertTrue(sideTable.ref(0) != 0, "elem 세그먼트가 __table_base 기준으로 적용돼야 함")
-            assertTrue(entry != null)
-        }
-    }
 
     /**
      * **end-to-end**: 확장을 main 의 진짜 테이블에 끼우고 SQL 로 호출한다.
@@ -268,11 +246,12 @@ class DylinkProbeSpikeTest {
     fun `확장을 main 테이블에 끼워 SQL 로 호출한다`() {
         JvmVfsRuntime().use { rt ->
             val mem = rt.main.memory()
-            // endive 1.1.0 이 교차 모듈 타입을 구조적으로 비교하므로 **미정렬 원본** 그대로 쓴다
-            // (1.0.1 에선 타입 순서를 맞춘 정렬 변종이 필요했다 — 함정 5)
-            val mod = javaClass.getResourceAsStream("/ext_stack.wasm").use { Parser.parse(it) }
+            // 채택 툴체인(sdk34 threads-PIC) 산출물. 타입 순서는 **맞추지 않은 원본**이다 —
+            // vecish 는 이 모듈에서 type[5], main 에서 같은 시그니처는 type[1] 이다.
+            // endive 1.1.0 이 교차 모듈 타입을 구조적으로 비교하므로 그대로 호출된다(함정 5 해소).
+            val mod = javaClass.getResourceAsStream("/ext_thr34.wasm").use { Parser.parse(it) }
 
-            val memBase = rt.exports.malloc(16)                       // ② dylink mem_size=12
+            val memBase = rt.exports.malloc(16)                       // ② dylink mem_size=16, p2align=2
             val table = rt.main.table(0)
             val tableBase = table.grow(1, REF_NULL, rt.main)          // ③ dylink table_size=1
             assertTrue(tableBase >= 0, "테이블 증설 실패 — --growable-table 재빌드가 안 된 wasm")
@@ -282,22 +261,17 @@ class DylinkProbeSpikeTest {
                 .valueLow(v.toLong()).valType(ValType.I32)
                 .mutabilityType(MutabilityType.Const).build()
 
-            val side = Instance.builder(mod)                          // ④⑤
-                .withImportValues(
-                    ImportValues.builder()
-                        .addMemory(ImportMemory("env", "memory", mem))
-                        .addTable(ImportTable("env", "__indirect_function_table", table))
-                        .addGlobal(
-                            ImportGlobal("env", "__memory_base", konst(memBase)),
-                            ImportGlobal("env", "__table_base", konst(tableBase)),
-                            ImportGlobal(
-                                "env", "__stack_pointer",
-                                rt.main.exports().global("__stack_pointer")
-                            ),
-                        )
-                        .addFunction(*mainFunctionImports(rt, mod))
-                        .build()
-                )
+            // ④⑤ 배선은 endive 의 `Store` 로 한다 — 손수 만든 HostFunction 브리지보다 정확하다:
+            //   ⓐ register 가 export 타입을 instance.exportType 에서 그대로 가져온다
+            //   ⓑ ImportFunction.exportAsImport 가 **sourceInstance** 를 채운다
+            //      ("source instance for cross-module canonical type matching" — 1.1.0 #90 이 쓰는 값)
+            //   ⓒ env.__indirect_function_table 도 main 의 export 에서 자동으로 잡힌다
+            println(
+                "[spike] main 이 export 한 __memory_base = " +
+                    rt.main.exports().global("__memory_base").value + " (0 이면 덮어쓰기 필수)"
+            )
+            val side = Instance.builder(mod)
+                .withImportValues(bindToInstance(rt, rt.main, memBase, tableBase))
                 .withStart(false).build()
 
             fun call(name: String, vararg a: Long) = rt.main.export(name).apply(*a)[0]
@@ -327,84 +301,16 @@ class DylinkProbeSpikeTest {
     }
 
     /**
-     * **함정 5 해소 확인 (endive 1.1.0)**: 공유 테이블을 통한 `call_indirect` 가 **모듈 경계를 넘는다.**
+     * **(sdk33 non-threads 경로의 기록)** 그 툴체인 산출물은 data 세그먼트가 **active** 라
+     * 인스턴스마다 재적용되어, 이미 돌고 있는 확장의 정적 상태를 새 인스턴스가 초기값으로
+     * 되돌린다. probe_data.wasm(손으로 쓴 wat, active 세그먼트)로 그 동작을 보존한다.
      *
-     * 1.0.1 까지는 `verifyIndirectCallByTypeIdx`(및 AOT 의 같은 로직)가 함수 타입을 **타입 인덱스
-     * 숫자로** 비교했다. 인덱스는 모듈마다 자기 타입 섹션 기준이라 교차 모듈에선 의미가 없어,
-     * 같은 `(i32,i32,i32)->nil` 이 main 에선 type[1] / 확장에선 type[5] 라는 이유만으로
-     * "indirect call type mismatch" 로 트랩했다.
-     *
-     * endive 1.1.0 의 *Fix CALL_INDIRECT cross-module type index resolution (#88/#90)* 로 해소.
-     * → **로더의 타입 섹션 리맵 리라이터가 불필요해졌다.** 이 테스트는 그 사실을 못박는다
-     *   (`ext_stack.wasm` = 타입 순서를 맞추지 **않은** 원본 산출물).
+     * 채택 툴체인(sdk34 threads-PIC)은 passive + `__wasm_init_memory` 라 재적용이 없다 —
+     * 아래 `sdk34 threads-PIC 은 data 를 인스턴스마다 재적용하지 않는다` 와 대조쌍이다.
+     * 두 테스트가 함께 "왜 확장 툴체인을 34 로 고정하는가"의 근거가 된다.
      */
     @Test
-    fun `타입 인덱스가 어긋난 side module 도 교차 호출된다`() {
-        JvmVfsRuntime().use { rt ->
-            val mem = rt.main.memory()
-            val mod = javaClass.getResourceAsStream("/ext_stack.wasm").use { Parser.parse(it) }
-            val memBase = rt.exports.malloc(16)
-            val table = rt.main.table(0)
-            val tableBase = table.grow(1, REF_NULL, rt.main)
-
-            fun konst(v: Int) = GlobalInstance.builder()
-                .valueLow(v.toLong()).valType(ValType.I32)
-                .mutabilityType(MutabilityType.Const).build()
-
-            val side = Instance.builder(mod)
-                .withImportValues(
-                    ImportValues.builder()
-                        .addMemory(ImportMemory("env", "memory", mem))
-                        .addTable(ImportTable("env", "__indirect_function_table", table))
-                        .addGlobal(
-                            ImportGlobal("env", "__memory_base", konst(memBase)),
-                            ImportGlobal("env", "__table_base", konst(tableBase)),
-                            ImportGlobal("env", "__stack_pointer", rt.main.exports().global("__stack_pointer")),
-                        )
-                        .addFunction(*mainFunctionImports(rt, mod))
-                        .build()
-                )
-                .withStart(false).build()
-
-            fun call(name: String, vararg a: Long) = rt.main.export(name).apply(*a)[0]
-            fun cstr(s: String): Int = rt.exports.malloc(s.length + 1).also { mem.writeCString(it, s) }
-
-            val ppDb = rt.exports.malloc(4)
-            check(call("sqlite3_open", cstr(":memory:").toLong(), ppDb.toLong()) == 0L)
-            val db = mem.readI32(ppDb)
-            check(side.export("sqlite3_probe_init").apply(db, 0L, 0L)[0] == 0L)
-
-            val ppStmt = rt.exports.malloc(4)
-            check(call("sqlite3_prepare_v2", db, cstr("SELECT vecish('abc')").toLong(), -1L, ppStmt.toLong(), 0L) == 0L)
-            val stmt = mem.readI32(ppStmt)
-
-            assertEquals(SQLITE_ROW, call("sqlite3_step", stmt), "타입 인덱스가 어긋난 채로도 호출돼야 함")
-            val len = call("sqlite3_column_bytes", stmt, 0L)
-            println("[spike] 타입 미정렬 모듈 교차 호출 결과 = $len 바이트 (128 이면 함정 5 해소)")
-            assertEquals(128L, len)
-            call("sqlite3_finalize", stmt)
-            call("sqlite3_close", db)
-        }
-    }
-
-    /**
-     * **불변식 8 의 대가 (확인됨 — 함정 6)**: 확장 인스턴스를 child 마다 만들면
-     * **data 세그먼트가 매 인스턴스화마다 재적용되어 확장의 정적 상태를 초기값으로 되돌린다.**
-     *
-     * 워커가 지연 생성되는 우리 구조에서는 조용한 데이터 손실이다 — 이미 돌고 있는 확장의 상태를
-     * 새 워커가 붙는 순간 날린다. probe_data.wasm 은 초기값 42 를 갖고, 99 로 바꾼 뒤 두 번째
-     * 인스턴스를 만들면 42 로 되돌아온다 (실측).
-     *
-     * → **로더 요구사항**: 첫 인스턴스만 원본 모듈로 로드(+`__wasm_apply_data_relocs`)하고,
-     *   이후 child 인스턴스는 **data 섹션을 제거한 모듈 변종**으로 만들어야 한다. base 가 모든
-     *   인스턴스에서 동일하므로 재적용 없이도 메모리 내용은 이미 올바르다.
-     *   (대안인 "인스턴스화 전후로 데이터 영역 저장/복원"은 다른 워커가 동시에 도는 공유
-     *    메모리에서 경합이라 기각.)
-     *
-     * 이 테스트는 endive 의 현 동작을 못박는 회귀 가드다 — 동작이 바뀌면 로더 요구사항도 바뀐다.
-     */
-    @Test
-    fun `data 세그먼트는 인스턴스마다 재적용된다`() {
+    fun `active data 세그먼트는 인스턴스마다 재적용된다`() {
         JvmVfsRuntime().use { rt ->
             val mem = rt.main.memory()
             val mod = javaClass.getResourceAsStream("/probe_data.wasm").use { Parser.parse(it) }
@@ -467,18 +373,7 @@ class DylinkProbeSpikeTest {
 
             val r = runCatching {
                 Instance.builder(mod)
-                    .withImportValues(
-                        ImportValues.builder()
-                            .addMemory(ImportMemory("env", "memory", rt.main.memory()))
-                            .addTable(ImportTable("env", "__indirect_function_table", table))
-                            .addGlobal(
-                                ImportGlobal("env", "__memory_base", konst(base)),
-                                ImportGlobal("env", "__table_base", konst(tableBase)),
-                                ImportGlobal("env", "__stack_pointer", rt.main.exports().global("__stack_pointer")),
-                            )
-                            .addFunction(*mainFunctionImports(rt, mod))
-                            .build()
-                    )
+                    .withImportValues(bindToInstance(rt, rt.main, base, tableBase))
                     .withStart(false).build()
             }
             println("[spike] sdk34 threads-PIC 교차 SDK 인스턴스화 = " + (r.exceptionOrNull()?.message ?: "성공(패치 불필요)"))
@@ -581,18 +476,6 @@ class DylinkProbeSpikeTest {
             assertNotEquals(42L, v, "zero-init 없이도 초기화됐다 — 이 요구사항을 재검토할 것")
         }
     }
-
-    /** side module 의 `env.<sqlite3_*>` import 를 main 의 같은 이름 export 로 잇는다 (로더가 할 일). */
-    private fun mainFunctionImports(rt: JvmVfsRuntime, mod: run.endive.wasm.WasmModule): Array<ImportFunction> =
-        mod.importSection().stream().toList()
-            .filter { it.importType() == run.endive.wasm.types.ExternalType.FUNCTION }
-            .map { imp ->
-                val name = imp.name()
-                val sig = mod.typeSection().getType((imp as run.endive.wasm.types.FunctionImport).typeIndex())
-                HostFunction("env", name, sig.params(), sig.returns()) { _: Instance, a: LongArray ->
-                    rt.main.export(name).apply(*a)
-                } as ImportFunction
-            }.toTypedArray()
 
     /** 정적 데이터는 __memory_base 를 통해 인스턴스 간 공유되어야 한다 (sqlite 가 포인터를 공유메모리에 보관). */
     @Test

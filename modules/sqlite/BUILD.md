@@ -79,8 +79,8 @@
 > - 함정 7 (§14): 예약 영역 **zero-init 누락 = data 초기화 통째 실패**. once-only 플래그가 그 영역에
 >   살아 쓰레기 값이 "초기화됨"으로 읽힌다(실측 -1). `mem_size` > data 세그먼트 합(=.bss)도 같은 이유.
 >
-> **검증 그물:** :modules:sqlite **69** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
-> dylink 스파이크 12 포함) + :modules:sqlite-jdbc **464**
+> **검증 그물:** :modules:sqlite **67** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
+> dylink 스파이크 10 포함) + :modules:sqlite-jdbc **464**
 > (스킵 23 = 업스트림 자체 + 저널 시맨틱 2 — 상시 WAL 에선 우리가 정답). JDBC 코퍼스 = xerial 무수정.
 > 빌드: `WASI_SDK=… ./wasm-lib/build.sh` → out/*.wasm 을 chicory-aot/ 복사 → gradle 이 AOT 재생성.
 >
@@ -1082,6 +1082,68 @@ wasi-libc 갱신의 `struct pthread`/`start_args` 영향은 없었다. 배포 �
 > 교훈: 이 항목은 "업스트림 수정을 기다리지 말자"고 판단해 우회를 설계했었는데, 회귀 가드를
 > **"고쳐지면 실패하도록"** 심어둔 덕에 업스트림 수정을 즉시 감지해 우회를 통째로 버릴 수 있었다.
 
+### 로더 바인딩 = endive `Store` (2026-09-07)
+
+**정정**: 앞서 "endive 에 모듈 간 링크가 없어 host function 브리지를 손수 만들어야 한다"고 적었는데,
+`run.endive.runtime.Store` 가 바로 그 링커다. `register(name, instance)` 가 인스턴스의 export 섹션을
+훑어 `(name, exportName)` 키로 전부 등록한다. (JVM 경유 자체는 남는다 — `ImportFunction.exportAsImport`
+의 핸들이 `(inst, args) -> f.apply(args)` 다. 없어진 건 *우리가 그걸 작성하는 일*이다.)
+
+```kotlin
+Store()
+  .register("env", target)                                    // 대상 인스턴스의 export 전부 → env.*
+  .addMemory(ImportMemory("env", "memory", rt.main.memory()))  // main 은 memory 를 import 하므로 직접
+  .addGlobal(                                                  // ⚠️ register **이후에** 덮어쓴다
+      ImportGlobal("env", "__memory_base", konst(memoryBase)),
+      ImportGlobal("env", "__table_base",  konst(tableBase)),
+  )
+  .toImportValues()
+```
+
+손수 배선보다 **정확한** 이유 4가지:
+
+1. export 타입을 `instance.exportType(name)` 에서 그대로 가져온다 — 타입 섹션 수동 조회 불필요.
+2. `exportAsImport` 가 **`sourceInstance`** 를 채운다. 주석 그대로 *"source instance for cross-module
+   canonical type matching"* — **1.1.0 의 #90 수정이 쓰는 값**이다. 손수 만든 `HostFunction` 은 이걸
+   비워 두므로, 교차 모듈 정합성을 우연에 맡기게 된다.
+3. `env.__indirect_function_table` / `env.__stack_pointer` 가 대상 인스턴스의 export 에서 자동으로
+   잡힌다 → **child 에 바인딩하면 그 child 의 테이블·SP 가 자동 선택**된다(불변식 8 이 공짜로 지켜진다).
+4. **없는 export 는 링크 시점에 크게 실패한다.** 손수 배선은 모듈이 선언한 import 이름을 그대로
+   `main.export(name)` 에 매핑했는데, main 에 그 export 가 없으면 **죽은 바인딩**이 되어 호출 시점까지
+   숨는다. 실제로 겪었다 ↓
+
+> **`__wasi_init_tp` 사건**: wasi-sdk **34 로 main 을 재빌드하자 `__wasi_init_tp` export 가 사라졌다.**
+> sdk33 으로 빌드한 확장은 그걸 import 하므로 이제 붙지 않는다. 손수 배선에서는 `withStart(false)` 라
+> 그 함수가 호출되지 않아 **아무 증상이 없었다** — `Store` 로 바꾼 순간 `UnlinkableException` 으로
+> 즉시 드러났다. 확장 툴체인을 sdk34 로 고정한 결정이 여기서 한 번 더 정당화된다(sdk34 threads-PIC
+> 산출물은 `__wasi_init_tp` 를 import 하지 않는다).
+
+> **함정: `register` 가 base 를 가린다.** main 은 non-PIC 이라 `__memory_base`/`__table_base` 를
+> **값 0 으로 export** 한다(실측 0). `register` 가 그걸 먼저 store 에 넣으므로, 우리가 할당한 base 로
+> **반드시 뒤에서 덮어써야** 한다. `addGlobal` 은 `put` 이라 나중 값이 이긴다.
+
+### 기각 — `externref` 기반 VFS 핸들 (2026-09-07)
+
+"os_jvm VFS 를 `externref` 를 받아 생성하고 install 한다"는 안을 검토했다. **메커니즘은 실재한다**:
+`static __externref_t reftab[0];` 가 `table[0] type=externref` 를 만들고 `__builtin_wasm_table_get/
+set/grow/size` 가 진짜 `table.*` 명령으로 나온다(실측). `externref` 파라미터 host import 도 성립하며
+endive 쪽에는 `WasmFunctionHandle.applyWithRefs` 가 있다.
+
+**그런데 우리 실행 모델과 모순이다**: 참조 타입은 linear memory 에 저장할 수 없고(실측: `&r` →
+*cannot take address of WebAssembly reference*, `__externref_t *p` → *pointer to WebAssembly reference
+type is not allowed*, struct 필드 대입 → LLVM 백엔드 `Cannot select: store funcref`), 그래서 핸들의
+**인덱스**를 공유 메모리에 둘 수밖에 없다. 그런데 **테이블은 인스턴스별 사본**이라 child A 가 넣은
+슬롯 5 를 child B 는 자기 슬롯 5 로 읽는다 — 인덱스는 전역, 테이블은 지역. 우회로 테이블을 `env` 에서
+import 해 JVM 이 하나만 공급하면 정합성은 맞지만 **객체를 JVM 이 들고 있는 셈**이라 i32 레지스트리
+대비 이득이 사라진다. 게다가 main 은 AOT 라 externref 테이블은 **AOT 표면의 신규 기능**이 된다.
+
+**다만 아이디어의 핵심은 유효하다 — 채택 후보로 남긴다**: 현재 VFS import 6종이 **호출마다**
+`readCString` + `ConcurrentHashMap` 조회를 한다(`lock`/`unlock`/`check_reserved`/`shm_map`/`shm_lock`/
+`shm_unmap` 전부). 경로는 변하지 않는데도 매번 UTF-8 디코드 + String 할당이다. → **`xOpen` 에서 JVM 이
+i32 핸들을 발급하고 이후 호출은 핸들만 넘긴다.** 새 wasm 기능 표면 0, 수명이 `xOpen`/`xClose` 에 명시적
+으로 묶임(§11.2 "훅 키 수명" 부류를 구조적으로 차단), 그리고 os_jvm 의 import 표면이 줄어 **분리 자체가
+쉬워진다**. 효과 측정은 WAL 벤치로.
+
 ### 함정 7 — 예약 영역 zero-init 은 선택이 아니다 (2026-09-03)
 
 명세는 로더에게 `memorysize` 만큼 예약하고 **0 으로 초기화**하라고 요구한다. 두 가지 이유로
@@ -1163,11 +1225,11 @@ PIE/non-PIE 양쪽 + dlopen 류 호스트 함수까지 구현한 동적 링커�
   참고: shared 메모리 모듈이면 LLD 가 `__wasm_init_memory`(once-only data init) 를 start 로 달지만,
   우리는 `withStart(false)` 이고 endive 가 active data 세그먼트를 자체 적용하므로 그 경로는 안 탄다.
 - 스파이크 자산 `src/test/resources/`: `probe.wasm` = 손으로 쓴 wat(PIC side module 흉내).
-  `ext_stack.wasm` = wasi-sdk 33 `-fPIC -shared` 산출물을 **wat 왕복으로 공유메모리 import 패치**한 것
-  (그래서 `dylink.0` 가 없다 — 값은 원본에서 읽어 테스트에 하드코딩: mem_size=12, table_size=1).
-  타입 순서는 **맞추지 않은 원본**이라 함정 5 해소의 증거물 역할을 한다
-  (1.0.1 시절의 정렬 변종 `ext_aligned.wasm` 은 불필요해져 삭제).
+  `ext_thr34.wasm` = **채택 툴체인(sdk34 threads-PIC) 산출물, 무패치**. end-to-end 와 교차 SDK 호환
+  테스트가 이걸 쓴다. 타입 순서는 맞추지 않은 원본(`vecish` = type[5], main 의 같은 시그니처 = type[1])
+  이라 **함정 5 해소의 증거물** 역할도 한다. dylink: mem_size=16, mem_p2align=2, table_size=1.
+  `ext_stack.wasm`(sdk33 산출물 + wat 왕복 패치)은 sdk34 main 이 `__wasi_init_tp` 를 더 이상 export
+  하지 않아 **붙지 않는다** — 테스트에서 빠졌고, 1.0.1 시절 정렬 변종 `ext_aligned.wasm` 은 삭제했다.
   `probe_data.wasm` = 초기값 42 짜리 data 세그먼트만 가진 최소 모듈(함정 6 재현용).
-  `ext_thr34.wasm` = **wasi-sdk 34 threads-PIC 산출물**(무패치) — 교차 SDK 호환 회귀 감시용.
   `pdata34.wasm` = sdk34 threads-PIC 의 `.data`(42) + `.bss` 모듈 — 함정 6 소멸과 함정 7 재현용.
   로더를 제대로 만들 땐 왕복 대신 바이트 패치라 `dylink.0` 가 보존된다.
