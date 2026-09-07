@@ -40,9 +40,9 @@
 >      (콜백 13종 — user_data 키 디스패치: 콜레이션은 sorter VT 에서도 호출, 스레드 스코프 금지)
 >      ├ WASI 공유 1 + RW-락 └ vfs imports: JvmVfsLocks + ShmArena(8MB arena)
 > L1   StatelessBulkMemory — 벌크 = 단건 absolute 합성 (함정 3 근원 수술)
-> L0   sqlite3-jvmvfs.wasm = sqlite 3.53.4(THREADSAFE=1) + os_jvm.c + helpers.c(재링크 2회: pthread_detach
->      keep-alive + 콜백 13종 env import/*Ptr() export) — **--export-all + --growable-table 유지 필수**
->      (후자는 dylink 확장 로드용 테이블 증설 여지 — §14), **wasi-sdk-34**, 자기재현 md5
+> L0   sqlite3-jvmvfs.wasm = sqlite 3.53.4(THREADSAFE=1) + **os_jvm.c 하나** (helpers.c 제거 —
+>      keep-alive 는 `-u,pthread_detach`, 콜백 13종은 CallbackShim + 코드 0줄 wat shim §14)
+>      — **--export-all + --growable-table + -u,pthread_detach 유지 필수**, **wasi-sdk-34**, 자기재현 md5
 > ```
 >
 > **동시성 (전부 실측 검증):** WAL 이론 그대로 — reader N 동시 + writer 1 상호 불간섭, JVM 레벨 락 0개
@@ -59,7 +59,8 @@
 >    버퍼 = sqlite3_free. libc free/malloc 과 섞으면 힙 메타데이터 오염 → "보유자 없는 락" 지연 발화.
 > 5. 콜백 디스패치 키 = user_data (스레드 무관 — sorter VT 콜레이션). 콜백 안에서 자기 워커 락/큐 재진입 금지.
 > 6. main 인스턴스 export 동시 호출 금지 — mainLock (spawn/interrupt 만 잔존).
-> 7. wasm 재빌드 시 --export-all + --growable-table + 동일 링크 플래그 (§2 build.sh 에 코드화).
+> 7. wasm 재빌드 시 --export-all + --growable-table + **-u,pthread_detach** + 동일 링크 플래그
+>    (§2 build.sh 에 코드화). `-u` 가 빠지면 링커가 pthread_detach 를 GC 해 §9 워커 종료가 깨진다.
 > 8. (§14) dylink 확장 인스턴스는 **child 당 1개 + 그 child 의 __stack_pointer 바인딩**. 단일 Instance
 >    를 여러 스레드에서 동시 호출하는 것 자체가 안전하지 않다 (파손은 타이밍 의존 — 통과 ≠ 안전).
 > 9. (§14) 확장 로더는 pthread 부트스트랩 **이후**에 붙는다 (그 전엔 child SP 초기값이 전부 동일).
@@ -79,8 +80,8 @@
 > - 함정 7 (§14): 예약 영역 **zero-init 누락 = data 초기화 통째 실패**. once-only 플래그가 그 영역에
 >   살아 쓰레기 값이 "초기화됨"으로 읽힌다(실측 -1). `mem_size` > data 세그먼트 합(=.bss)도 같은 이유.
 >
-> **검증 그물:** :modules:sqlite **67** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
-> dylink 스파이크 10 포함) + :modules:sqlite-jdbc **464**
+> **검증 그물:** :modules:sqlite **74** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
+> dylink 스파이크·로더 15 포함) + :modules:sqlite-jdbc **464**
 > (스킵 23 = 업스트림 자체 + 저널 시맨틱 2 — 상시 WAL 에선 우리가 정답). JDBC 코퍼스 = xerial 무수정.
 > 빌드: `WASI_SDK=… ./wasm-lib/build.sh` → out/*.wasm 을 chicory-aot/ 복사 → gradle 이 AOT 재생성.
 >
@@ -1200,6 +1201,41 @@ PIE/non-PIE 양쪽 + dlopen 류 호스트 함수까지 구현한 동적 링커�
   compiler`(#166) — redline 이 외부 프로젝트가 아니라 **endive 모듈**로 들어왔다. 다만 §10 의 보류 사유
   (ⓐ FFM 다운콜이 VT 를 핀 → park-carrier 전제 붕괴, ⓑ "네이티브 코드 없음" 정체성 충돌)는 **그대로
   유효**하므로 보류 유지. 접근성이 좋아졌다는 것이 채택 근거는 아니다.
+
+### helpers.c 제거 완료 (2026-09-07) — wasm 안의 우리 C 는 os_jvm.c 하나
+
+`helpers.c` 의 존재 이유는 두 가지였고 **둘 다 C 없이 대체**했다.
+
+| helpers.c 절반 | 대체 | 근거 |
+|---|---|---|
+| `pthread_detach` keep-alive | `-Wl,-u,pthread_detach` | 링커가 GC 하지 못하게 강제. export 유지 실측 |
+| 콜백 13종 `extern`+`*Ptr()` | [CallbackShim] + `wasm-lib/callbacks.wat` | 코드 0줄 shim, 실측 |
+
+**shim 메커니즘**: endive 의 `TableInstance.setRef(idx, funcId, instance)` 는 `(함수 인덱스, 소유
+인스턴스)` 쌍을 요구하고 **import 가 함수 인덱스 0..N-1 을 선점**한다. 따라서 **import 선언만 있고
+코드가 0줄인 모듈**을 인스턴스화해 두면 그 인덱스를 sqlite 의 함수 포인터(테이블 슬롯)로 심을 수 있다.
+`helpers.c` 가 LLD 를 시켜서 하던 일과 같고, C 컴파일러도 wasm 재빌드도 필요 없다.
+(`HostFnSlotSpikeTest` 가 최소 재현: `SELECT shimfn(7)` 이 JVM host function 을 호출하고 그 값을 반환.)
+
+**설계상 필수 조건 2개**:
+1. **shim 인스턴스는 host 인스턴스마다** 만들고 host function 클로저에 그 host 를 **캡처**한다.
+   슬롯 디스패치에서 endive 는 `refInstance.getMachine().call(...)` 을 하므로 host function 이 받는
+   `instance` 는 **shim** 이고 호출자를 알 수 없다. 그런데 콜백 본문은 `value_*`/`result_*` 를 위해
+   **호출한 인스턴스의 exports** 를 써야 한다 — 워커 한가운데서 main 의 export 를 부르면 main 의
+   `__stack_pointer` 를 쓰게 되어 불변식 1·6 위반이다. sorter(손자 인스턴스)까지 훅으로 덮는다.
+2. **슬롯 인덱스는 전 인스턴스 동일**해야 한다 (sqlite 가 함수 포인터를 공유 메모리에 보관).
+   부팅 때 main 기준으로 base 를 한 번 정하고, 이후 인스턴스에는 그 인덱스에 심기만 한다.
+   부팅 시 예약이라 "그 전에 생긴 child" 문제가 없다.
+
+**전환 절차(안전판)**: 먼저 `cbPtrs` 만 shim 으로 바꾸고 **wasm 은 그대로** 둔 채 JDBC 코퍼스 464 를
+통과시켜 등가성을 확인한 뒤, 그 다음 커밋에서 `helpers.c` 를 지우고 재빌드했다. 콜백은 코퍼스가
+가장 두껍게 덮는 경로라 이 순서가 위험을 크게 줄였다.
+
+**결과**: `sqlite3-jvmvfs.wasm` 의 테이블이 782 → **768** (콜백 13 + `pthread_detach` 주소 1 = 14 감소).
+크기 2272154 → 2271272. 회귀 :modules:sqlite 74 / :modules:sqlite-jdbc 464, 실패 0. 자기재현 md5 유지.
+
+**남은 것**: `os_jvm.c`. 같은 메커니즘으로 대체 가능하지만 추가 작업이 있다 —
+`sqlite3_vfs`/`sqlite3_io_methods` 구조체(sqlite3.h 공개 ABI, 16 메서드)를 Kotlin 에서 조립해야 한다.
 
 ### 그 밖의 실측 메모
 

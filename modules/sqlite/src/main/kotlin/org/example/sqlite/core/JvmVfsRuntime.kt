@@ -75,6 +75,9 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
     private fun envOf(i: Instance): CallbackEnv =
         envCache.computeIfAbsent(i) { CallbackEnv(JvmVfsModule_ModuleExports(it), it.memory()) }
 
+    /** [CallbackShim] 이 host 인스턴스별 [CallbackEnv] 를 얻는 통로 (같은 캐시 재사용). */
+    internal fun callbackEnvOf(i: Instance): CallbackEnv = envOf(i)
+
     private val wasi: WasiPreview1 = WasiPreview1.builder()
         .withOptions(
             WasiOptions.builder()
@@ -112,10 +115,21 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
 
     val exports = JvmVfsModule_ModuleExports(main)
 
+    /**
+     * 콜백 13종의 함수 포인터 공급자 — **`helpers.c` 의 `*Ptr()` 대체**.
+     * 코드 0줄 shim(`callbacks.wasm`)의 import 인덱스를 테이블 슬롯에 심어 만든다.
+     * 자세한 근거는 [CallbackShim] 참조.
+     */
+    internal val callbackShim = CallbackShim(this)
+
+
     init {
         exports._initialize()
         check(exports.installJvmVfs() == 0) { "install_jvm_vfs 실패" }
         arena.base = exports.malloc(ARENA_BYTES)
+        // 콜백 슬롯은 **부팅 때** 확보한다 — child 는 이 이후에만 생기므로, 훅만으로 전 인스턴스가
+        // 같은 인덱스를 갖게 된다 (지연 예약이면 그 전에 생긴 child 를 따로 추적해야 한다).
+        callbackShim.reserve()
     }
 
     /**
@@ -127,7 +141,10 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
     init {
         // child 가 만들어질 때마다 로드된 확장을 그 child 에도 붙인다 (불변식 8).
         // route A(= pthread_create 안)에서 불릴 수 있어 attachTo 는 예외를 던지지 않는다(불변식 3).
-        spawnHandle.onChildCreated = extensions::attachTo
+        spawnHandle.onChildCreated = { child ->
+            callbackShim.attachTo(child)      // 콜백 슬롯 — sorter(손자 인스턴스)까지 포함
+            extensions.attachTo(child)        // 로드된 dylink 확장
+        }
     }
 
     /**
@@ -157,14 +174,14 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
         val xBusy: Int, val xProgress: Int, val xCommit: Int, val xRollback: Int, val xUpdate: Int,
     )
 
-    val cbPtrs: CallbackPtrs by lazy {
-        CallbackPtrs(
-            exports.xFuncPtr(), exports.xStepPtr(), exports.xFinalPtr(), exports.xValuePtr(),
-            exports.xInversePtr(), exports.xDestroyPtr(), exports.xComparePtr(),
-            exports.xDestroyCollationPtr(), exports.xBusyPtr(), exports.xProgressPtr(),
-            exports.xCommitPtr(), exports.xRollbackPtr(), exports.xUpdatePtr(),
-        )
-    }
+    /**
+     * 콜백의 wasm 함수 포인터(= 테이블 인덱스) — `create_function_v2`/`collation_v2`/훅 등록에 전달.
+     *
+     * 종전에는 `helpers.c` 가 만든 슬롯(`exports.xFuncPtr()` …)을 썼다. 이제 [callbackShim] 이
+     * C 없이 같은 것을 제공한다 — sqlite 는 이 인덱스를 공유 메모리에 보관하므로 **모든 인스턴스에서
+     * 동일**해야 하고, shim 이 그 불변식을 담당한다.
+     */
+    val cbPtrs: CallbackPtrs get() = callbackShim.ptrs()
 
     /** WASI(RW-락) + thread-spawn 디스패처 + VFS(락/shm) + 공유메모리 import 배선. */
     private fun buildImports(): ImportValues {
@@ -191,66 +208,11 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
 
         val threadSpawn = HostFunction("wasi", "thread-spawn", listOf(ValType.I32), listOf(ValType.I32), spawnHandle)
 
-        // helpers.c 콜백 13종 (env.*) — user_data 키로 레지스트리 디스패치. 호출 스레드는 그 커넥션의
-        // 워커 VT(UDF/훅) 또는 sorter VT(콜레이션 가능, §9.1) — 레지스트리/CallbackEnv 모두 스레드 무관.
-        // 콜백의 JVM 예외는 wasm 프레임을 관통해 step 호출자에게 전파된다 (sqlite4j 와 동일 시맨틱).
+        // 콜백 13종은 더 이상 wasm import 가 아니다 — `helpers.c` 를 없애면서 [CallbackShim] 이
+        // 코드 0줄 shim(`callbacks.wasm`)의 import 를 테이블 슬롯에 심어 함수 포인터를 공급한다.
+        // (호출 스레드는 그 커넥션의 워커 VT 또는 sorter VT — 레지스트리/CallbackEnv 모두 스레드 무관.
+        //  콜백의 JVM 예외는 wasm 프레임을 관통해 step 호출자에게 전파된다 — sqlite4j 와 같은 시맨틱.)
         val i32 = ValType.I32
-        val i64 = ValType.I64
-        val cb = callbacks
-        fun udfOf(env: CallbackEnv, ctx: Int) = cb.udf(env.userData(ctx))
-        val callbackImports = arrayOf(
-            HostFunction("env", "xFunc", listOf(i32, i32, i32), emptyList<ValType>()) { i, a ->
-                val env = envOf(i); val ctx = a[0].toInt()
-                udfOf(env, ctx).xFunc(env, ctx, a[1].toInt(), a[2].toInt()); null
-            },
-            HostFunction("env", "xStep", listOf(i32, i32, i32), emptyList<ValType>()) { i, a ->
-                val env = envOf(i); val ctx = a[0].toInt()
-                udfOf(env, ctx).xStep(env, ctx, a[1].toInt(), a[2].toInt()); null
-            },
-            HostFunction("env", "xFinal", listOf(i32), emptyList<ValType>()) { i, a ->
-                val env = envOf(i); val ctx = a[0].toInt()
-                udfOf(env, ctx).xFinal(env, ctx); null
-            },
-            HostFunction("env", "xValue", listOf(i32), emptyList<ValType>()) { i, a ->
-                val env = envOf(i); val ctx = a[0].toInt()
-                udfOf(env, ctx).xValue(env, ctx); null
-            },
-            HostFunction("env", "xInverse", listOf(i32, i32, i32), emptyList<ValType>()) { i, a ->
-                val env = envOf(i); val ctx = a[0].toInt()
-                udfOf(env, ctx).xInverse(env, ctx, a[1].toInt(), a[2].toInt()); null
-            },
-            // sqlite 가 함수 교체/db close 시 호출하는 destructor — 레지스트리 자동 해제 통로
-            HostFunction("env", "xDestroy", listOf(i32), emptyList<ValType>()) { _, a ->
-                cb.free(a[0].toInt()); null
-            },
-            HostFunction("env", "xCompare", listOf(i32, i32, i32, i32, i32), listOf(i32)) { i, a ->
-                val m = i.memory()
-                val r = cb.collation(a[0].toInt())
-                    .compare(m.readBytes(a[2].toInt(), a[1].toInt()), m.readBytes(a[4].toInt(), a[3].toInt()))
-                longArrayOf(r.toLong())
-            },
-            HostFunction("env", "xDestroyCollation", listOf(i32), emptyList<ValType>()) { _, a ->
-                cb.free(a[0].toInt()); null
-            },
-            HostFunction("env", "xBusy", listOf(i32, i32), listOf(i32)) { _, a ->
-                longArrayOf(cb.busy(a[0].toInt()).callback(a[1].toInt()).toLong())
-            },
-            HostFunction("env", "xProgress", listOf(i32), listOf(i32)) { _, a ->
-                longArrayOf(cb.progress(a[0].toInt()).progress().toLong())
-            },
-            HostFunction("env", "xCommit", listOf(i32), listOf(i32)) { _, a ->
-                longArrayOf(cb.commit(a[0].toInt()).commit().toLong())
-            },
-            HostFunction("env", "xRollback", listOf(i32), emptyList<ValType>()) { _, a ->
-                cb.rollback(a[0].toInt()).rollback(); null
-            },
-            HostFunction("env", "xUpdate", listOf(i32, i32, i32, i32, i64), emptyList<ValType>()) { i, a ->
-                val m = i.memory()
-                cb.update(a[0].toInt())
-                    .update(a[1].toInt(), m.readCString(a[2].toInt()), m.readCString(a[3].toInt()), a[4])
-                null
-            },
-        )
         // 공유 WASI 1개 + RW-락 정책 (§9.1 — stateless 벌크 Memory(ByteArrayMemory)가 선행 조건):
         //  - writeLock: fd table 구조 변형 3종 — path_open(allocate)/fd_close(free)/fd_renumber(free+set)
         //  - readLock: 데이터플레인 fd_*/path_*/sock_*(table 은 get 만) + poll_oneoff(sleep 이 I/O 비차단)
@@ -275,7 +237,6 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
             .addFunction(*lockedWasi)
             .addFunction(threadSpawn)
             .addFunction(*vfsImports)
-            .addFunction(*callbackImports)
             .addMemory(ImportMemory("env", "memory", mem))
             .build()
     }

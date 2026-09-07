@@ -53,16 +53,18 @@ FEATURES=(
   -o "$OUT/sqlite3.wasm" "$OUT/sqlite3-full.o" \
   -Wl,--export-all,--allow-undefined
 
-# ── ② 다중 커넥션 WAL (threads + os_jvm VFS + helpers keep-alive) ───────────
+# ── ② 다중 커넥션 WAL (threads + os_jvm VFS) ────────────────────────────────
+#   helpers.c 는 제거됐다 (2026-09-07):
+#     - pthread_detach keep-alive  → 아래 `-u,pthread_detach` 로 대체 (링커가 GC 하지 못하게 강제)
+#     - 콜백 13종 extern + *Ptr()  → CallbackShim + wasm-lib/callbacks.wat (코드 0줄 shim)
+#   즉 이 wasm 에는 우리 C 가 os_jvm.c 하나만 남는다.
 "$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$AMALG/sqlite3.c" -o "$OUT/sqlite3-ts.o" \
   -I"$AMALG" -DSQLITE_THREADSAFE=1 "${FEATURES[@]}"
 "$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$SCRIPT_DIR/os_jvm.c" -o "$OUT/os_jvm.o" \
   -I"$AMALG"
-"$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$SCRIPT_DIR/helpers.c" -o "$OUT/helpers.o" \
-  -I"$AMALG"
 "$CLANG" --target=wasm32-wasip1-threads -pthread -mexec-model=reactor \
-  -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/os_jvm.o" "$OUT/helpers.o" \
-  -Wl,--shared-memory,--import-memory,--export-all,--allow-undefined,--growable-table,--initial-memory=33554432,--max-memory=2147483648
+  -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/os_jvm.o" \
+  -Wl,--shared-memory,--import-memory,--export-all,--allow-undefined,--growable-table,-u,pthread_detach,--initial-memory=33554432,--max-memory=2147483648
 
 ls -la "$OUT"/*.wasm
 echo "다음 단계: out/*.wasm 을 ../chicory-aot/ 로 복사 후 gradle 빌드(AOT 자동 재생성) + 전체 테스트"
