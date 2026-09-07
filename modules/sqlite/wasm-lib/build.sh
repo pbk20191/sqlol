@@ -15,10 +15,12 @@
 #   - threads 링크 플래그(공유메모리/initial/max)는 JvmVfsRuntime 의 MemoryLimits 와 짝.
 #   - --growable-table 필수: 없으면 __indirect_function_table 이 min=max 로 고정돼 런타임에
 #     함수 슬롯을 추가할 수 없다 (dylink side module 로드 시 elem 세그먼트 자리가 없음).
+#   - 타깃 이름은 wasm32-wasip1[-threads] 를 쓴다. wasi-sdk 34 가 구 별칭(wasm32-wasi[-threads])의
+#     **sysroot include 디렉터리를 제거**했다 — 드라이버는 별칭을 받지만 <stdio.h> 를 못 찾는다.
 set -euxo pipefail
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
-SDK="${WASI_SDK:-$HOME/Downloads/wasi-sdk-33.0-arm64-macos}"
+SDK="${WASI_SDK:-$HOME/Downloads/wasi-sdk-34.0-arm64-macos}"
 CLANG="$SDK/bin/clang"
 AMALG="$SCRIPT_DIR/../sqlite-amalgamation"
 OUT="$SCRIPT_DIR/out"
@@ -52,13 +54,13 @@ FEATURES=(
   -Wl,--export-all,--allow-undefined
 
 # ── ② 다중 커넥션 WAL (threads + os_jvm VFS + helpers keep-alive) ───────────
-"$CLANG" --target=wasm32-wasi-threads -pthread -O2 -c "$AMALG/sqlite3.c" -o "$OUT/sqlite3-ts.o" \
+"$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$AMALG/sqlite3.c" -o "$OUT/sqlite3-ts.o" \
   -I"$AMALG" -DSQLITE_THREADSAFE=1 "${FEATURES[@]}"
-"$CLANG" --target=wasm32-wasi-threads -pthread -O2 -c "$SCRIPT_DIR/os_jvm.c" -o "$OUT/os_jvm.o" \
+"$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$SCRIPT_DIR/os_jvm.c" -o "$OUT/os_jvm.o" \
   -I"$AMALG"
-"$CLANG" --target=wasm32-wasi-threads -pthread -O2 -c "$SCRIPT_DIR/helpers.c" -o "$OUT/helpers.o" \
+"$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$SCRIPT_DIR/helpers.c" -o "$OUT/helpers.o" \
   -I"$AMALG"
-"$CLANG" --target=wasm32-wasi-threads -pthread -mexec-model=reactor \
+"$CLANG" --target=wasm32-wasip1-threads -pthread -mexec-model=reactor \
   -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/os_jvm.o" "$OUT/helpers.o" \
   -Wl,--shared-memory,--import-memory,--export-all,--allow-undefined,--growable-table,--initial-memory=33554432,--max-memory=2147483648
 

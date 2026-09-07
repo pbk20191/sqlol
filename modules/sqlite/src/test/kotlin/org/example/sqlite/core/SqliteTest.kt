@@ -12,7 +12,7 @@ class SqliteTest {
     @Test
     fun `라이브러리 버전`() {
         SqliteDb.openMemory().use { db ->
-            assertEquals("3.53.1", db.libVersion)
+            assertEquals("3.53.4", db.libVersion)
         }
     }
 

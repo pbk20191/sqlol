@@ -40,9 +40,9 @@
 >      (콜백 13종 — user_data 키 디스패치: 콜레이션은 sorter VT 에서도 호출, 스레드 스코프 금지)
 >      ├ WASI 공유 1 + RW-락 └ vfs imports: JvmVfsLocks + ShmArena(8MB arena)
 > L1   StatelessBulkMemory — 벌크 = 단건 absolute 합성 (함정 3 근원 수술)
-> L0   sqlite3-jvmvfs.wasm = sqlite 3.53(THREADSAFE=1) + os_jvm.c + helpers.c(재링크 2회: pthread_detach
+> L0   sqlite3-jvmvfs.wasm = sqlite 3.53.4(THREADSAFE=1) + os_jvm.c + helpers.c(재링크 2회: pthread_detach
 >      keep-alive + 콜백 13종 env import/*Ptr() export) — **--export-all + --growable-table 유지 필수**
->      (후자는 dylink 확장 로드용 테이블 증설 여지 — §14), wasi-sdk-33, 자기재현 md5
+>      (후자는 dylink 확장 로드용 테이블 증설 여지 — §14), **wasi-sdk-34**, 자기재현 md5
 > ```
 >
 > **동시성 (전부 실측 검증):** WAL 이론 그대로 — reader N 동시 + writer 1 상호 불간섭, JVM 레벨 락 0개
@@ -132,11 +132,11 @@
 
 ## 1. 툴체인: wasi-sdk
 
-[wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases) 다운로드 (예: `wasi-sdk-33.0-arm64-macos`).
+[wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases) 다운로드 (현재 기준: `wasi-sdk-34.0-arm64-macos`).
 
 macOS는 다운로드 바이너리에 quarantine이 붙어 clang이 안 뜨므로 제거:
 ```bash
-xattr -dr com.apple.quarantine /path/to/wasi-sdk-33.0-arm64-macos
+xattr -dr com.apple.quarantine /path/to/wasi-sdk-34.0-arm64-macos
 ```
 
 ## 2. SQLite → wasm 빌드 (아말감 — autoconf/configure 불필요)
@@ -145,7 +145,7 @@ xattr -dr com.apple.quarantine /path/to/wasi-sdk-33.0-arm64-macos
 빌드 전체가 `wasm-lib/build.sh` 한 스크립트:
 
 ```bash
-WASI_SDK=/path/to/wasi-sdk-33+ ./wasm-lib/build.sh
+WASI_SDK=/path/to/wasi-sdk-34+ ./wasm-lib/build.sh
 # → wasm-lib/out/sqlite3.wasm (단일, THREADSAFE=0)
 # → wasm-lib/out/sqlite3-jvmvfs.wasm (threads + os_jvm VFS)
 # 둘을 chicory-aot/ 로 복사 → gradle 빌드가 AOT 자동 재생성 → 전체 테스트
@@ -975,7 +975,7 @@ OverlappingFileLockException 으로 잡혀 in-JVM 재오픈 불가 — 진짜 "�
 **답**: 가능. `SELECT length(vecish('abc'))` = 128 로 end-to-end 실증 — 런타임에 로드한 별도 wasm 안의
 C 함수를 sqlite 가 공유 테이블 `call_indirect` 로 호출했다. (`DylinkProbeSpikeTest`, 8 테스트)
 
-### 빌드 레시피 (확장 쪽) — **툴체인 = wasi-sdk 34, main 은 33 유지**
+### 빌드 레시피 (확장 쪽) — **툴체인 = wasi-sdk 34** (main 도 2026-09-07 부터 34)
 
 ```bash
 # 확장 전용 툴체인은 wasi-sdk 34. main(sqlite3-jvmvfs.wasm) 은 33 빌드 그대로 둔다 —
@@ -1007,12 +1007,27 @@ child 마다 TLS 블록을 잡아 `__tls_base` 를 세팅해야 한다. (sqlite-
 33→34 의 차이는 libc.so 유무가 아니라 **threads 타깃의 PIC 지원**이다. 어느 쪽이든 wasi-libc 가
 동적 링킹을 실제로 만들고 있다는 뜻이고, 이 트랙이 업스트림과 같은 방향이라는 신호.
 
-main 자체의 34 업그레이드는 **별개 과제**로 남긴다: clang 22→23 코드젠 + wasi-libc 갱신이 §9
-부트스트랩(musl `struct pthread`, `start_args{stack@0,tls@4,fn@8,arg@12}`)을 건드릴 수 있다 —
-`ARG_SENTINEL` 자가검증이 정확히 그걸 잡는 장치다. `--target=wasm32-wasi-threads` 별칭은 34 에서도
-유효하므로 `build.sh` 는 그대로 쓸 수 있다. (34 도 macOS 는 `xattr -dr com.apple.quarantine` 필요 — §1)
+**main 도 34 로 올렸다 (2026-09-07, 완료 ✓)** — 함께 아말감도 3.53.1 → **3.53.4**. 재빌드 후
+:modules:sqlite 69 / :modules:sqlite-jdbc 464 **실패 0**, 두 번 빌드해 md5 일치(자기재현 유지).
+§9 부트스트랩 무손상(`ARG_SENTINEL` 자가검증 포함 통과) — 우려했던 clang 22→23 코드젠 +
+wasi-libc 갱신의 `struct pthread`/`start_args` 영향은 없었다. 배포 전 확인한 불변식: 테이블
+`min=782, max=없음`(growable 유지) / export 7종(`pthread_detach`·`__indirect_function_table`·
+`__stack_pointer`·`install_jvm_vfs`·`xFuncPtr`·`pthread_create`·`malloc`) / 메모리 `shared 512/32768`.
+산출물: `sqlite3.wasm` 2188366→2192877, `sqlite3-jvmvfs.wasm` 2256911→2272154.
+유일한 실패는 `SqliteTest > 라이브러리 버전` 의 하드코딩 핀(3.53.1→3.53.4 로 갱신 — 아말감이 몰래
+바뀌는 걸 잡는 카나리아라 핀 자체는 유지). (34 도 macOS 는 `xattr -dr com.apple.quarantine` 필요 — §1)
 
-산출물 구조 (실측, wasi-sdk 33):
+> **build.sh 필수 수정 — 타깃 이름**: wasi-sdk 34 는 구 별칭(`wasm32-wasi`, `wasm32-wasi-threads`)의
+> **sysroot include 디렉터리를 제거했다**(33 은 구/신 이름 둘 다 있었다). 드라이버는 별칭을 계속
+> 받지만 `<stdio.h>` 를 못 찾아 아말감 컴파일이 죽는다. → `wasm32-wasip1[-threads]` 를 쓴다.
+> (이전 기록에 "별칭이 34 에서도 유효하니 build.sh 는 그대로 쓸 수 있다"고 적었던 것은 **오류** —
+> include 가 없는 파일로 시험해서 놓쳤다.)
+
+> **교훈(과정)**: 이 재빌드에는 **SDK 33→34 와 아말감 3.53.1→3.53.4 두 변화가 함께** 들어갔다.
+> 전부 통과했으니 결과적으로 문제없었지만, 깨졌다면 원인을 가리기 어려웠다. 다음에 이런 변경은
+> 한 번에 하나씩.
+
+산출물 구조 (실측, wasi-sdk 33 non-threads 기준 — 34 threads 는 위 표 참조):
 - `dylink.0` (mem_size / mem_p2align / table_size / table_p2align / needed=[libc.so])
 - import: `env.memory`, `env.__indirect_function_table`, `env.__stack_pointer`(스택 쓰는 코드가 있을 때만),
   `env.__memory_base`, `env.__table_base`, 그리고 **`env.<sqlite3_*>` 함수 import** — main 이
