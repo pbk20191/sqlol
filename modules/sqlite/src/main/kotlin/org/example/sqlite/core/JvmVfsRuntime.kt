@@ -13,6 +13,7 @@ import run.endive.wasm.types.ValType
 import run.endive.wasi.WasiOptions
 import run.endive.wasi.WasiPreview1
 import com.example.wasm.JvmVfsModule
+import org.example.sqlite.core.dylink.SideModuleRegistry
 import com.example.wasm.JvmVfsModule_ModuleExports
 import java.nio.file.Path
 import java.util.concurrent.Callable
@@ -117,6 +118,38 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
         arena.base = exports.malloc(ARENA_BYTES)
     }
 
+    /**
+     * 런타임에 로드한 sqlite 확장(dylink side module) 레지스트리 — [loadExtension] 참조.
+     * child 팬아웃을 위해 [SpawnWorkerHandle.onChildCreated] 에 연결된다.
+     */
+    internal val extensions = SideModuleRegistry(this)
+
+    init {
+        // child 가 만들어질 때마다 로드된 확장을 그 child 에도 붙인다 (불변식 8).
+        // route A(= pthread_create 안)에서 불릴 수 있어 attachTo 는 예외를 던지지 않는다(불변식 3).
+        spawnHandle.onChildCreated = extensions::attachTo
+    }
+
+    /**
+     * sqlite 확장을 **런타임에** 로드한다 (`sqlite-vec` 등).
+     *
+     * 확장은 `wasi-sdk 34` 로 이렇게 빌드한 것이어야 한다 (BUILD.md §14):
+     * ```
+     * clang --target=wasm32-wasip1-threads -pthread -O2 -fPIC -shared      *       -Wl,--unresolved-symbols=import-dynamic -o ext.wasm ext.c
+     * ```
+     * 로드 후에는 `sqlite3_auto_extension` 에 등록되어 **이후 열리는 모든 커넥션**이 자동 초기화된다.
+     *
+     * **호출 시점**: main 인스턴스 export 를 직접 부르므로(불변식 6) 커넥션을 열기 전, 런타임 셋업
+     * 단계에서 호출한다. 같은 파일을 공유하는 런타임은 [DbOwnerLock] 이 하나로 강제하므로 확장 집합은
+     * 그 런타임을 쓰는 모든 커넥션에 **누적**된다.
+     *
+     * @param name  진단 메시지용 이름 (파일명 등)
+     * @param wasm  `-fPIC -shared` 산출물 바이트
+     */
+    fun loadExtension(name: String, wasm: ByteArray) {
+        extensions.load(name, wasm)
+    }
+
     /** helpers.c 콜백의 테이블 슬롯 (wasm 함수 포인터 = 테이블 인덱스) — create_function 등에 전달. */
     class CallbackPtrs(
         val xFunc: Int, val xStep: Int, val xFinal: Int, val xValue: Int, val xInverse: Int,
@@ -218,7 +251,6 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
                 null
             },
         )
-
         // 공유 WASI 1개 + RW-락 정책 (§9.1 — stateless 벌크 Memory(ByteArrayMemory)가 선행 조건):
         //  - writeLock: fd table 구조 변형 3종 — path_open(allocate)/fd_close(free)/fd_renumber(free+set)
         //  - readLock: 데이터플레인 fd_*/path_*/sock_*(table 은 get 만) + poll_oneoff(sleep 이 I/O 비차단)
@@ -452,6 +484,13 @@ class SpawnWorkerHandle(
 
     private val executor = Executors.newThreadPerTaskExecutor(factory)
 
+    /**
+     * child 생성 직후 호출되는 훅 — [JvmVfsRuntime] 이 확장 팬아웃을 걸어 둔다.
+     * **예외를 던지지 않는 구현만** 넣을 수 있다: route A 는 `pthread_create` 안(무예외 구간, 불변식 3).
+     */
+    @Volatile
+    internal var onChildCreated: ((Instance) -> Unit)? = null
+
     /** child 인스턴스 생성 + 트램펄린 패치 — route A(eager)와 진짜 spawn(lazy) 공용. */
     private fun buildChild(instance: Instance): Instance {
         // 통합 핸들이라 parent 의 ("wasi","thread-spawn") import 가 이미 이 디스패처 —
@@ -472,6 +511,7 @@ class SpawnWorkerHandle(
         // spawnFuncIdx 가 그 안에서 thread-spawn import 의 번호)이고, imports().functions()
         // 의 추가 순서 배열과는 다른 공간이다. 테이블은 인스턴스별 사본이라 main 은 불변.
         w.table(0).setRef(0, spawnFuncIdx, w)
+        onChildCreated?.invoke(w)
         return w
     }
 

@@ -1,0 +1,131 @@
+package org.example.sqlite.core
+
+import com.example.wasm.JvmVfsModule_ModuleExports
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+/**
+ * dylink 확장 로더 ([JvmVfsRuntime.loadExtension]) 검증.
+ *
+ * `ext_state.wasm` 은 초기화 체인 전체를 SQL 한 줄로 검사하도록 만든 확장이다:
+ * `SELECT ext_state()` 가 **42** 를 내려면 아래가 전부 성립해야 한다.
+ *  - `dylink.0` 파싱 → 메모리/테이블 예약
+ *  - 예약 영역 **zero-init** — `.bss` 의 `bump` 가 0 이어야 42+0 (함정 7: 0 이 아니면
+ *    `__wasm_init_memory` 의 once-only 플래그가 "초기화됨"으로 읽혀 `.data` 가 아예 안 깔린다)
+ *  - `withStart(true)` → `__wasm_init_memory` 가 passive data 세그먼트 적용 → `.data` 의 `state`=42
+ *  - 진입점 슬롯을 테이블에 심고 `sqlite3_auto_extension` 등록
+ *  - sqlite 가 공유 테이블로 **교차 모듈 `call_indirect`** (endive 1.1.0 이 해소한 함정 5)
+ *
+ * 즉 42 라는 값 하나가 로더 6단계 전부의 통합 검사다.
+ */
+class SideModuleLoaderTest {
+
+    private val SQLITE_ROW = 100
+
+    private fun bytes(resource: String): ByteArray =
+        javaClass.getResourceAsStream(resource).use { it!!.readBytes() }
+
+    /** [exports] 로 `:memory:` 를 열고 스칼라 int 하나를 읽는다 (main/child 공용). */
+    private fun scalarInt(rt: JvmVfsRuntime, exports: JvmVfsModule_ModuleExports, sql: String): Int {
+        val pp = rt.malloc(4)
+        check(exports.sqlite3Open(rt.cString(":memory:"), pp) == 0) { "open 실패" }
+        val db = rt.mem.readInt(pp)
+        val ppStmt = rt.malloc(4)
+        val rc = exports.sqlite3PrepareV2(db, rt.cString(sql), -1, ppStmt, 0)
+        check(rc == 0) {
+            "prepare 실패 rc=$rc msg=${rt.mem.readCString(exports.sqlite3Errmsg(db))}"
+        }
+        val stmt = rt.mem.readInt(ppStmt)
+        check(exports.sqlite3Step(stmt) == SQLITE_ROW) { "step 이 ROW 를 안 냈다" }
+        val v = exports.sqlite3ColumnInt(stmt, 0)
+        exports.sqlite3Finalize(stmt)
+        exports.sqlite3CloseV2(db)
+        rt.free(pp); rt.free(ppStmt)
+        return v
+    }
+
+    @Test
+    fun `확장을 로드하면 이후 커넥션이 자동으로 갖는다`() {
+        JvmVfsRuntime().use { rt ->
+            rt.loadExtension("ext_state", bytes("/ext_state.wasm"))
+            // 커넥션은 로드 **이후** 에 연다 → sqlite3_auto_extension 경로를 지난다.
+            assertEquals(42, scalarInt(rt, rt.exports, "SELECT ext_state()"))
+        }
+    }
+
+    /**
+     * 불변식 8 — 확장은 워커(child)마다 인스턴스를 갖고 그 child 의 `__stack_pointer` 에 묶인다.
+     * 로드 **후** 생성된 워커는 [SpawnWorkerHandle.onChildCreated] 훅으로 팬아웃된다.
+     */
+    @Test
+    fun `로드 후 생긴 워커도 확장을 갖는다`() {
+        JvmVfsRuntime().use { rt ->
+            rt.loadExtension("ext_state", bytes("/ext_state.wasm"))
+            val child = rt.spawnPthread()
+            try {
+                assertEquals(42, scalarInt(rt, child.exports, "SELECT ext_state()"))
+            } finally {
+                rt.closeChild(child)
+            }
+        }
+    }
+
+    /**
+     * 반대 순서 — 워커가 먼저 있고 그 뒤에 확장을 로드해도 붙어야 한다
+     * (레지스트리가 살아 있는 child 목록에 팬아웃한다).
+     */
+    @Test
+    fun `로드 전에 있던 워커에도 확장이 붙는다`() {
+        JvmVfsRuntime().use { rt ->
+            val child = rt.spawnPthread()
+            try {
+                rt.loadExtension("ext_state", bytes("/ext_state.wasm"))
+                assertEquals(42, scalarInt(rt, child.exports, "SELECT ext_state()"))
+            } finally {
+                rt.closeChild(child)
+            }
+        }
+    }
+
+    /** 워커와 main 이 **같은 테이블 인덱스**를 봐야 한다 — 둘 다 성공하면 base 가 일치한 것. */
+    @Test
+    fun `main 과 워커가 같은 확장을 동시에 쓴다`() {
+        JvmVfsRuntime().use { rt ->
+            rt.loadExtension("ext_state", bytes("/ext_state.wasm"))
+            val child = rt.spawnPthread()
+            try {
+                assertEquals(42, scalarInt(rt, rt.exports, "SELECT ext_state()"))
+                assertEquals(42, scalarInt(rt, child.exports, "SELECT ext_state()"))
+                assertEquals(42, scalarInt(rt, rt.exports, "SELECT ext_state()"))
+            } finally {
+                rt.closeChild(child)
+            }
+            assertTrue(rt.workerErrors.isEmpty(), "워커 오류: ${rt.workerErrors}")
+        }
+    }
+
+    @Test
+    fun `dylink 섹션이 없으면 거부한다`() {
+        JvmVfsRuntime().use { rt ->
+            // probe.wasm 은 손으로 쓴 wat — side module 이 아니다.
+            val e = runCatching { rt.loadExtension("probe", bytes("/probe.wasm")) }.exceptionOrNull()
+            assertTrue(
+                e?.message?.contains("dylink.0") == true,
+                "dylink.0 없음을 이유로 거부해야 함 (실제: ${e?.message})",
+            )
+        }
+    }
+
+    @Test
+    fun `진입점이 없으면 거부한다`() {
+        JvmVfsRuntime().use { rt ->
+            // pdata34.wasm 은 진짜 side module 이지만 sqlite3_<x>_init 이 없다.
+            val e = runCatching { rt.loadExtension("pdata34", bytes("/pdata34.wasm")) }.exceptionOrNull()
+            assertTrue(
+                e?.message?.contains("sqlite3_") == true,
+                "진입점 부재를 이유로 거부해야 함 (실제: ${e?.message})",
+            )
+        }
+    }
+}
