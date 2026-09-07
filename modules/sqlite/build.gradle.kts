@@ -196,4 +196,15 @@ tasks.named("clean") {
 
 tasks.test {
     useJUnitPlatform()
+
+    // 성능 벤치는 평소 @Disabled 다 (일반 스위트에 부하 안 줌). `-Pbench` 로 켠다:
+    //   ./gradlew :modules:sqlite:test -Pbench --tests "*MemstatusBenchTest"
+    // (Gradle 의 -D 는 테스트 JVM 으로 전달되지 않으므로 여기서 명시적으로 넘긴다)
+    if (project.hasProperty("bench")) {
+        systemProperty(
+            "junit.jupiter.conditions.deactivate",
+            "org.junit.jupiter.engine.extension.DisabledCondition",
+        )
+        testLogging { showStandardStreams = true }
+    }
 }
