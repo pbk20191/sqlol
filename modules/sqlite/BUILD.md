@@ -80,7 +80,7 @@
 > - 함정 7 (§14): 예약 영역 **zero-init 누락 = data 초기화 통째 실패**. once-only 플래그가 그 영역에
 >   살아 쓰레기 값이 "초기화됨"으로 읽힌다(실측 -1). `mem_size` > data 세그먼트 합(=.bss)도 같은 이유.
 >
-> **검증 그물:** :modules:sqlite **74** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
+> **검증 그물:** :modules:sqlite **75** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
 > dylink 스파이크·로더 15 포함) + :modules:sqlite-jdbc **464**
 > (스킵 23 = 업스트림 자체 + 저널 시맨틱 2 — 상시 WAL 에선 우리가 정답). JDBC 코퍼스 = xerial 무수정.
 > 빌드: `WASI_SDK=… ./wasm-lib/build.sh` → out/*.wasm 을 chicory-aot/ 복사 → gradle 이 AOT 재생성.
@@ -1236,6 +1236,38 @@ PIE/non-PIE 양쪽 + dlopen 류 호스트 함수까지 구현한 동적 링커�
 
 **남은 것**: `os_jvm.c`. 같은 메커니즘으로 대체 가능하지만 추가 작업이 있다 —
 `sqlite3_vfs`/`sqlite3_io_methods` 구조체(sqlite3.h 공개 ABI, 16 메서드)를 Kotlin 에서 조립해야 한다.
+
+### endive 기능 채택 정리 (2026-09-07)
+
+목표는 endive 가 주는 것을 최대한 쓰는 것이었고, 실익을 따져 **둘 채택 / 둘 기각**으로 정리했다.
+
+| endive 기능 | 판정 | 근거 |
+|---|---|---|
+| **linking (`Store`)** | **채택 ✓** | 아래 |
+| **wabt (`Wat2Wasm`)** | **채택 ✓** | wat→wasm 을 빌드타임 생성 → 체크인 바이너리 제거, 외부 도구 불필요, 네이티브 의존 0 유지 |
+| `HostModuleProcessor` | 기각 | 아래 |
+| `WasmModuleProcessor` | 기각 | `@WasmModuleInterface` 가 주는 typed exports/imports 는 **`build-time-compiler` 가 이미 준다**(`JvmVfsModule_ModuleExports`). 남는 용처는 로드한 확장의 typed 인터페이스인데 확장은 **런타임에 정해지므로** 컴파일타임 인터페이스가 성립하지 않는다 |
+
+**linking 채택 범위**: 호스트 import 전부를 런타임당 [Store] 하나에 모으고 **main 과 모든 child** 가
+그것을 쓴다. `(module, name)` 키라 **이름 기준** 배선이 되는데, 이게 실제 함정을 하나 없앤다 —
+종전 `buildChild` 는 `instance.imports().functions()`(= **추가 순서** 배열)를 복사했고 그 배열의
+인덱스가 모듈 import 인덱스 공간과 달라서 "인덱스로 인덱싱/교체 금지" 주의가 붙어 있었다.
+확장 로더의 바인딩도 `Store.register("env", target)` 을 쓴다(§14 의 Store 절 — `sourceInstance` 를
+채워 주는 것이 1.1.0 의 교차 모듈 타입 매칭에 필요하고, 없는 export 는 링크 시점에 실패한다).
+부팅 미완 대비 폴백이 `buildChild` 에 남아 있으나 정상 경로에서는 타지 않으며,
+`워커 import 는 Store 경로로 배선된다` 가 폴백 횟수 0 을 감시한다(폴백이 조용히 살아나 Store 배선이
+죽은 코드가 되는 것을 막는다).
+
+**`HostModuleProcessor` 기각 근거**: 이득은 "13종 시그니처를 `callbacks.wat` 과 `CallbackShim`
+두 곳에서 손으로 맞추는 것"을 한 곳으로 줄이는 것 + `@CString` 마샬링 생성이다. 그런데
+- 그것은 `javax.annotation.processing.Processor` 라 Kotlin 에서 쓰려면 **kapt** 가 필요하고 kapt 는
+  유지보수 모드다(제안: 사용자). **KSP 로는 javax 프로세서를 실행할 수 없다.**
+- kapt 를 피하려면 해당 클래스를 **Java** 로 둬야 한다(모듈에 이미 `compileJava` 가 돌아 가능하고,
+  애노테이션 클래스가 `toHostFunctions()` 를 직접 노출하면 Kotlin↔Java 순환도 없다). 다만 Kotlin
+  전용 모듈에 Java 파일이 들어온다.
+- `@CString` 의 이득은 VFS 를 **i32 핸들**로 바꾸면 문자열이 사라져 크게 줄어든다(§14 채택 후보).
+→ 대안으로 **shim 모듈 바이너리를 Kotlin 이 직접 합성**(type+import 섹션뿐이라 LEB128 인코딩 소량)하면
+  단일 진실이 Kotlin 한 곳이 되고 wat·빌드태스크·프로세서가 모두 불필요하다. 아직 미구현 — 후보로 남긴다.
 
 ### 그 밖의 실측 메모
 

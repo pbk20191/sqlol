@@ -6,6 +6,7 @@ import run.endive.runtime.ImportMemory
 import run.endive.runtime.ImportValues
 import run.endive.runtime.Instance
 import run.endive.runtime.Memory
+import run.endive.runtime.Store
 import run.endive.runtime.WasmFunctionHandle
 import run.endive.wasm.types.ExternalType
 import run.endive.wasm.types.MemoryLimits
@@ -108,9 +109,12 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
         workerErrors.add(e)
     }
 
+    /** 호스트 import 스토어 — main/child 공용 (아래 [buildHostStore]). */
+    private val hostStore: Store = buildHostStore()
+
     val main: Instance = Instance.builder(module)
         .withMachineFactory(JvmVfsModule::create)
-        .withImportValues(buildImports())
+        .withImportValues(hostStore.toImportValues())
         .withStart(false).withInitialize(true).build()
 
     val exports = JvmVfsModule_ModuleExports(main)
@@ -141,6 +145,8 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
     init {
         // child 가 만들어질 때마다 로드된 확장을 그 child 에도 붙인다 (불변식 8).
         // route A(= pthread_create 안)에서 불릴 수 있어 attachTo 는 예외를 던지지 않는다(불변식 3).
+        // child 도 같은 스토어에서 import 를 받는다 — 이름 기준이라 순서 함정이 없다.
+        spawnHandle.childImports = { hostStore.toImportValues() }
         spawnHandle.onChildCreated = { child ->
             callbackShim.attachTo(child)      // 콜백 슬롯 — sorter(손자 인스턴스)까지 포함
             extensions.attachTo(child)        // 로드된 dylink 확장
@@ -163,6 +169,9 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
      * @param name  진단 메시지용 이름 (파일명 등)
      * @param wasm  `-fPIC -shared` 산출물 바이트
      */
+    /** 테스트 감시용 — child import 가 폴백 경로를 탄 횟수 (정상 부팅에서 0). */
+    internal fun spawnHandleFallbacks(): Int = spawnHandle.childImportsFallbacks.get()
+
     fun loadExtension(name: String, wasm: ByteArray) {
         extensions.load(name, wasm)
     }
@@ -184,7 +193,12 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
     val cbPtrs: CallbackPtrs get() = callbackShim.ptrs()
 
     /** WASI(RW-락) + thread-spawn 디스패처 + VFS(락/shm) + 공유메모리 import 배선. */
-    private fun buildImports(): ImportValues {
+    /**
+     * 호스트 측 import 전부를 담은 [Store] — main 과 **모든 child** 가 같은 것을 쓴다.
+     * `(module, name)` 키라 나중에 넣은 것이 이기므로, "전부 등록 → 특수한 것만 덮어쓰기" 로
+     * 정책을 표현할 수 있다.
+     */
+    private fun buildHostStore(): Store {
         // i.memory() = ByteArrayMemory → readCString 이 이미 단건 absolute (§9.1 함정 3 해소)
         fun cstr(i: Instance, p: Long) = i.memory().readCString(p.toInt())
         fun hf(name: String, np: Int, body: (Instance, LongArray) -> Long) =
@@ -233,12 +247,15 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
             }
         }.toTypedArray()
 
-        return ImportValues.builder()
+        // endive [Store] 로 모은다 — 키가 `(module, name)` 이라 **이름 기준** 배선이 된다.
+        // 이게 [SpawnWorkerHandle.buildChild] 의 함정을 없앤다: 종전에는
+        // `instance.imports().functions()`(= **추가 순서** 배열)를 그대로 복사했고, 그 배열의 인덱스는
+        // 모듈 import 인덱스 공간과 달라서 "인덱스로 교체 금지" 주의가 필요했다.
+        return Store()
             .addFunction(*lockedWasi)
             .addFunction(threadSpawn)
             .addFunction(*vfsImports)
             .addMemory(ImportMemory("env", "memory", mem))
-            .build()
     }
 
     /**
@@ -452,15 +469,33 @@ class SpawnWorkerHandle(
     @Volatile
     internal var onChildCreated: ((Instance) -> Unit)? = null
 
+    /**
+     * child 인스턴스에 줄 호스트 import 공급자 — [JvmVfsRuntime] 이 자기 [Store] 를 연결한다.
+     * 이름 기준 배선이라 배열 순서에 의존하지 않는다.
+     */
+    @Volatile
+    internal var childImports: (() -> ImportValues)? = null
+
+    /**
+     * 폴백 경로를 탄 횟수 — 정상 부팅에서는 **0** 이어야 한다.
+     * 0 이 아니면 Store 배선이 실제로는 안 쓰이고 있다는 뜻이므로 테스트가 이를 감시한다.
+     */
+    internal val childImportsFallbacks = AtomicInteger()
+
     /** child 인스턴스 생성 + 트램펄린 패치 — route A(eager)와 진짜 spawn(lazy) 공용. */
     private fun buildChild(instance: Instance): Instance {
-        // 통합 핸들이라 parent 의 ("wasi","thread-spawn") import 가 이미 이 디스패처 —
-        // 이름 매칭으로 child 에도 그대로 바인딩된다. (imports().functions() 는 **추가 순서**
-        // 배열 — 모듈 import 인덱스 spawnFuncIdx 로 인덱싱/교체 금지: 다른 함수를 건드린다)
-        val wimports = ImportValues.builder()
-            .addFunction(*instance.imports().functions())
-            .addMemory(ImportMemory("env", "memory", instance.memory()))
-            .build()
+        // 호스트 import 는 런타임의 [Store] 에서 받는다 — `(module, name)` 키라 **이름 기준** 배선이고,
+        // 통합 핸들이라 ("wasi","thread-spawn") 도 그대로 이 디스패처를 가리킨다.
+        // (종전에는 `instance.imports().functions()` = **추가 순서** 배열을 복사했고, 그 인덱스가
+        //  모듈 import 인덱스 공간과 달라 "인덱스로 교체 금지" 주의가 필요했다 — Store 가 그걸 없앤다.)
+        val wimports = childImports?.invoke() ?: run {
+            // 런타임 부팅 완료 전 spawn 대비 (현재 경로에선 발생하지 않는다 — 테스트가 감시).
+            childImportsFallbacks.incrementAndGet()
+            ImportValues.builder()
+                .addFunction(*instance.imports().functions())
+                .addMemory(ImportMemory("env", "memory", instance.memory()))
+                .build()
+        }
         val w = Instance.builder(instance.module())
             .withMachineFactory(JvmVfsModule::create)
             .withImportValues(wimports)

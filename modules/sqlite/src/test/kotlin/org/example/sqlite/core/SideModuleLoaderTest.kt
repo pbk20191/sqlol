@@ -105,6 +105,29 @@ class SideModuleLoaderTest {
         }
     }
 
+    /**
+     * child 의 호스트 import 가 **endive `Store` 경로**로 배선되는지 감시한다.
+     *
+     * `buildChild` 에는 부팅 미완 대비 폴백(종전 `imports().functions()` 복사)이 남아 있는데,
+     * 그게 조용히 살아 있으면 Store 배선은 죽은 코드가 된다. 정상 부팅에서 폴백 횟수는 0 이어야 한다.
+     */
+    @Test
+    fun `워커 import 는 Store 경로로 배선된다`() {
+        JvmVfsRuntime().use { rt ->
+            val child = rt.spawnPthread()
+            try {
+                // 워커가 실제로 동작하는지(= import 배선이 온전한지) 함께 확인
+                assertEquals(1, scalarInt(rt, child.exports, "SELECT 1"))
+            } finally {
+                rt.closeChild(child)
+            }
+            assertEquals(
+                0, rt.spawnHandleFallbacks(),
+                "child import 가 폴백 경로로 배선됐다 — Store 배선이 쓰이지 않고 있다",
+            )
+        }
+    }
+
     @Test
     fun `dylink 섹션이 없으면 거부한다`() {
         JvmVfsRuntime().use { rt ->
