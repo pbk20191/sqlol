@@ -13,14 +13,21 @@ import org.example.sqlite.core.JvmVfsLocks.Companion.SHM_UNLOCK
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
-/** Stage 2: 락 상태기계 시맨틱 단위 검증 (순수 JVM, wasm 무관) */
+/**
+ * Stage 2: 락 상태기계 시맨틱 단위 검증 (순수 JVM, wasm 무관).
+ *
+ * 식별은 파일명이 아니라 **fileId** 다 — `xOpen` 에서 [JvmVfsLocks.idFor] 로 한 번 발급받고
+ * 이후 호출은 그 i32 만 쓴다(호출마다 하던 문자열 디코드/해시 제거, BUILD.md §14).
+ * 각 테스트는 자기 [JvmVfsLocks] 를 만들므로 fid 는 매번 새로 발급한다.
+ */
 class JvmVfsLocksTest {
 
-    private val f = "/db/test.db"
+    private val name = "/db/test.db"
 
     @Test
     fun `파일 락 - SHARED 공존, RESERVED 단독, EXCLUSIVE 배타`() {
         val L = JvmVfsLocks()
+        val f = L.idFor(name)
         assertEquals(OK, L.lock(1, f, SHARED))      // conn1 SHARED
         assertEquals(OK, L.lock(2, f, SHARED))      // conn2 SHARED (공존 OK)
 
@@ -41,6 +48,7 @@ class JvmVfsLocksTest {
     @Test
     fun `shm 락 - 공유 다중, 배타 단독`() {
         val L = JvmVfsLocks()
+        val f = L.idFor(name)
         val sh = SHM_LOCK or SHM_SHARED
         val ex = SHM_LOCK or SHM_EXCLUSIVE
 
@@ -63,6 +71,7 @@ class JvmVfsLocksTest {
         // xShmLock 은 wasm 호스트 함수에서 불린다 — Java 예외가 wasm 을 관통하면 안 되므로
         // (BUILD.md 불변식 3) 잘못된 범위는 AIOOBE 가 아니라 SQLITE_MISUSE(21) 를 반환해야 한다.
         val L = JvmVfsLocks()
+        val f = L.idFor(name)
         val sh = SHM_LOCK or SHM_SHARED
         assertEquals(21, L.shmLock(1, f, 7, 4, sh))    // 7+4 > SHM_NLOCK(8)
         assertEquals(21, L.shmLock(1, f, -1, 2, sh))   // 음수 offset

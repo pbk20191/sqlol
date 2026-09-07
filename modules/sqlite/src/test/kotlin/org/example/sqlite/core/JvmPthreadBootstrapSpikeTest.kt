@@ -113,15 +113,20 @@ class JvmPthreadBootstrapSpikeTest {
         fun cstr(i: Instance, p: Long) = i.memory().readCString(p.toInt())
         fun hf(name: String, np: Int, body: (Instance, LongArray) -> Long) =
             HostFunction("vfs", name, List(np) { ValType.I32 }, listOf(ValType.I32)) { i, a -> longArrayOf(body(i, a)) }
+        // 프로덕션과 같은 ABI — 문자열은 `open` 에서 한 번만, 나머지는 i32 fileId (BUILD.md §14).
         val vfsImports = arrayOf(
-            hf("lock", 3) { i, a -> locks.lock(a[0].toInt(), cstr(i, a[1]), a[2].toInt()).toLong() },
-            hf("unlock", 3) { i, a -> locks.unlock(a[0].toInt(), cstr(i, a[1]), a[2].toInt()).toLong() },
-            hf("check_reserved", 2) { i, a -> locks.checkReserved(a[0].toInt(), cstr(i, a[1])).toLong() },
-            hf("shm_map", 4) { i, a -> arena.map(cstr(i, a[0]), a[1].toInt(), a[2].toInt(), a[3].toInt()).toLong() },
-            hf("shm_lock", 5) { i, a -> locks.shmLock(a[0].toInt(), cstr(i, a[1]), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong() },
-            hf("shm_unmap", 3) { i, a ->
-                val n = cstr(i, a[1]); locks.shmUnmap(a[0].toInt(), n)
-                if (a[2].toInt() != 0) arena.dropFile(n)
+            hf("open", 1) { i, a -> locks.idFor(cstr(i, a[0])).toLong() },
+            hf("lock", 3) { _, a -> locks.lock(a[0].toInt(), a[1].toInt(), a[2].toInt()).toLong() },
+            hf("unlock", 3) { _, a -> locks.unlock(a[0].toInt(), a[1].toInt(), a[2].toInt()).toLong() },
+            hf("check_reserved", 2) { _, a -> locks.checkReserved(a[0].toInt(), a[1].toInt()).toLong() },
+            hf("shm_map", 4) { _, a -> arena.map(a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3].toInt()).toLong() },
+            hf("shm_lock", 5) { _, a ->
+                locks.shmLock(a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong()
+            },
+            hf("shm_unmap", 3) { _, a ->
+                val fid = a[1].toInt()
+                locks.shmUnmap(a[0].toInt(), fid)
+                if (a[2].toInt() != 0) arena.dropFile(fid)
                 0L
             },
         )

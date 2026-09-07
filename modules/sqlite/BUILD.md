@@ -1269,6 +1269,35 @@ PIE/non-PIE 양쪽 + dlopen 류 호스트 함수까지 구현한 동적 링커�
 → 대안으로 **shim 모듈 바이너리를 Kotlin 이 직접 합성**(type+import 섹션뿐이라 LEB128 인코딩 소량)하면
   단일 진실이 Kotlin 한 곳이 되고 wat·빌드태스크·프로세서가 모두 불필요하다. 아직 미구현 — 후보로 남긴다.
 
+### VFS 식별을 파일명 → i32 fileId 로 (2026-09-07) — 성능 이득은 **없었다**
+
+`os_jvm` 의 VFS import 가 호출마다 파일명 포인터를 넘겨 JVM 이 매번 `readCString`(UTF-8 디코드 +
+String 할당) + `ConcurrentHashMap` 조회를 했다. 경로는 변하지 않는데도 매번이었고 `xShmLock` 은 WAL
+트랜잭션마다 도는 경로다. 그래서 **`xOpen` 에서 한 번** `vfs.open(z) → i32 fid` 를 받고 이후 모든
+호출(`lock`/`unlock`/`check_reserved`/`shm_*`)은 그 i32 만 넘기도록 바꿨다. JVM 쪽은 두 개의 해시맵을
+**append-only 배열 + volatile 스냅샷 인덱싱**으로 대체했다([JvmVfsLocks], [ShmArena]).
+
+**성능: 측정 결과 차이 없음.** `MemstatusBenchTest` A/B, 각 2회 (`-Pbench` 로 켠다):
+
+| | 기준선(파일명) | 신규(fileId) |
+|---|---|---|
+| bench A — 50000 fine-grained INSERT | 1129 / 1217 ms | 1199 / 1117 ms |
+| bench B — 8 reader × 300 GROUP/ORDER | 46556 / 45480 ms | 45572 / 46189 ms |
+
+두 벤치 모두 **범위가 완전히 겹친다**(A 는 회차 간 편차 ±8%). 즉 이 변경으로 처리량이 나아졌다고
+말할 수 없다 — §12 의 "지배 비용 = wasm 실행" 이 다시 확인됐다. **처음에 이 작업을 "핫패스 비용 제거"로
+제시한 것은 잘못된 프레이밍이었다.**
+
+**그래도 남는 실익 (측정 아닌 구조적 사실)**:
+- 호출마다 하던 **String 할당이 사라진다** — `bestOf` 벤치는 GC 압력을 잘 드러내지 않는다.
+- `JvmFile` 에서 `zName[1024]` 가 사라져 **`szOsFile` 이 1KB 가까이 줄어든다**(열린 파일 핸들당).
+- `os_jvm` 의 import 표면에서 **문자열 포인터가 사라진다** — VFS 를 Kotlin 으로 옮기거나 os_jvm 을
+  제거할 때 조립해야 할 표면이 그만큼 작아진다(§14 남은 트랙).
+- JVM 상태가 해시맵 2개 → 배열 1개로 단순해진다.
+
+**부수 확인**: 규약 밖 `fid` 는 예외가 아니라 `SQLITE_MISUSE` 로 반환한다(불변식 3 — 호스트 함수에서
+예외 금지). 이는 ABI 회귀 감시도 겸한다.
+
 ### 그 밖의 실측 메모
 
 - ~~공유메모리 import 패치 필요~~ → **해소**: 확장 툴체인을 sdk 34 threads-PIC 으로 확정하면 산출물이

@@ -16,6 +16,7 @@ import run.endive.wasi.WasiPreview1
 import com.example.wasm.JvmVfsModule
 import org.example.sqlite.core.dylink.SideModuleRegistry
 import com.example.wasm.JvmVfsModule_ModuleExports
+import run.endive.wasm.types.FunctionType
 import java.nio.file.Path
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -82,7 +83,7 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
     private val wasi: WasiPreview1 = WasiPreview1.builder()
         .withOptions(
             WasiOptions.builder()
-                .inheritSystem()
+                .inheritSystemStreams()
                 .withRandom(ThreadLocalRandom.current())
                 .apply { preopens.forEach { (guest, host) -> withDirectory(guest, host) } }
                 .build()
@@ -202,20 +203,26 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
         // i.memory() = ByteArrayMemory → readCString 이 이미 단건 absolute (§9.1 함정 3 해소)
         fun cstr(i: Instance, p: Long) = i.memory().readCString(p.toInt())
         fun hf(name: String, np: Int, body: (Instance, LongArray) -> Long) =
-            HostFunction("vfs", name, List(np) { ValType.I32 }, listOf(ValType.I32)) { i, a ->
+            HostFunction("vfs", name, FunctionType.of(List(np) { ValType.I32 }, listOf(ValType.I32))) { i, a ->
                 longArrayOf(body(i, a))
             }
 
+        // VFS import — **문자열은 `open` 에서 한 번만** 다룬다. 나머지는 i32 fileId 라
+        // 호출마다 하던 `readCString`(UTF-8 디코드 + String 할당)과 해시 조회가 사라진다
+        // (`xShmLock` 은 WAL 트랜잭션마다 도는 경로다). 자세한 근거는 [JvmVfsLocks] 참조.
         val vfsImports = arrayOf(
-            hf("lock", 3) { i, a -> locks.lock(a[0].toInt(), cstr(i, a[1]), a[2].toInt()).toLong() },
-            hf("unlock", 3) { i, a -> locks.unlock(a[0].toInt(), cstr(i, a[1]), a[2].toInt()).toLong() },
-            hf("check_reserved", 2) { i, a -> locks.checkReserved(a[0].toInt(), cstr(i, a[1])).toLong() },
-            hf("shm_map", 4) { i, a -> arena.map(cstr(i, a[0]), a[1].toInt(), a[2].toInt(), a[3].toInt()).toLong() },
-            hf("shm_lock", 5) { i, a -> locks.shmLock(a[0].toInt(), cstr(i, a[1]), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong() },
-            hf("shm_unmap", 3) { i, a ->
-                val n = cstr(i, a[1])
-                locks.shmUnmap(a[0].toInt(), n)
-                if (a[2].toInt() != 0) arena.dropFile(n)
+            hf("open", 1) { i, a -> locks.idFor(cstr(i, a[0])).toLong() },
+            hf("lock", 3) { _, a -> locks.lock(a[0].toInt(), a[1].toInt(), a[2].toInt()).toLong() },
+            hf("unlock", 3) { _, a -> locks.unlock(a[0].toInt(), a[1].toInt(), a[2].toInt()).toLong() },
+            hf("check_reserved", 2) { _, a -> locks.checkReserved(a[0].toInt(), a[1].toInt()).toLong() },
+            hf("shm_map", 4) { _, a -> arena.map(a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3].toInt()).toLong() },
+            hf("shm_lock", 5) { _, a ->
+                locks.shmLock(a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong()
+            },
+            hf("shm_unmap", 3) { _, a ->
+                val fid = a[1].toInt()
+                locks.shmUnmap(a[0].toInt(), fid)
+                if (a[2].toInt() != 0) arena.dropFile(fid)
                 0L
             },
         )

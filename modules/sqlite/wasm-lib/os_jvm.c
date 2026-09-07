@@ -9,14 +9,23 @@
 #include <stdint.h>
 #include "sqlite3.h"
 
-/* conn = 커넥션(파일 핸들) 식별자(고유), z = 파일명(같은 파일 묶기). */
+/* 식별자 2개:
+ *   conn = 커넥션(파일 핸들) 식별자 — 파일 핸들 포인터를 그대로 쓴다(고유).
+ *   fid  = 파일 식별자 — 같은 파일을 묶는 키. **xOpen 에서 파일명으로 한 번만** 발급받고
+ *          (jvm_open) 이후 모든 호출은 이 i32 만 넘긴다.
+ *
+ * 종전에는 호출마다 파일명 포인터를 넘겨 JVM 이 매번 UTF-8 디코드 + 해시 조회를 했다.
+ * 경로는 변하지 않는데도 매번이었고 xShmLock 은 WAL 트랜잭션마다 도는 경로다.
+ * fid 로 바꾸면 JVM 쪽이 배열 인덱싱이 되고, JvmFile 에서 zName[1024] 도 사라져
+ * szOsFile 이 1KB 가까이 줄어든다. */
 #define VFSIMPORT(n) __attribute__((import_module("vfs"), import_name(n)))
-VFSIMPORT("lock")           extern int  jvm_lock(int conn, const char *z, int level);
-VFSIMPORT("unlock")         extern int  jvm_unlock(int conn, const char *z, int level);
-VFSIMPORT("check_reserved") extern int  jvm_check_reserved(int conn, const char *z);
-VFSIMPORT("shm_map")        extern int  jvm_shm_map(const char *z, int iRegion, int szRegion, int bExtend);
-VFSIMPORT("shm_lock")       extern int  jvm_shm_lock(int conn, const char *z, int offset, int n, int flags);
-VFSIMPORT("shm_unmap")      extern int  jvm_shm_unmap(int conn, const char *z, int deleteFlag);
+VFSIMPORT("open")           extern int  jvm_open(const char *z);
+VFSIMPORT("lock")           extern int  jvm_lock(int conn, int fid, int level);
+VFSIMPORT("unlock")         extern int  jvm_unlock(int conn, int fid, int level);
+VFSIMPORT("check_reserved") extern int  jvm_check_reserved(int conn, int fid);
+VFSIMPORT("shm_map")        extern int  jvm_shm_map(int fid, int iRegion, int szRegion, int bExtend);
+VFSIMPORT("shm_lock")       extern int  jvm_shm_lock(int conn, int fid, int offset, int n, int flags);
+VFSIMPORT("shm_unmap")      extern int  jvm_shm_unmap(int conn, int fid, int deleteFlag);
 
 static sqlite3_vfs *gOrig;          /* 위임 대상(기본 WASI VFS) */
 static sqlite3_vfs  gJvmVfs;
@@ -24,11 +33,11 @@ static sqlite3_vfs  gJvmVfs;
 typedef struct JvmFile {
     sqlite3_file base;              /* 우리 io_methods */
     sqlite3_file *real;             /* 위임 대상 파일 핸들 */
-    char zName[1024];               /* 락/shm 키 */
+    int fid;                        /* 락/shm 키 — xOpen 에서 jvm_open 으로 받는다 */
 } JvmFile;
 
 #define REAL(f) (((JvmFile *)(f))->real)
-#define NAME(f) (((JvmFile *)(f))->zName)
+#define FID(f)  (((JvmFile *)(f))->fid)
 #define CONN(f) ((int)(intptr_t)(f))     /* 커넥션 식별자 = 파일 핸들 포인터 */
 
 static int    jClose(sqlite3_file *f){ int rc=REAL(f)->pMethods->xClose(REAL(f)); sqlite3_free(REAL(f)); return rc; }
@@ -42,19 +51,19 @@ static int    jSectorSize(sqlite3_file *f){ sqlite3_io_methods const*m=REAL(f)->
 static int    jDeviceChar(sqlite3_file *f){ sqlite3_io_methods const*m=REAL(f)->pMethods; return m->xDeviceCharacteristics? m->xDeviceCharacteristics(REAL(f)):0; }
 
 /* --- 락: JVM 인메모리 --- */
-static int    jLock(sqlite3_file *f,int level){ return jvm_lock(CONN(f),NAME(f),level); }
-static int    jUnlock(sqlite3_file *f,int level){ return jvm_unlock(CONN(f),NAME(f),level); }
-static int    jCheckReserved(sqlite3_file *f,int *pOut){ *pOut=jvm_check_reserved(CONN(f),NAME(f)); return SQLITE_OK; }
+static int    jLock(sqlite3_file *f,int level){ return jvm_lock(CONN(f),FID(f),level); }
+static int    jUnlock(sqlite3_file *f,int level){ return jvm_unlock(CONN(f),FID(f),level); }
+static int    jCheckReserved(sqlite3_file *f,int *pOut){ *pOut=jvm_check_reserved(CONN(f),FID(f)); return SQLITE_OK; }
 
 /* --- shm: 바이트는 공유 linear memory, 조율은 JVM --- */
 static int    jShmMap(sqlite3_file *f,int iRegion,int szRegion,int bExtend,void volatile **pp){
-    int ptr=jvm_shm_map(NAME(f),iRegion,szRegion,bExtend);
+    int ptr=jvm_shm_map(FID(f),iRegion,szRegion,bExtend);
     *pp=(void *)ptr;
     return ptr ? SQLITE_OK : (bExtend ? SQLITE_IOERR_SHMMAP : SQLITE_OK);
 }
-static int    jShmLock(sqlite3_file *f,int offset,int n,int flags){ return jvm_shm_lock(CONN(f),NAME(f),offset,n,flags); }
+static int    jShmLock(sqlite3_file *f,int offset,int n,int flags){ return jvm_shm_lock(CONN(f),FID(f),offset,n,flags); }
 static void   jShmBarrier(sqlite3_file *f){ __atomic_thread_fence(__ATOMIC_SEQ_CST); }
-static int    jShmUnmap(sqlite3_file *f,int deleteFlag){ return jvm_shm_unmap(CONN(f),NAME(f),deleteFlag); }
+static int    jShmUnmap(sqlite3_file *f,int deleteFlag){ return jvm_shm_unmap(CONN(f),FID(f),deleteFlag); }
 
 static const sqlite3_io_methods JVM_IO = {
     2,                                   /* iVersion (2 = shm 지원) */
@@ -70,7 +79,8 @@ static int jOpen(sqlite3_vfs *v,const char *zName,sqlite3_file *pFile,int flags,
     if(!p->real) return SQLITE_NOMEM;
     int rc=gOrig->xOpen(gOrig,zName,p->real,flags,pOut);
     if(rc!=SQLITE_OK){ sqlite3_free(p->real); return rc; }
-    if(zName) strncpy(p->zName,zName,sizeof(p->zName)-1);
+    /* 파일명 → fid 발급은 여기서 딱 한 번. NULL(임시 파일)은 "" 로 묶는다(종전 zName 빈 문자열과 동일). */
+    p->fid=jvm_open(zName ? zName : "");
     p->base.pMethods=&JVM_IO;
     return SQLITE_OK;
 }
