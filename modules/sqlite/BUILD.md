@@ -69,7 +69,7 @@
 > - 함정 1 (§7): chicory-wasi fd table thread-unsafe → 공유 WASI 1 + synchronized/RW-락.
 > - 함정 2 (§8): 단일 워드 양방향 futex 신호 = wakeup 도둑질 → (현재는 모델 자체가 소멸).
 > - 함정 3 (§9.1): ByteBufferMemory 벌크의 position 레이스 → StatelessBulkMemory (Chicory 이슈 후보).
-> - 함정 4 (§11.3): libc/sqlite malloc 혼합 → 힙 오염 (진단법: jcmd VT 덤프 + wasm-objdump 함수명 역해석).
+> - 함정 4 (§11.3): libc/sqlite malloc 혼합 → 힙 오염 (진단법: jcmd VT 덤프 — **AOT 메서드 이름에 wasm 함수명이 붙어 있어** 역해석 불필요, §14 MethodPrefixer).
 > - 함정 5 (§14, **해소 — endive 1.1.0**): 1.0.1 은 `call_indirect` 함수 타입을 타입 인덱스 숫자로
 >   비교해 모듈 경계를 못 넘었다(같은 시그니처가 main type[1] / 확장 type[5]). 1.1.0 의
 >   *Fix CALL_INDIRECT cross-module type index resolution*(#88/#90)으로 해소 — **타입 리맵 리라이터
@@ -1346,6 +1346,21 @@ String 할당) + `ConcurrentHashMap` 조회를 했다. 경로는 변하지 않�
 
 **부수 확인**: 규약 밖 `fid` 는 예외가 아니라 `SQLITE_MISUSE` 로 반환한다(불변식 3 — 호스트 함수에서
 예외 금지). 이는 ABI 회귀 감시도 겸한다.
+
+### AOT 메서드에 wasm 함수명 붙이기 (2026-09-08) — 함정 4 진단법 개선
+
+`Config.withMethodPrefixer("run.endive.compiler.NameSectionMethodPrefixer")` 한 줄로 AOT 생성
+메서드 이름이 `func_<id>` → **`<wasm 함수명>_<id>`** 가 된다. 실측: `jvm_lock_1`,
+`jvm_shm_lock_5`, `sqlite3_mutex_enter_61` … **이름 없는 `func_` 잔여 0개**.
+
+왜 값어치가 있나: §11.3 의 함정 4 진단 절차가 "jcmd VT 덤프 + **wasm-objdump 함수명 역해석**"
+이었다. 이제 덤프/스택 트레이스에 이름이 그대로 찍히므로 역해석 단계가 사라진다. (이 세션에서도
+`JvmVfsModuleMachineFuncGroup_0.func_2753` 스택을 놓고 무슨 함수인지 몰라 헤맸다.)
+
+동작 근거: **생성기는 name 섹션이 살아 있는 원본 wasm 을 읽는다.** AOT meta wasm(147KB)은 커스텀
+섹션을 전부 버리므로 런타임 `module.nameSection()` 은 null 이지만, 이름은 **빌드타임에** 메서드
+이름으로 구워진다. `_<funcId>` 접미사는 컴파일러가 보존하므로(`MethodPrefixer` 계약: *"the function
+id can always be recovered"*) 기존 규약도 안 깨진다.
 
 ### 그 밖의 실측 메모
 

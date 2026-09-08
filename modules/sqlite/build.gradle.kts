@@ -88,6 +88,13 @@ abstract class GenerateEndiveModules : DefaultTask() {
             .withTargetWasmFolder(outputResources.asFile.get().toPath())
             .withInterpreterFallback(InterpreterFallback.FAIL)
             .withInterpretedFunctions(emptySet())
+            // AOT 메서드 이름을 `func_<id>` 대신 **`<wasm 함수명>_<id>`** 로 만든다.
+            // BUILD.md §11.3 의 함정 4 진단법이 "jcmd VT 덤프 + wasm-objdump 함수명 역해석" 인데,
+            // 이걸 켜면 덤프/스택 트레이스에 이름이 그대로 찍힌다 (역해석 단계가 사라진다).
+            // 생성기는 name 섹션이 살아 있는 **원본 wasm** 을 읽으므로, AOT meta wasm 이 커스텀
+            // 섹션을 버리는 것과 무관하다. `_<funcId>` 접미사는 컴파일러가 보존하므로 기존 규약도
+            // 그대로다 (MethodPrefixer 계약: "the function id can always be recovered").
+            .withMethodPrefixer("run.endive.compiler.NameSectionMethodPrefixer")
             .withModuleInterface(name)
             .build()
         val generator = Generator(config)
