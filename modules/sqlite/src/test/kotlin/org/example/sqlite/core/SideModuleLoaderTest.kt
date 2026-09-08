@@ -3,6 +3,7 @@ package org.example.sqlite.core
 import com.example.wasm.JvmVfsModule_ModuleExports
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
@@ -168,6 +169,91 @@ class SideModuleLoaderTest {
             assertTrue(addr != 0, "GOT.mem 이 0 이다 — 해소되지 않았다")
 
             rt.exports.sqlite3CloseV2(db)
+        }
+    }
+
+    /**
+     * **테이블 공유가 불가능한 이유를 실행 가능한 불변식으로** (BUILD.md §14 "테이블 공유 — 쓰면 안 된다").
+     *
+     * 종전에는 산문 논증만 있었다. 핵심 주장은 한 줄로 검사할 수 있다 — 확장의 진입점 슬롯에서
+     *
+     *  - **인덱스가 같고** (공유 메모리에 저장된 함수 포인터가 모든 호스트에서 통해야 하므로)
+     *  - **funcIdx 도 같지만** (같은 side 모듈의 같은 함수)
+     *  - **instance 는 달라야 한다** (각자 자기 호스트에 바인딩된 side 인스턴스 — 불변식 8)
+     *
+     * `TableInstance` 슬롯은 `(funcIdx, instance)` **쌍**이다. 테이블이 하나뿐이면 슬롯당 인스턴스도
+     * 하나뿐이라 세 번째 조건을 물리적으로 만족할 수 없다. 그래서 인스턴스별 테이블은 제거할
+     * 오버헤드가 아니라 **설계의 전제**다.
+     *
+     * 이 테스트가 깨지는 방향은 둘 다 위험하다: 인덱스가 갈라지면 크로스 호스트 함수 포인터가 깨지고,
+     * 인스턴스가 같아지면 남의 `__stack_pointer` 를 밟는다.
+     */
+    @Test
+    fun `같은 슬롯이 호스트마다 다른 인스턴스로 디스패치된다`() {
+        JvmVfsRuntime().use { rt ->
+            val record = rt.extensions.load("ext_state", bytes("/ext_state.wasm"))
+            val child = rt.spawnPthread()
+            try {
+                val mainTable = rt.main.table(0)
+                val childTable = child.exports._IndirectFunctionTable()
+                assertTrue(
+                    mainTable !== childTable,
+                    "테이블이 이미 공유돼 있다 — 아래 불변식이 성립할 수 없다",
+                )
+
+                val slot = record.space.entrySlot
+                assertEquals(
+                    mainTable.ref(slot), childTable.ref(slot),
+                    "같은 인덱스가 같은 함수여야 한다 (함수 포인터는 공유 메모리에 저장된다)",
+                )
+                assertTrue(
+                    mainTable.instance(slot) !== childTable.instance(slot),
+                    "같은 슬롯이 같은 인스턴스를 가리킨다 — 한쪽이 남의 __stack_pointer 로 실행된다",
+                )
+                assertSame(
+                    record.primary, mainTable.instance(slot),
+                    "main 의 슬롯은 main 에 바인딩한 primary 인스턴스여야 한다",
+                )
+
+                // 그리고 양쪽 다 실제로 동작해야 한다 — 위 세 조건이 이론이 아님을 확인
+                assertEquals(42, scalarInt(rt, rt.exports, "SELECT ext_state()"))
+                assertEquals(42, scalarInt(rt, child.exports, "SELECT ext_state()"))
+            } finally {
+                rt.closeChild(child)
+            }
+            assertTrue(rt.workerErrors.isEmpty(), "워커 오류: ${rt.workerErrors}")
+        }
+    }
+
+    /**
+     * 테이블 공유를 안 하는 **대가가 유계인가** — 확장마다 모든 호스트 테이블이
+     * `tableSize + 1 + gotFuncCount` 만큼 커진다. 워커는 커넥션 churn 으로 계속 생기므로,
+     * 여기가 새 워커마다 조금씩 자라면 장기 실행에서 새는 것과 같다.
+     *
+     * 유계인 근거: `grow` 가 모듈의 `TableLimits` 를 변형해 **다음 인스턴스는 이미 커진 채로**
+     * 시작하고(과거 base 드리프트 사고의 그 성질), `ensureCapacity` 는 부족할 때만 늘린다.
+     * 즉 첫 워커에서 한 번 흡수되고 그 뒤로는 변하지 않아야 한다 — 읽어서 믿지 말고 재 본다.
+     */
+    @Test
+    fun `워커를 반복 생성해도 테이블이 계속 자라지 않는다`() {
+        JvmVfsRuntime().use { rt ->
+            rt.loadExtension("ext_state", bytes("/ext_state.wasm"))
+            val sizes = mutableListOf<Int>()
+            repeat(5) {
+                val child = rt.spawnPthread()
+                try {
+                    assertEquals(42, scalarInt(rt, child.exports, "SELECT ext_state()"))
+                    sizes += child.exports._IndirectFunctionTable().size()
+                } finally {
+                    rt.closeChild(child)
+                }
+            }
+            println("[loader] main 테이블=${rt.main.table(0).size()}, 워커별 테이블=$sizes")
+            assertEquals(
+                1, sizes.distinct().size,
+                "워커마다 테이블이 달라진다 — 새 워커가 생길 때마다 자라고 있다: $sizes",
+            )
+            assertTrue(rt.workerErrors.isEmpty(), "워커 오류: ${rt.workerErrors}")
         }
     }
 
