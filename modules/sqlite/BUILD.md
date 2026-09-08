@@ -1182,6 +1182,31 @@ package-private 생성자를 호출할 수 있다(프로젝트 밖 standalone `k
   - `DylinkParseFallbackTest` 가 **네 자산 전부에서 두 경로의 `DylinkInfo` 가 같음**과 필드 공유를
     실측한다. 이 등가성이 깨지면 fallback 은 있으나 마나다.
 
+**`LookupUnsafe` — 개방성은 전역 사실이 아니라 *대상*의 성질이다** (지적: 사용자). 종전 구현은 init 에서
+`privateLookupIn(Thread.class, ...)` 로 **한 번 프로브해 캐시**했다. 이건 틀린 질문이었다:
+`java.lang` 은 `java.base` 소속이라 `--add-opens` 없이는 누구에게도 안 열린다. 그래서 스펙 정상 경로가
+"사용 불가"로 기록되고, **잘 닿을 수 있는 대상까지 전부** `sun.misc.Unsafe` 다리로 떨어졌다.
+
+실측으로 갈린다 — endive 는 classpath, 즉 **unnamed module** 이고 우리도 거기 있다:
+```
+privateLookupIn(endive)    OK, getter=MethodHandle(UnknownCustomSection)byte[]
+privateLookupIn(java.lang) FAIL: module java.base does not open java.lang to unnamed module
+```
+unnamed module 은 모두에게 열려 있으므로 **플래그 0개로 성공**한다. 반면 Unsafe 다리는 우리 타깃
+JVM(JEP 491, JDK 24+)에서 공짜가 아니다 — 27-ea 실측:
+```
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::staticFieldBase has been called by ...
+```
+즉 **필요 없는 권한을 요구하다가 필요 없는 경고까지 매번 찍고 있었다.** 고침:
+- 전역 프로브 제거. `lookupIn(target)` 이 **대상별로** `privateLookupIn(target, lookup())` 를 먼저 시도한다
+  (이 lookup 은 `Lookup.in` 이 PRIVATE 을 떨어뜨리므로 캐시·텔레포트가 불가능하다 — 원래도 대상별이었다).
+- Unsafe 다리는 **lazy**. 닫힌 대상을 만나기 전까지는 `Unsafe` 를 건드리지도 않는다.
+- `strategy`/`isSupported` 를 `strategyFor(target)`/`isSupported(target)` 로 바꿨다 — 전역 boolean 은
+  이제 의미가 틀린 답을 준다.
+- 테스트가 `strategyFor(UnknownCustomSection) == "opened"` 를 못 박는다. 이게 뒤집히면 stderr 에
+  terminal-deprecation 경고가 나가기 시작한다는 뜻이라 조용히 넘어가면 안 된다.
+
 **`ParserListener` — 처음엔 "이득 없음"으로 잘랐으나 틀렸다(제안: 사용자).** 두 모드가 다르다:
 - `parse(in, listener)` — **디코딩된** `Section` 을 **파일 순서대로** 흘려준다(모듈은 안 만든다).
 - `parseWithoutDecoding(in, listener)` — **`RawSection(id, bytes)`** 만, 디코딩 없이. 즉 **섹션 분해기**다

@@ -51,17 +51,26 @@ class DylinkParseFallbackTest {
             .parse { bytes("/ext_got.wasm").inputStream() }
             .customSection(DylinkInfo.SECTION_NAME) as UnknownCustomSection
 
-        println("[dylink] 파싱 전략 = ${DylinkInfo.parseStrategy}, lookup = ${LookupUnsafe.strategy}")
+        val ucs = UnknownCustomSection::class.java
+        println("[dylink] 파싱 전략 = ${DylinkInfo.parseStrategy}, lookup = ${LookupUnsafe.strategyFor(ucs)}")
 
         // 전제: bytes() 는 매번 새 배열이다 (복사한다는 증거)
         assertTrue(sec.bytes() !== sec.bytes(), "bytes() 가 복사하지 않는다면 이 최적화는 무의미하다")
 
-        if (!LookupUnsafe.isSupported) {
+        // endive 가 classpath = unnamed module 이고 우리도 거기 있으므로, 대상 패키지는 우리에게
+        // 열려 있다 → 플래그 0개로 스펙 정상 경로. 여기가 "unsafe" 로 뒤집히면 JDK 24+ 에서
+        // terminal-deprecation 경고가 stderr 로 나가기 시작한다는 뜻이므로 알아야 한다.
+        assertEquals(
+            "opened", LookupUnsafe.strategyFor(ucs),
+            "endive 가 열린 모듈에 있는데도 Unsafe 로 떨어졌다 — 프로브가 다시 엉뚱한 걸 묻고 있는지 확인",
+        )
+
+        if (!LookupUnsafe.isSupported(ucs)) {
             println("[dylink] 신뢰 lookup 없음 — 복사 경로로 물러난 것이 정상이다")
             return
         }
-        val get = LookupUnsafe.lookupIn(UnknownCustomSection::class.java)
-            .findGetter(UnknownCustomSection::class.java, "bytes", ByteArray::class.java)
+        val get = LookupUnsafe.lookupIn(ucs)
+            .findGetter(ucs, "bytes", ByteArray::class.java)
         val a = get.invokeExact(sec) as ByteArray
         val b = get.invokeExact(sec) as ByteArray
         assertSame(a, b, "필드를 직접 읽었는데 같은 배열이 아니다")
