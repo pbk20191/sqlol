@@ -68,6 +68,21 @@ internal class SideModule private constructor(
                 "$name: thread-local 심볼을 쓰는 확장은 지원하지 않는다 (__tls_base 미초기화): " +
                     dylink.tlsExports.joinToString()
             }
+            // GOT.mem / GOT.func — 명세상 "외부 심볼의 주소를 담는 **가변** i32 글로벌" 이다.
+            // 우리는 지원하지 않는다: 채택 툴체인(sdk34 threads-PIC)은 하나도 내지 않고(실측),
+            // 확장의 심볼은 전부 `env.<name>` 함수 import 로 나와 main export 로 해소된다.
+            // 지원 없이 그냥 두면 Store 링크가 `unknown import` 로 터지므로, 여기서 **이유를 밝혀**
+            // 거부한다. (참고: toywasm libdyld 는 GOT 를 구현한다 — 필요해지면 그쪽이 대조군이다.)
+            val imp = module.importSection()
+            val got = (0 until imp.importCount())
+                .map { imp.getImport(it) }
+                .filter { it.module() == "GOT.mem" || it.module() == "GOT.func" }
+            require(got.isEmpty()) {
+                "$name: GOT import 를 쓰는 확장은 아직 지원하지 않는다 " +
+                    "(${got.take(3).joinToString { "${it.module()}.${it.name()}" }}${if (got.size > 3) " …" else ""}). " +
+                    "sdk34 threads-PIC 으로 빌드하면 보통 나오지 않는다 (BUILD.md §14)"
+            }
+
             val es = module.exportSection()
             val names = (0 until es.exportCount()).mapTo(LinkedHashSet()) { es.getExport(it).name() }
             return SideModule(name, module, dylink, names, names.firstOrNull { ENTRY.matches(it) })
@@ -131,6 +146,9 @@ internal class LoadedSideModule(
  */
 internal object SideModuleBinder {
 
+    /** 생성자 진입점 후보 — 모듈은 **최대 하나**만 export 한다 (앞의 것 우선). */
+    private val CTOR_ENTRIES = listOf("_initialize", "__wasm_call_ctors")
+
     /**
      * @param primary 이 바인딩이 **최초**(= 데이터를 실제로 깔아야 하는) 인스턴스인가.
      *   - `true`  : `withStart(true)` 로 `__wasm_init_memory`(공유메모리 once-only 프로토콜)를 돌리고,
@@ -186,9 +204,13 @@ internal object SideModuleBinder {
             if ("__wasm_apply_data_relocs" in image.exportNames) {
                 side.export("__wasm_apply_data_relocs").apply()
             }
-            if ("_initialize" in image.exportNames) {
-                side.export("_initialize").apply()
-            }
+            // 생성자 진입점은 **둘 중 하나**다 (toywasm libdyld 의 `ctor_funcs` 와 같은 순서):
+            //   - wasi reactor 모델: crt1 이 주는 `_initialize` 가 `__wasm_call_ctors` 를 부른다.
+            //     이 경우 `__wasm_call_ctors` 는 보통 export 되지 않는다.
+            //   - 그 외: `-shared` 의 기본 진입점이라 wasm-ld 가 `__wasm_call_ctors` 를 export 한다.
+            // 우리 산출물은 현재 전부 `_initialize` 지만, 다르게 빌드된 확장은 후자다 —
+            // 폴백이 없으면 **생성자가 조용히 안 돌아** 전역 초기화가 빠진다.
+            CTOR_ENTRIES.firstOrNull { it in image.exportNames }?.let { side.export(it).apply() }
         }
 
         // ⚠️ **공유 메모리의 data 세그먼트 표를 host 것으로 되돌린다.**

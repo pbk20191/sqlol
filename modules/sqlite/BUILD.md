@@ -1421,6 +1421,36 @@ null 이면 호출자**를 쓴다. 그래서 "같은 모듈의 같은 인덱스"
 공유 테이블에서도 호스트별 디스패치가 된다. 하지만 shim/확장은 **다른 모듈**이라 funcIdx 가 호출자
 모듈에서 유효하지 않으므로 이 예외를 쓸 수 없다.
 
+### 참고 구현 대조 — toywasm `libdyld` (2026-09-08)
+
+우리 로더를 명세 읽기 + 실측으로 만들었으므로, 유일한 공개 참고 구현
+([toywasm `libdyld`](https://github.com/yamt/toywasm/tree/master/libdyld))과 대조했다(제안: 사용자).
+
+**일치한 것 (설계 검증)**
+- `__memory_base` / `__table_base` 는 **const** 글로벌, `__stack_pointer` 와 GOT 글로벌은 **mut**.
+  우리와 같다(우리는 base 를 const 로 주입하고 SP 는 host 의 `GlobalInstance` 를 그대로 바인딩).
+- 초기화 순서: `__wasm_apply_data_relocs` 를 **다른 어떤 함수보다 먼저**(생성자 포함).
+- 메모리/테이블 예약과 정렬 올림, 그리고 그 자원을 여러 오브젝트가 공유하는 구조.
+- 크로스 모듈 함수 호출을 **호스트 함수 트램펄린**으로 잇는 것(그들의 PLT ≒ 우리 `Store` 의
+  `exportAsImport`). README 가 그 방식의 주의점으로 tail-call/예외 전파를 든다 — 우리도 같은 성질이다.
+
+**우리에게 빠져 있던 것 (이번에 메움)**
+1. **생성자 진입점 폴백.** libdyld 는 `{"_initialize", "__wasm_call_ctors"}` 를 순서대로 찾는다.
+   주석 그대로 — wasi reactor 는 crt1 의 `_initialize` 가 `__wasm_call_ctors` 를 부르고 후자는 보통
+   export 되지 않지만, **`-shared` 의 기본 진입점은 `__wasm_call_ctors`** 라 그쪽만 export 되는
+   빌드가 있다. 우리는 `_initialize` 만 불렀다 — 그런 모듈이면 **생성자가 조용히 안 돈다**(전역
+   초기화 누락). 현재 우리 산출물은 전부 `_initialize` 라 잠복 상태였다. 폴백을 넣었다.
+2. **GOT import 를 이유와 함께 거부.** libdyld 는 `GOT.mem`/`GOT.func` 를 구현한다. 우리는 채택
+   툴체인이 하나도 내지 않아(실측) 미지원인데, 그냥 두면 Store 링크가 `unknown import` 로 터져
+   원인이 안 보인다. `prepare` 에서 먼저 검사해 이름과 이유를 밝힌다.
+
+**의도적으로 다른 것**
+- **`needed` 를 따르지 않는다.** libdyld 는 의존 라이브러리를 로드하지만, 우리가 `libc.so` 를 별도
+  side module 로 로드하면 같은 메모리 위에 힙이 둘이 된다(함정 4 의 최악 형태). 확장의 libc 심볼은
+  main 의 export 로 해소한다. 채택 툴체인은 `needed` 가 비어 있다.
+- **인스턴스별 바인딩.** libdyld 는 단일 인스턴스 프로그램을 링크한다. 우리는 워커마다 인스턴스가
+  있어 side module 도 호스트마다 바인딩해야 한다(불변식 8) — 참고 구현에 대응물이 없는 부분이다.
+
 ### 그 밖의 실측 메모
 
 - ~~공유메모리 import 패치 필요~~ → **해소**: 확장 툴체인을 sdk 34 threads-PIC 으로 확정하면 산출물이
