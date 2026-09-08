@@ -1153,7 +1153,18 @@ Store()
 `WasmModule.customSection("dylink.0")` 으로 **페이로드만** 받아 서브섹션 리더만 남겼다 —
 파싱 1회, 프레이밍 코드 제거. `Parser.builder().withCustomParsers(...)` 로 전용 `CustomSection`
 타입을 만들 수도 있으나 **`CustomSection` 생성자가 package-private 이라 외부 상속이 불가**하므로
-기본 경로가 맞다.
+**전용 `CustomSection` 타입 — 가능하고, 채택했다(제안: 사용자).** 처음엔 "`CustomSection` 생성자가
+package-private 이라 외부 상속 불가"로 판단했으나 **틀렸다**: 같은 패키지에 두면 Kotlin 도 Java
+package-private 생성자를 호출할 수 있다(프로젝트 밖 standalone `kotlinc` 로 실측 —
+`class DylinkSectionProbe : CustomSection()` 컴파일 성공). 그래서
+`run/endive/wasm/types/DylinkSection.kt` 를 두고 `Parser.builder().withCustomParsers(...)` 로
+등록한다 — 파서가 **파싱된 채로** 모듈에 담아 주므로 나중에 `bytes()`(방어적 복사)를 다시 뜯지 않는다.
+- ⚠️ **`withCustomParsers` 는 맵을 교체한다.** 기본 맵의 `"name"` 파서를 같이 넣지 않으면 name 섹션이
+  `UnknownCustomSection` 으로 떨어져 `module.nameSection()` 이 깨진다.
+- ⚠️ **트레이드오프(알고 택함)**: 우리 jar 가 `run.endive.wasm.types` 에 클래스를 실으므로 endive 의
+  wasm jar 와 **split package** 다. 클래스패스에선 무해하지만 **JPMS 모듈 경로에선 불법**이다.
+  이 모듈은 `module-info.java` 가 없지만, 소비자가 두 jar 를 모듈 경로에 올리면 깨진다 —
+  그 경우 `UnknownCustomSection` 경로로 되돌리면 된다(파싱 로직은 그대로 재사용 가능).
 
 **`ParserListener` — 처음엔 "이득 없음"으로 잘랐으나 틀렸다(제안: 사용자).** 두 모드가 다르다:
 - `parse(in, listener)` — **디코딩된** `Section` 을 **파일 순서대로** 흘려준다(모듈은 안 만든다).

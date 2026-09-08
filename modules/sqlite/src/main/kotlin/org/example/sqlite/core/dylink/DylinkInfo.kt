@@ -4,7 +4,10 @@ import run.endive.wasm.Parser
 import run.endive.wasm.WasmModule
 import run.endive.wasm.types.RawSection
 import run.endive.wasm.types.SectionId
-import run.endive.wasm.types.UnknownCustomSection
+import run.endive.wasm.types.CustomSection
+import run.endive.wasm.types.DylinkSection
+import run.endive.wasm.types.NameCustomSection
+import java.util.function.Function
 
 /**
  * `dylink.0` 커스텀 섹션 (wasm tool-conventions `DynamicLinking.md`).
@@ -52,19 +55,6 @@ internal data class DylinkInfo(
         private const val SYM_TLS = 0x100
 
         /**
-         * 파싱된 모듈에서 `dylink.0` 를 읽는다. side module 이 아니면 null.
-         *
-         * 섹션 프레이밍은 **endive 파서가 이미 해 준다** — 커스텀 파서를 등록하지 않은 이름은
-         * `UnknownCustomSection` 으로 보존되므로(`Parser.parseCustomSection` 의 기본 분기),
-         * 여기서는 그 **페이로드**만 다루면 된다. 덕분에 바이너리를 두 번 훑지 않고
-         * 매직/섹션 헤더를 손으로 걸어갈 필요도 없다.
-         * (`Parser.builder().withCustomParsers(...)` 로 전용 `CustomSection` 타입을 만들 수도 있으나,
-         *  `CustomSection` 의 생성자가 package-private 이라 외부에서 상속할 수 없다 — 기본 경로가 맞다.)
-         *
-         * 미지 **서브**섹션은 건너뛴다 — 명세가 타입 코드를 계속 늘리고 있고(현재 5종),
-         * 모르는 항목 때문에 로드가 실패하면 툴체인 업그레이드마다 깨진다.
-         */
-        /**
          * `dylink.0` 가 **첫 섹션**인지 검사한다 (명세 요구: *"should be the very first section ...
          * this allows detection of whether a binary is a dynamic library without having to scan
          * the entire contents"*).
@@ -90,9 +80,33 @@ internal data class DylinkInfo(
             return firstName == "dylink.0"
         }
 
-        fun from(module: WasmModule): DylinkInfo? {
-            val sec = module.customSection("dylink.0") as? UnknownCustomSection ?: return null
-            val payload = sec.bytes()      // bytes() 는 방어적 복사 — 한 번만 부른다
+        /**
+         * `dylink.0` 를 담은 [Parser] — 커스텀 파서로 [DylinkSection] 을 등록해 **파싱된 채로** 받는다.
+         *
+         * ⚠️ `withCustomParsers` 는 맵을 **교체**한다. 기본 맵의 `"name"` 파서를 같이 넣지 않으면
+         *   name 섹션이 `UnknownCustomSection` 으로 떨어져 `module.nameSection()` 이 깨진다.
+         */
+        val PARSER: Parser = Parser.builder()
+            .withCustomParsers(
+                mapOf(
+                    DylinkSection.NAME to Function { DylinkSection(parsePayload(it)) },
+                    "name" to Function { NameCustomSection.parse(it) },
+                ),
+            )
+            .build()
+
+        /** 파싱된 모듈에서 dylink 정보를 꺼낸다 ([PARSER] 로 파싱했을 때만 채워져 있다). */
+        fun from(module: WasmModule): DylinkInfo? =
+            (module.customSection(DylinkSection.NAME) as? DylinkSection)?.info
+
+        /**
+         * `dylink.0` **페이로드**를 읽는다. 섹션 프레이밍(매직/섹션 헤더/이름)은 endive 파서가
+         * 이미 처리했으므로 여기서는 서브섹션만 다룬다.
+         *
+         * 미지 **서브**섹션은 건너뛴다 — 명세가 타입 코드를 계속 늘리고 있고(현재 5종),
+         * 모르는 항목 때문에 로드가 실패하면 툴체인 업그레이드마다 깨진다.
+         */
+        private fun parsePayload(payload: ByteArray): DylinkInfo {
             val r = Reader(payload)
             val end = payload.size
 

@@ -59,8 +59,9 @@ internal class SideModule private constructor(
                 "$name: dylink.0 가 첫 섹션이 아니다 — side module 이 아니거나 " +
                     "`-fPIC -shared` 로 빌드하지 않았다 (BUILD.md §14)"
             }
-            // ② 본 파싱은 한 번. `dylink.0` 페이로드는 endive 가 보존한 커스텀 섹션에서 읽는다.
-            val module = Parser.parse(wasm.inputStream())
+            // ② 본 파싱은 한 번. `dylink.0` 는 커스텀 파서가 등록된 [DylinkInfo.PARSER] 가
+            //    **파싱된 [DylinkSection] 으로** 만들어 모듈에 담아 준다.
+            val module = DylinkInfo.PARSER.parse { wasm.inputStream() }   // 인스턴스 parse 는 Supplier 를 받는다
             val dylink = DylinkInfo.from(module)
                 ?: error("$name: dylink.0 섹션을 읽을 수 없다")
             require(dylink.tlsExports.isEmpty()) {
