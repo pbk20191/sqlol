@@ -90,7 +90,8 @@
 > SQLITE_DEFAULT_MEMSTATUS=0 (2026-06-12): mem0 static mutex 를 malloc/free 핫패스에서 제거 —
 > 단일 워커 INSERT -6%, 동시 GROUP/ORDER 읽기 -4% (작지만 무손실; 지배 비용이 wasm 실행임을 재확인).
 >
-> **기각/보류 (재논의 방지):** unix-excl 대체 기각(WASI 에 파일락 시스콜 없음 — os_jvm 이 그 대체물),
+> **기각/보류 (재논의 방지):** `ImportValues` 공유 기각(§14 — 복사는 실재하나 배열 5개/인스턴스화 1회),
+unix-excl 대체 기각(WASI 에 파일락 시스콜 없음 — os_jvm 이 그 대체물),
 > poll_oneoff 락 면제 기각(이득 0),
 > **CM/WASI p2·p3 보류 (2026-09-03 근거 갱신 — 종전 "스레드 없음"은 부정확했다)**: 컴포넌트 모델의
 > 협력적 스레딩(🧵; wasi-sdk 34 의 `experimental-coop-threads` 사이스루트, Wasmtime
@@ -1206,6 +1207,17 @@ WARNING: sun.misc.Unsafe::staticFieldBase has been called by ...
   이제 의미가 틀린 답을 준다.
 - 테스트가 `strategyFor(UnknownCustomSection) == "opened"` 를 못 박는다. 이게 뒤집히면 stderr 에
   terminal-deprecation 경고가 나가기 시작한다는 뜻이라 조용히 넘어가면 안 된다.
+
+**`ImportValues` 공유는 기각한다** (제기·자진 철회: 사용자 — 실측으로 확인). `Store.toImportValues()` 는
+`LinkedHashMap.values()` 로 **매번 새 배열 5개**를 만든다 — 복사 자체는 실재한다. 그런데:
+- `ImportFunction`/`ImportMemory` **객체는 이미 공유**된다. 새로 생기는 건 배열뿐이고 main 의 import 는
+  54개다(실측: func 53 + memory 1). 즉 참조 54개, ~500B.
+- 호출 빈도가 **`hostStore` 생성 후 main 1회 + child 생성마다 1회**뿐이다. `hostStore` 는 그 뒤로 자라지
+  않는다 — 확장은 바인딩마다 **자기 Store** 를 만든다. 그 한 번에 딸린 작업이 2.2MB 모듈 인스턴스화다.
+- ⚠️ "Store 로 전파하면 복사가 없어진다"는 것은 사실이 아니다 — `Store.instantiate` 는 **내부에서
+  `toImportValues()` 를 그대로 호출**한다(바이트코드 실측). 복사는 사라지지 않고 자리만 옮긴다.
+
+바로 위 `bytes()` 건과 갈리는 지점: 그쪽은 **페이로드를 통째로** 복사하고 제거 수단이 이미 있었다.
 
 **`ParserListener` — 처음엔 "이득 없음"으로 잘랐으나 틀렸다(제안: 사용자).** 두 모드가 다르다:
 - `parse(in, listener)` — **디코딩된** `Section` 을 **파일 순서대로** 흘려준다(모듈은 안 만든다).
