@@ -52,10 +52,17 @@ internal class SideModule private constructor(
          *    0번지 근처를 밟는다. 로더가 child 마다 TLS 블록을 잡아주지 않는 한 지원 불가다.
          */
         fun prepare(name: String, wasm: ByteArray): SideModule {
-            // 바이너리는 **한 번만** 판다 — `dylink.0` 는 endive 파서가 보존한 커스텀 섹션에서 읽는다.
+            // ① 값싼 사전 검사: `dylink.0` 가 **첫 섹션**인가 (명세 요구, WasmModule 은 맵이라 순서를
+            //    모른다). 디코딩 없이 섹션 헤더만 훑으므로, side module 이 아닌 입력을 전체 디코딩
+            //    전에 거른다 — 확장은 서드파티 바이트라 이 순서가 낫다.
+            require(DylinkInfo.isSideModuleBinary(wasm)) {
+                "$name: dylink.0 가 첫 섹션이 아니다 — side module 이 아니거나 " +
+                    "`-fPIC -shared` 로 빌드하지 않았다 (BUILD.md §14)"
+            }
+            // ② 본 파싱은 한 번. `dylink.0` 페이로드는 endive 가 보존한 커스텀 섹션에서 읽는다.
             val module = Parser.parse(wasm.inputStream())
             val dylink = DylinkInfo.from(module)
-                ?: error("$name: dylink.0 섹션이 없다 — `-fPIC -shared` 로 빌드했는지 확인 (BUILD.md §14)")
+                ?: error("$name: dylink.0 섹션을 읽을 수 없다")
             require(dylink.tlsExports.isEmpty()) {
                 "$name: thread-local 심볼을 쓰는 확장은 지원하지 않는다 (__tls_base 미초기화): " +
                     dylink.tlsExports.joinToString()

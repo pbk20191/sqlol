@@ -1153,7 +1153,24 @@ Store()
 `WasmModule.customSection("dylink.0")` 으로 **페이로드만** 받아 서브섹션 리더만 남겼다 —
 파싱 1회, 프레이밍 코드 제거. `Parser.builder().withCustomParsers(...)` 로 전용 `CustomSection`
 타입을 만들 수도 있으나 **`CustomSection` 생성자가 package-private 이라 외부 상속이 불가**하므로
-기본 경로가 맞다. `ParserListener`(`onSection`)는 전체 모듈이 필요한 우리 용례엔 이득이 없다.
+기본 경로가 맞다.
+
+**`ParserListener` — 처음엔 "이득 없음"으로 잘랐으나 틀렸다(제안: 사용자).** 두 모드가 다르다:
+- `parse(in, listener)` — **디코딩된** `Section` 을 **파일 순서대로** 흘려준다(모듈은 안 만든다).
+- `parseWithoutDecoding(in, listener)` — **`RawSection(id, bytes)`** 만, 디코딩 없이. 즉 **섹션 분해기**다
+  (`RawSection` 은 공개 생성자 + `contents()`).
+
+여기서 나오는 두 가지 실익:
+1. **순서 검사 (적용함)**. 명세는 `dylink.0` 가 **첫 섹션**이어야 한다고 요구하는데
+   (*"allows detection of whether a binary is a dynamic library without having to scan the entire
+   contents"*), [WasmModule] 은 커스텀 섹션을 **맵**으로 들고 있어 **순서를 알 수 없다**. 리스너만이
+   그걸 볼 수 있다. `SideModule.prepare` 가 본 파싱 전에 `parseWithoutDecoding` 으로 이것만 확인한다 —
+   확장은 서드파티 바이트라, side module 이 아닌 입력을 **전체 디코딩 전에** 거르는 편이 낫다.
+   (커스텀 섹션의 `RawSection.contents()` 는 `name(vec) + payload` 라 이름만 읽으면 된다.)
+2. **섹션 단위 재작성의 기본 도구 (지금은 불필요, 기록만)**. `parseWithoutDecoding` 으로 분해 →
+   원하는 섹션 교체/제거 → `magic+version+(id,len,bytes)*` 로 재조립. 우리가 필요로 했던 리라이터
+   3종(메모리 import 패치 / 타입 리맵 / data 제거 변종)은 전부 사라졌지만, 다시 필요해지면
+   **섹션 프레이밍을 손으로 짜지 말고 이걸 쓴다.**
 
 ### 기각 — `externref` 기반 VFS 핸들 (2026-09-07)
 

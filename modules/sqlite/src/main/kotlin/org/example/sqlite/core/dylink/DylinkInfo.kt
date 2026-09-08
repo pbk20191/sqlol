@@ -1,6 +1,9 @@
 package org.example.sqlite.core.dylink
 
+import run.endive.wasm.Parser
 import run.endive.wasm.WasmModule
+import run.endive.wasm.types.RawSection
+import run.endive.wasm.types.SectionId
 import run.endive.wasm.types.UnknownCustomSection
 
 /**
@@ -61,6 +64,32 @@ internal data class DylinkInfo(
          * 미지 **서브**섹션은 건너뛴다 — 명세가 타입 코드를 계속 늘리고 있고(현재 5종),
          * 모르는 항목 때문에 로드가 실패하면 툴체인 업그레이드마다 깨진다.
          */
+        /**
+         * `dylink.0` 가 **첫 섹션**인지 검사한다 (명세 요구: *"should be the very first section ...
+         * this allows detection of whether a binary is a dynamic library without having to scan
+         * the entire contents"*).
+         *
+         * [WasmModule] 은 커스텀 섹션을 **맵**으로 들고 있어 **순서를 알 수 없다** — 이건
+         * [ParserListener] 로만 볼 수 있다. `parseWithoutDecoding` 은 디코딩 없이
+         * `RawSection(id, bytes)` 만 순서대로 흘려주므로, side module 이 아닌 입력(예: 평범한 wasm)을
+         * **전체 디코딩 전에** 싸게 거를 수 있다.
+         *
+         * `RawSection.contents()` 는 커스텀 섹션의 경우 `name(vec) + payload` 다 — 이름만 읽는다.
+         */
+        fun isSideModuleBinary(wasm: ByteArray): Boolean {
+            var firstName: String? = null
+            var seen = false
+            Parser.parseWithoutDecoding(wasm) { sec ->
+                if (!seen) {
+                    seen = true
+                    if (sec.sectionId() == SectionId.CUSTOM && sec is RawSection) {
+                        firstName = runCatching { Reader(sec.contents()).string() }.getOrNull()
+                    }
+                }
+            }
+            return firstName == "dylink.0"
+        }
+
         fun from(module: WasmModule): DylinkInfo? {
             val sec = module.customSection("dylink.0") as? UnknownCustomSection ?: return null
             val payload = sec.bytes()      // bytes() 는 방어적 복사 — 한 번만 부른다
