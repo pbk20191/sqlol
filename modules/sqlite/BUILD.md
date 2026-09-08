@@ -986,6 +986,13 @@ $SDK34/bin/clang --target=wasm32-wasip1-threads -pthread -O2 -fPIC -shared \
       -Wl,--unresolved-symbols=import-dynamic -o ext.wasm ext.c -I<amalg>
 ```
 
+> ⚠️ **정정 (2026-09-08)** — 아래 표의 "sdk34 threads = ✅" 는 **libc 를 쓰지 않는 확장에 한한다.**
+> 실물 확장(sqlite-vec v0.1.9)으로 재보니 sdk34 의 `wasm32-wasip1-threads` **`libc.a` 자체가 `-fPIC`
+> 로 빌드돼 있지 않다** — `strtod`→`floatscan`, `strtol`→`intscan`, `bsearch`→`qsort_nr`, `assert`,
+> `__init_tls`, `__lock`, `preopens` 전부 `R_WASM_MEMORY_ADDR_* cannot be used against symbol ...;
+> recompile with -fPIC`. 우리 fixture 들이 libc 를 한 줄도 안 건드려서 여태 드러나지 않았다.
+> 실물 확장의 실측 결과와 남은 블로커는 §14 "실물 확장 프로브" 참조.
+
 **왜 34 + threads 인가 (2026-09-03 실측)**:
 
 | | sdk 33 | sdk 34 |
@@ -1525,6 +1532,42 @@ null 이면 호출자**를 쓴다. 그래서 "같은 모듈의 같은 인덱스"
 `TableLimits` 를 변형해 **다음 인스턴스는 이미 커진 채로** 시작하고(과거 base 드리프트 사고의 그 성질)
 `ensureCapacity` 는 부족할 때만 늘린다 → 첫 워커에서 한 번 흡수되고 끝. 워커 5회 반복 측정:
 `main 813, 워커 [813, 813, 813, 813, 813]` — 드리프트 0. 회귀 테스트로 고정했다.
+
+### 실물 서드파티 확장 프로브 — sqlite-vec v0.1.9 (2026-09-08)
+
+여태 로더를 검증한 자산은 **전부 우리가 만든 것**이라 "우리가 상정한 모양은 통과한다"만 증명했다.
+실물로 그 갭을 쟀다(`VecProbeTest`, `@Disabled`).
+
+**통과한 것**
+- `dylink.0`: `mem_size=16428 mem_align=4 table_size=47`, `needed=[libc.so]`(정책대로 무시).
+- **GOT 해소**: `GOT.func.sqlite3_free` → main 함수, `GOT.mem.errno` → main 글로벌.
+  **첫 실물 확장이 GOT 을 요구한다** — 참고 구현 스펙을 전부 맞춘 것이 투기가 아니었다.
+  (반대로, GOT 을 "채택 툴체인이 안 낸다"며 거부한 채로 뒀다면 여기서 막혔다.)
+- 진입점 `sqlite3_vec_init` + `__wasm_apply_data_relocs` + `_initialize` 모두 export.
+
+**툴체인 실측 (위 §"빌드 레시피" 표를 정정한다)**
+
+| 조합 | 결과 |
+|---|---|
+| `wasip1-threads` + `-fPIC -shared` | ❌ **libc 를 쓰면 링크 실패** — threads `libc.a` 가 PIC 가 아니다 |
+| `wasip1`(non-threads) + `-fPIC -shared` | ✅ 링크. `libc.so` 로 빠져 GOT 이 나온다. 단 `env.memory` 를 **non-shared** 선언 → 호스트가 거부 |
+| non-threads + `-matomics -Wl,--shared-memory` | ❌ `errno` 가 TLS 가 되는데 non-threads `libc.so` 는 non-TLS |
+
+거부 메시지: `UnlinkableException: incompatible import type, non-compatible limits,
+import: [1,max], host initial pages: 512, host max pages: 32767, host shared: true on memory: env.memory`.
+
+그래서 프로브 자산은 non-threads 산출물의 **메모리 import limits 만** 바이너리 패치했다
+(`flags 0x00 min=1` → `0x03 min=1 max=32767`). wat 왕복과 달리 `dylink.0` 가 보존된다.
+패치 후 메모리 관문은 통과한다.
+
+**남은 블로커 하나**: `env.strtod` / `strtol` / `atoi` / `__assert_fail` / `bsearch` — sqlite 가 쓰지
+않아 main 에 링크돼 있지 않은 libc 심볼이다. 정공법은 main 을 `-Wl,-u,strtod,...` 로 재빌드하는 것
+(= 문서화된 "확장의 libc 심볼은 main 의 export 로 해소" 정책 그대로). 체크인 wasm 이 바뀌므로 별도 결정.
+
+**결론**: 남은 장벽은 **로더가 아니라 툴체인**이다. 로더는 명세를 다 구현했고 실물 확장의 요구
+(GOT 포함)를 실제로 만족시킨다. 판단해야 할 것은 "설계가 되는가"가 아니라 "툴체인 비용을 낼
+것인가"다 — ⓐ 메모리 import 패처(작다, 위에서 실증) + main 에 libc 심볼 `-u` 추가, 또는
+ⓑ wasi-libc 를 PIC threads 로 직접 빌드(정공법이지만 무겁다).
 
 ### 참고 구현 대조 — toywasm `libdyld` (2026-09-08)
 
