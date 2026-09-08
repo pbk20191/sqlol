@@ -7,6 +7,9 @@ import run.endive.wasm.types.SectionId
 import run.endive.wasm.types.CustomSection
 import run.endive.wasm.types.DylinkSection
 import run.endive.wasm.types.NameCustomSection
+import run.endive.wasm.types.UnknownCustomSection
+import org.example.sqlite.core.LookupUnsafe
+import java.lang.invoke.MethodHandle
 import java.util.function.Function
 
 /**
@@ -43,6 +46,12 @@ internal data class DylinkInfo(
     val memoryReserveBytes: Int get() = memorySize + (1 shl memoryAlign) - 1
 
     companion object {
+        /**
+         * 섹션 이름. [DylinkSection.NAME] 과 같은 값이지만 **여기서 다시 선언한다** —
+         * fallback 경로가 [DylinkSection] 을 이름 하나 때문에 로드하면 안 되기 때문이다.
+         */
+        const val SECTION_NAME = "dylink.0"
+
         private const val SUB_MEM_INFO = 1
         private const val SUB_NEEDED = 2
         private const val SUB_EXPORT_INFO = 3
@@ -85,19 +94,63 @@ internal data class DylinkInfo(
          *
          * ⚠️ `withCustomParsers` 는 맵을 **교체**한다. 기본 맵의 `"name"` 파서를 같이 넣지 않으면
          *   name 섹션이 `UnknownCustomSection` 으로 떨어져 `module.nameSection()` 이 깨진다.
+         *
+         * [DylinkSection] 이 **로드되지 않을 수 있다**: 그 클래스는 endive 의 패키지에 있는데
+         * (package-private 생성자를 상속하려면 다른 수가 없다), endive 가 module path 에 있고 우리
+         * jar 가 classpath 에 있으면 `run.endive.wasm.types` 의 소유권은 named module 로 가고
+         * unnamed module 쪽 같은 패키지 클래스는 **무시된다** → `NoClassDefFoundError`.
+         * 그 경우 기본 파서로 물러나고 [from] 이 `UnknownCustomSection` 을 읽는다.
          */
-        val PARSER: Parser = Parser.builder()
-            .withCustomParsers(
-                mapOf(
-                    DylinkSection.NAME to Function { DylinkSection(parsePayload(it)) },
-                    "name" to Function { NameCustomSection.parse(it) },
-                ),
-            )
-            .build()
+        val PARSER: Parser = runCatching {
+            Parser.builder()
+                .withCustomParsers(
+                    mapOf(
+                        SECTION_NAME to Function { DylinkSection(parsePayload(it)) },
+                        "name" to Function { NameCustomSection.parse(it) },
+                    ),
+                )
+                .build()
+        }.getOrElse { Parser.builder().build() }
+
+        /**
+         * `UnknownCustomSection.bytes` 의 **무복사** 게터. `bytes()` 는 `clone()` 을 걸므로
+         * (실측: `getfield bytes:[B` → `invokevirtual "[B".clone`) dylink 페이로드가 통째로
+         * 한 번 더 복사된다. 우리는 읽기만 하니 필드를 그대로 본다.
+         *
+         * 신뢰 lookup 이 없으면(`--add-opens` 도 `sun.misc.Unsafe` 도 없음) null 이고,
+         * [from] 은 복사하는 `bytes()` 로 물러난다 — 정확성은 같고 복사 한 번이 더 붙을 뿐이다.
+         */
+        private val UNKNOWN_BYTES: MethodHandle? = runCatching {
+            LookupUnsafe.lookupIn(UnknownCustomSection::class.java)
+                .findGetter(UnknownCustomSection::class.java, "bytes", ByteArray::class.java)
+        }.getOrNull()
+
+        /**
+         * [DylinkSection] 이 로드 가능한가. `is DylinkSection` **자체가 클래스를 로드**하므로
+         * fallback 경로에서 그 검사에 닿으면 안 된다 — 먼저 여기서 한 번만 확인한다.
+         */
+        private val TYPED_AVAILABLE: Boolean =
+            runCatching { DylinkSection::class.java.name; true }.getOrDefault(false)
 
         /** 파싱된 모듈에서 dylink 정보를 꺼낸다 ([PARSER] 로 파싱했을 때만 채워져 있다). */
-        fun from(module: WasmModule): DylinkInfo? =
-            (module.customSection(DylinkSection.NAME) as? DylinkSection)?.info
+        fun from(module: WasmModule): DylinkInfo? {
+            val sec = module.customSection(SECTION_NAME) ?: return null
+            if (TYPED_AVAILABLE && sec is DylinkSection) return sec.info   // 빠른 길 — 이미 파싱돼 있다
+            if (sec is UnknownCustomSection) return parsePayload(payloadOf(sec))
+            return null
+        }
+
+        /** 테스트/진단 — 어느 경로가 살아 있는가 (`"typed"` / `"unknown+share"` / `"unknown+copy"`). */
+        internal val parseStrategy: String
+            get() = when {
+                TYPED_AVAILABLE -> "typed"
+                UNKNOWN_BYTES != null -> "unknown+share"
+                else -> "unknown+copy"
+            }
+
+        /** [UNKNOWN_BYTES] 가 있으면 필드를 공유하고, 없으면 복사본을 받는다. */
+        private fun payloadOf(sec: UnknownCustomSection): ByteArray =
+            UNKNOWN_BYTES?.let { runCatching { it.invokeExact(sec) as ByteArray }.getOrNull() } ?: sec.bytes()
 
         /**
          * `dylink.0` **페이로드**를 읽는다. 섹션 프레이밍(매직/섹션 헤더/이름)은 endive 파서가

@@ -3,7 +3,7 @@
 순수 JVM에서 동작하는 전체 기능 SQLite. 네이티브 코드/JNI 없음.
 파이프라인: **SQLite(C) → wasm32-wasi(.wasm) → Chicory AOT(JVM 바이트코드) → Kotlin C API 래퍼**
 
-> **상태 스냅샷 — 2026-08-31 갱신 (2026-06-12 통합 + §14 dylink 트랙; 이어서 작업 시 이 블록 → 필요 시 § 상세 순)**
+> **상태 스냅샷 — 2026-09-08 갱신 (2026-06-12 통합 + §14 dylink 트랙; 이어서 작업 시 이 블록 → 필요 시 § 상세 순)**
 >
 > **한 줄 요약**: 단일 JVM 프로세스 안에서, 검증된 메모리 모델 위에, WAL 이론 그대로의 동시성을 내는
 > 순수 JVM SQLite — xerial 호환 JDBC 드라이버까지. 모듈 2개: `modules/sqlite`(코어, Kotlin) +
@@ -80,8 +80,8 @@
 > - 함정 7 (§14): 예약 영역 **zero-init 누락 = data 초기화 통째 실패**. once-only 플래그가 그 영역에
 >   살아 쓰레기 값이 "초기화됨"으로 읽힌다(실측 -1). `mem_size` > data 세그먼트 합(=.bss)도 같은 이유.
 >
-> **검증 그물:** :modules:sqlite **75** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
-> dylink 스파이크·로더 15 포함) + :modules:sqlite-jdbc **464**
+> **검증 그물:** :modules:sqlite **79** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
+> dylink 스파이크·로더 16 + GOT 해소 + dylink 파싱 fallback 2 포함) + :modules:sqlite-jdbc **464**
 > (스킵 23 = 업스트림 자체 + 저널 시맨틱 2 — 상시 WAL 에선 우리가 정답). JDBC 코퍼스 = xerial 무수정.
 > 빌드: `WASI_SDK=… ./wasm-lib/build.sh` → out/*.wasm 을 chicory-aot/ 복사 → gradle 이 AOT 재생성.
 >
@@ -1033,9 +1033,10 @@ wasi-libc 갱신의 `struct pthread`/`start_args` 영향은 없었다. 배포 �
 - import: `env.memory`, `env.__indirect_function_table`, `env.__stack_pointer`(스택 쓰는 코드가 있을 때만),
   `env.__memory_base`, `env.__table_base`, 그리고 **`env.<sqlite3_*>` 함수 import** — main 이
   `--export-all` 로 전부 export 하므로 그대로 연결된다 (`__wasi_init_tp` 포함).
-- **GOT.mem / GOT.func 이 아예 없다.** 함수 포인터는 elem 세그먼트(offset=`__table_base`), 정적 데이터는
-  data 세그먼트(offset=`__memory_base`)로 나오고 **endive 가 인스턴스화 때 알아서 적용**한다.
-  → 로더가 GOT 해소 로직을 짤 필요가 없다 (당초 예상보다 훨씬 작음).
+- **평범한 확장에는 GOT.mem / GOT.func 이 나오지 않는다.** 함수 포인터는 elem 세그먼트(offset=
+  `__table_base`), 정적 데이터는 data 세그먼트(offset=`__memory_base`)로 나오고 **endive 가
+  인스턴스화 때 알아서 적용**한다. 다만 **호스트(main)의 심볼 주소를 취하면** 링커가 GOT 을 낸다 —
+  `ext_got.wasm` 이 그 자산이다(아래 "GOT 해소"). 로더는 둘 다 처리한다.
 
 ### 로더 6단계
 
@@ -1164,8 +1165,22 @@ package-private 생성자를 호출할 수 있다(프로젝트 밖 standalone `k
   `UnknownCustomSection` 으로 떨어져 `module.nameSection()` 이 깨진다.
 - ⚠️ **트레이드오프(알고 택함)**: 우리 jar 가 `run.endive.wasm.types` 에 클래스를 실으므로 endive 의
   wasm jar 와 **split package** 다. 클래스패스에선 무해하지만 **JPMS 모듈 경로에선 불법**이다.
-  이 모듈은 `module-info.java` 가 없지만, 소비자가 두 jar 를 모듈 경로에 올리면 깨진다 —
-  그 경우 `UnknownCustomSection` 경로로 되돌리면 된다(파싱 로직은 그대로 재사용 가능).
+  이 모듈은 `module-info.java` 가 없지만, 소비자가 두 jar 를 모듈 경로에 올리면 깨진다.
+- ✅ **그 fallback 을 실제로 배선했다** (제안: 사용자). 말로만 적어 두면 그날 터진다. 구체적으로 위험한
+  배치는 **endive 가 module path, 우리 jar 가 classpath** 인 경우다 — `run.endive.wasm.types` 의
+  소유권이 named module 로 가고 unnamed module 쪽 동명 패키지 클래스는 **무시**되어
+  `NoClassDefFoundError` 가 난다. 그래서:
+  - `PARSER` 를 `runCatching` 으로 감싸 실패하면 **기본 파서**로 물러난다.
+  - `from()` 은 `DylinkSection` / `UnknownCustomSection` 양쪽을 읽는다. ⚠️ `is DylinkSection`
+    **자체가 클래스를 로드**하므로 그 검사에 닿기 전에 `TYPED_AVAILABLE` 로 한 번만 확인하고,
+    섹션 이름도 `DylinkInfo.SECTION_NAME` 으로 따로 선언한다(이름 하나 때문에 로드하면 안 되니까).
+  - fallback 의 `UnknownCustomSection.bytes()` 는 **`clone()` 을 건다**(바이트코드 실측:
+    `getfield bytes:[B` → `invokevirtual "[B".clone`). 읽기만 하므로 `LookupUnsafe` 로 필드를
+    **그대로 공유**한다(제안: 사용자). 신뢰 lookup 이 없으면 복사하는 `bytes()` 로 다시 물러난다 —
+    정확성은 같고 복사 한 번이 붙을 뿐이다. 진단은 `DylinkInfo.parseStrategy`
+    (`typed` / `unknown+share` / `unknown+copy`).
+  - `DylinkParseFallbackTest` 가 **네 자산 전부에서 두 경로의 `DylinkInfo` 가 같음**과 필드 공유를
+    실측한다. 이 등가성이 깨지면 fallback 은 있으나 마나다.
 
 **`ParserListener` — 처음엔 "이득 없음"으로 잘랐으나 틀렸다(제안: 사용자).** 두 모드가 다르다:
 - `parse(in, listener)` — **디코딩된** `Section` 을 **파일 순서대로** 흘려준다(모듈은 안 만든다).
@@ -1440,9 +1455,30 @@ null 이면 호출자**를 쓴다. 그래서 "같은 모듈의 같은 인덱스"
    export 되지 않지만, **`-shared` 의 기본 진입점은 `__wasm_call_ctors`** 라 그쪽만 export 되는
    빌드가 있다. 우리는 `_initialize` 만 불렀다 — 그런 모듈이면 **생성자가 조용히 안 돈다**(전역
    초기화 누락). 현재 우리 산출물은 전부 `_initialize` 라 잠복 상태였다. 폴백을 넣었다.
-2. **GOT import 를 이유와 함께 거부.** libdyld 는 `GOT.mem`/`GOT.func` 를 구현한다. 우리는 채택
-   툴체인이 하나도 내지 않아(실측) 미지원인데, 그냥 두면 Store 링크가 `unknown import` 로 터져
-   원인이 안 보인다. `prepare` 에서 먼저 검사해 이름과 이유를 밝힌다.
+2. **GOT.mem / GOT.func 해소 — 구현했다** (참고 구현 스펙 전부 맞춤). 처음엔 "채택 툴체인이
+   하나도 안 낸다"는 실측을 근거로 거부했으나, 그건 우리가 **그런 확장을 아직 안 써 본 것**일 뿐이었다.
+   호스트 심볼의 **주소를 취하는** 확장이면 링커가 즉시 GOT 을 낸다. 재현 자산 `ext_got.c`:
+
+   ```c
+   /* volatile 이 없으면 -O2 가 주소를 접어 GOT 이 안 나온다 */
+   static const char *(*volatile p_ver)(void) = sqlite3_libversion;   /* → GOT.func */
+   static char **volatile p_tmp = &sqlite3_temp_directory;            /* → GOT.mem  */
+   ```
+
+   해소 절차 (`SideModuleBinder.bind`):
+   - **`GOT.func.<n>`** → 심볼당 테이블 슬롯을 **하나 더** 예약하고(`tableSize + 1 + gotFuncCount`,
+     슬롯 인덱스는 공간과 함께 **한 번만** 정한다 — 모든 인스턴스에서 같아야 한다),
+     `setRef(slot, hostFuncIdx, target)` 으로 채운 뒤 글로벌 값 = 슬롯 번호.
+     인스턴스를 **그 호스트**로 넣는 것이 핵심이다(호출이 그 호스트에서 실행돼야 하므로 — 불변식 8).
+   - **`GOT.mem.<n>`** → main 은 non-PIC 이라 `--export-all` 로 나온 i32 글로벌 값이 **곧 절대 주소**다
+     (`memory_base` = 0). main 은 이런 데이터 심볼 글로벌을 47개 export 한다(실측).
+   - **자기 모듈을 가리키는 심볼**은 인스턴스화 전에 풀 수 없다 → 0 으로 두고 **인스턴스화 후 패치**한다.
+     명세가 GOT 글로벌을 `mut i32` 로 요구하는 이유가 정확히 이것이다. 이때 side module 이 export 한
+     주소는 **재배치 전** 값이라 `+ memoryBase` 해야 한다.
+
+   `ext_got.wasm` 은 우리 자산 중 처음으로 **`__wasm_apply_data_relocs` 를 export** 한다 —
+   데이터 재배치 경로도 여기서 처음 실제로 돈다. 검증: `SELECT got_fn()` = `3.53.4`
+   (main 의 `sqlite_version()` 과 일치), `SELECT got_mem()` ≠ 0.
 
 **의도적으로 다른 것**
 - **`needed` 를 따르지 않는다.** libdyld 는 의존 라이브러리를 로드하지만, 우리가 `libc.so` 를 별도

@@ -128,6 +128,49 @@ class SideModuleLoaderTest {
         }
     }
 
+    /**
+     * **GOT 해소** — `GOT.func.<n>`(테이블 인덱스) / `GOT.mem.<n>`(주소)을 로더가 채우는지.
+     *
+     * `ext_got.wasm` 은 둘 다 쓴다 (`volatile` 로 주소를 탈출시켜야 `-O2` 가 접지 않는다):
+     *  - `got_fn()`  → `GOT.func.sqlite3_libversion` 로 얻은 포인터를 **호출**해 버전 문자열
+     *  - `got_mem()` → `GOT.mem.sqlite3_temp_directory` 주소를 정수로 (0 이 아니어야 한다)
+     *
+     * 이 모듈은 우리 자산 중 처음으로 **`__wasm_apply_data_relocs` 를 export** 한다 —
+     * 데이터 재배치 경로도 여기서 처음 실제로 돈다.
+     */
+    @Test
+    fun `GOT_func 와 GOT_mem 을 해소한다`() {
+        JvmVfsRuntime().use { rt ->
+            rt.loadExtension("ext_got", bytes("/ext_got.wasm"))
+            val pp = rt.malloc(4)
+            check(rt.exports.sqlite3Open(rt.cString(":memory:"), pp) == 0)
+            val db = rt.mem.readInt(pp)
+
+            // GOT.func: 포인터로 부른 sqlite3_libversion 이 main 의 버전과 같아야 한다
+            val ppStmt = rt.malloc(4)
+            check(rt.exports.sqlite3PrepareV2(db, rt.cString("SELECT got_fn()"), -1, ppStmt, 0) == 0) {
+                "prepare 실패: ${rt.mem.readCString(rt.exports.sqlite3Errmsg(db))}"
+            }
+            var st = rt.mem.readInt(ppStmt)
+            check(rt.exports.sqlite3Step(st) == SQLITE_ROW)
+            val ver = rt.mem.readCString(rt.exports.sqlite3ColumnText(st, 0))
+            rt.exports.sqlite3Finalize(st)
+            println("[loader] GOT.func 로 부른 sqlite3_libversion() = $ver")
+            assertEquals(rt.scalarText(db, "SELECT sqlite_version()"), ver, "GOT.func 해소 실패")
+
+            // GOT.mem: sqlite3_temp_directory 의 주소가 0 이 아니어야 한다
+            check(rt.exports.sqlite3PrepareV2(db, rt.cString("SELECT got_mem()"), -1, ppStmt, 0) == 0)
+            st = rt.mem.readInt(ppStmt)
+            check(rt.exports.sqlite3Step(st) == SQLITE_ROW)
+            val addr = rt.exports.sqlite3ColumnInt(st, 0)
+            rt.exports.sqlite3Finalize(st)
+            println("[loader] GOT.mem 으로 얻은 sqlite3_temp_directory 주소 = $addr")
+            assertTrue(addr != 0, "GOT.mem 이 0 이다 — 해소되지 않았다")
+
+            rt.exports.sqlite3CloseV2(db)
+        }
+    }
+
     @Test
     fun `dylink 섹션이 없으면 거부한다`() {
         JvmVfsRuntime().use { rt ->

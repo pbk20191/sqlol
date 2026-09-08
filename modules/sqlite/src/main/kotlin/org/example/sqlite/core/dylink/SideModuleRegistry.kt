@@ -73,8 +73,13 @@ internal class SideModuleRegistry(private val rt: JvmVfsRuntime) {
             ?: error("$name: sqlite3_<x>_init 진입점이 없다 — sqlite 확장이 아니다")
 
         val memoryBase = reserveZeroed(image.dylink)                                    // ②
-        val tableBase = SideModuleBinder.reserveTable(rt.main, image.dylink)             // ③
-        val space = SideModuleSpace(memoryBase, tableBase, image.dylink.tableSize)
+        // ③ 테이블: elem(dylink.tableSize) + 진입점 1 + GOT.func 심볼당 1.
+        //    슬롯 인덱스는 **모든 인스턴스에서 같아야** 하므로 여기서 한 번만 정한다.
+        val tableBase = SideModuleBinder.reserveTable(rt.main, image.dylink, image.gotFuncNames.size)
+        val gotSlots = image.gotFuncNames.withIndex().associate { (i, n) ->
+            n to (tableBase + image.dylink.tableSize + 1 + i)
+        }
+        val space = SideModuleSpace(memoryBase, tableBase, image.dylink.tableSize, gotSlots)
 
         val side = SideModuleBinder.bind(image, space, rt.main, rt.mem, primary = true, hostDataSegments = hostSegments)   // ④
         remember(rt.main, side)
@@ -118,7 +123,9 @@ internal class SideModuleRegistry(private val rt: JvmVfsRuntime) {
      * 여기서는 그 인덱스가 **존재하도록** 보장만 하고, 값은 elem 세그먼트와 진입점 setRef 가 채운다.
      */
     private fun attachOne(host: Instance, record: LoadedSideModule) {
-        SideModuleBinder.ensureCapacity(host, record.space.tableBase, record.image.dylink)
+        SideModuleBinder.ensureCapacity(
+            host, record.space.tableBase, record.image.dylink, record.image.gotFuncNames.size,
+        )
         val side = SideModuleBinder.bind(record.image, record.space, host, rt.mem, primary = false, hostDataSegments = hostSegments)
         remember(host, side)
         host.table(0).setRef(

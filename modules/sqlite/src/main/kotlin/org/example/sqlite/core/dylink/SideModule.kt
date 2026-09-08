@@ -7,6 +7,7 @@ import run.endive.runtime.Instance
 import run.endive.runtime.Store
 import run.endive.wasm.Parser
 import run.endive.wasm.WasmModule
+import run.endive.wasm.types.ExternalType
 import run.endive.wasm.types.MutabilityType
 import run.endive.wasm.types.ValType
 import run.endive.wasm.types.Value
@@ -27,7 +28,30 @@ internal class SideModule private constructor(
     val exportNames: Set<String>,
     /** `sqlite3_<x>_init` 진입점. 없으면 sqlite 확장이 아니다. */
     val entryPoint: String?,
+    /** `GOT.func.<n>` import 의 심볼 이름 — 각각 테이블 슬롯 하나가 필요하다. */
+    val gotFuncNames: List<String>,
+    /** `GOT.mem.<n>` import 의 심볼 이름 — 각각 주소 하나로 해소된다. */
+    val gotMemNames: List<String>,
 ) {
+    /** export 이름 → 함수 인덱스 (없으면 null). */
+    fun functionIndexOrNull(exportName: String): Int? {
+        val es = module.exportSection()
+        for (i in 0 until es.exportCount()) {
+            val e = es.getExport(i)
+            if (e.name() == exportName && e.exportType() == ExternalType.FUNCTION) return e.index()
+        }
+        return null
+    }
+
+    /** export 이름 → 글로벌 인덱스 (없으면 null). */
+    fun globalIndexOrNull(exportName: String): Int? {
+        val es = module.exportSection()
+        for (i in 0 until es.exportCount()) {
+            val e = es.getExport(i)
+            if (e.name() == exportName && e.exportType() == ExternalType.GLOBAL) return e.index()
+        }
+        return null
+    }
     /** side module 의 함수 export 인덱스 (테이블 슬롯에 심을 대상). */
     fun functionIndexOf(exportName: String): Int {
         val es = module.exportSection()
@@ -68,24 +92,27 @@ internal class SideModule private constructor(
                 "$name: thread-local 심볼을 쓰는 확장은 지원하지 않는다 (__tls_base 미초기화): " +
                     dylink.tlsExports.joinToString()
             }
-            // GOT.mem / GOT.func — 명세상 "외부 심볼의 주소를 담는 **가변** i32 글로벌" 이다.
-            // 우리는 지원하지 않는다: 채택 툴체인(sdk34 threads-PIC)은 하나도 내지 않고(실측),
-            // 확장의 심볼은 전부 `env.<name>` 함수 import 로 나와 main export 로 해소된다.
-            // 지원 없이 그냥 두면 Store 링크가 `unknown import` 로 터지므로, 여기서 **이유를 밝혀**
-            // 거부한다. (참고: toywasm libdyld 는 GOT 를 구현한다 — 필요해지면 그쪽이 대조군이다.)
+            // GOT.mem / GOT.func — 명세상 "외부 심볼의 주소를 담는 **가변** i32 글로벌".
+            //   GOT.func.<n> → `<n>` 의 **테이블 인덱스**  /  GOT.mem.<n> → `<n>` 의 **주소**
+            // 가변이어야 하는 이유는 인스턴스화 **후에** 로더가 값을 채울 수 있어야 하기 때문이다
+            // (자기 모듈의 심볼을 가리키는 GOT 는 인스턴스가 생기기 전에 풀 수 없다).
             val imp = module.importSection()
-            val got = (0 until imp.importCount())
-                .map { imp.getImport(it) }
-                .filter { it.module() == "GOT.mem" || it.module() == "GOT.func" }
-            require(got.isEmpty()) {
-                "$name: GOT import 를 쓰는 확장은 아직 지원하지 않는다 " +
-                    "(${got.take(3).joinToString { "${it.module()}.${it.name()}" }}${if (got.size > 3) " …" else ""}). " +
-                    "sdk34 threads-PIC 으로 빌드하면 보통 나오지 않는다 (BUILD.md §14)"
+            val gotFunc = mutableListOf<String>()
+            val gotMem = mutableListOf<String>()
+            for (k in 0 until imp.importCount()) {
+                val im = imp.getImport(k)
+                when (im.module()) {
+                    "GOT.func" -> gotFunc += im.name()
+                    "GOT.mem" -> gotMem += im.name()
+                }
             }
 
             val es = module.exportSection()
             val names = (0 until es.exportCount()).mapTo(LinkedHashSet()) { es.getExport(it).name() }
-            return SideModule(name, module, dylink, names, names.firstOrNull { ENTRY.matches(it) })
+            return SideModule(
+                name, module, dylink, names, names.firstOrNull { ENTRY.matches(it) },
+                gotFunc.toList(), gotMem.toList(),
+            )
         }
     }
 }
@@ -102,6 +129,8 @@ internal class SideModuleSpace(
     val memoryBase: Int,
     val tableBase: Int,
     val tableSize: Int,
+    /** `GOT.func.<n>` 심볼 → 그 함수 포인터가 놓일 테이블 슬롯. 공간과 함께 **한 번만** 정한다. */
+    val gotFuncSlots: Map<String, Int> = emptyMap(),
 ) {
     /**
      * 진입점(`sqlite3_<x>_init`)을 심을 슬롯.
@@ -173,6 +202,51 @@ internal object SideModuleBinder {
             .valueLow(v.toLong()).valType(ValType.I32)
             .mutabilityType(MutabilityType.Const).build()
 
+        // ── GOT 해소 (명세 "Imports" 절, toywasm libdyld 와 같은 구조) ─────────────────
+        // 인스턴스화 **전에** 호스트에서 풀 수 있는 것은 풀고, 자기 모듈을 가리키는 것은 0 으로 두었다가
+        // 인스턴스화 **후에 패치**한다. GOT 글로벌이 mutable 이어야 하는 이유가 정확히 이것이다.
+        fun mutGlobal(v: Int): GlobalInstance = GlobalInstance.builder()
+            .valueLow(v.toLong()).valType(ValType.I32)
+            .mutabilityType(MutabilityType.Var).build()
+
+        val gotFuncGlobals = LinkedHashMap<String, GlobalInstance>()
+        val gotMemGlobals = LinkedHashMap<String, GlobalInstance>()
+        val unresolvedFunc = mutableListOf<String>()
+        val unresolvedMem = mutableListOf<String>()
+
+        val hostModule = target.module()
+        val hostExports = hostModule.exportSection()
+        fun hostExportIndex(n: String, type: ExternalType): Int? {
+            for (i in 0 until hostExports.exportCount()) {
+                val e = hostExports.getExport(i)
+                if (e.name() == n && e.exportType() == type) return e.index()
+            }
+            return null
+        }
+
+        for (n in image.gotFuncNames) {
+            val slot = space.gotFuncSlots[n] ?: error("${image.name}: GOT.func 슬롯 미할당 ($n)")
+            val hostIdx = hostExportIndex(n, ExternalType.FUNCTION)
+            if (hostIdx != null) {
+                // 호스트(main)의 함수 — funcIdx 는 같은 모듈의 모든 인스턴스에서 유효하고,
+                // 인스턴스는 **이 호스트**여야 한다(호출이 그 호스트에서 실행되도록).
+                target.table(0).setRef(slot, hostIdx, target)
+            } else {
+                unresolvedFunc += n            // 자기 모듈 심볼일 수 있다 → 인스턴스화 후 패치
+            }
+            gotFuncGlobals[n] = mutGlobal(slot)
+        }
+        for (n in image.gotMemNames) {
+            val gi = hostExportIndex(n, ExternalType.GLOBAL)
+            if (gi != null) {
+                // main 은 non-PIC 이라 export 한 주소가 곧 절대 주소다 (memory_base = 0).
+                gotMemGlobals[n] = mutGlobal(target.global(gi).value.toInt())
+            } else {
+                gotMemGlobals[n] = mutGlobal(0)
+                unresolvedMem += n
+            }
+        }
+
         val store = Store()
             .register("env", target)
             // main 은 memory 를 **import** 하므로 register 로는 안 잡힌다 → 직접 넣는다.
@@ -183,6 +257,8 @@ internal object SideModuleBinder {
                 ImportGlobal("env", "__memory_base", konst(space.memoryBase)),
                 ImportGlobal("env", "__table_base", konst(space.tableBase)),
             )
+            .addGlobal(*gotFuncGlobals.map { (n, g) -> ImportGlobal("GOT.func", n, g) }.toTypedArray())
+            .addGlobal(*gotMemGlobals.map { (n, g) -> ImportGlobal("GOT.mem", n, g) }.toTypedArray())
 
         // ⚠️ `withInitialize` 는 `_initialize` 만이 아니라 **globals·elem·data 세그먼트 초기화 전부**를
         //   가리킨다 (`if (initialize) initialize(start)`). 따라서 **항상 true** 여야 한다 —
@@ -197,6 +273,19 @@ internal object SideModuleBinder {
                 .withInitialize(true)
                 .withStart(primary)
                 .build()
+        }
+
+        // 인스턴스화 후에야 풀 수 있는 GOT — 자기 모듈의 심볼. 글로벌이 mutable 이라 지금 채운다.
+        for (n in unresolvedFunc) {
+            val idx = image.functionIndexOrNull(n)
+                ?: error("${image.name}: GOT.func.$n 를 해소할 수 없다 (호스트에도 자기 모듈에도 없음)")
+            target.table(0).setRef(space.gotFuncSlots.getValue(n), idx, side)
+        }
+        for (n in unresolvedMem) {
+            val gi = image.globalIndexOrNull(n)
+                ?: error("${image.name}: GOT.mem.$n 를 해소할 수 없다 (호스트에도 자기 모듈에도 없음)")
+            // 명세: side module 이 export 한 주소는 **재배치 전** 값이라 memory_base 를 더해야 한다.
+            gotMemGlobals.getValue(n).value = (side.global(gi).value.toInt() + space.memoryBase).toLong()
         }
 
         if (primary) {
@@ -241,8 +330,8 @@ internal object SideModuleBinder {
      * 782→786→788… 로 증가). 그래서 base 는 **여기서 한 번만** 정하고, 다른 인스턴스에는
      * [ensureCapacity] 로 "그 인덱스가 존재하는지"만 보장한다 — grow 반환값에 기대면 어긋난다.
      */
-    fun reserveTable(target: Instance, dylink: DylinkInfo): Int {
-        val slots = dylink.tableSize + 1        // +1 = 진입점 슬롯
+    fun reserveTable(target: Instance, dylink: DylinkInfo, gotFuncCount: Int = 0): Int {
+        val slots = dylink.tableSize + 1 + gotFuncCount   // elem + 진입점 + GOT.func 심볼당 1
         val base = target.table(0).grow(slots, Value.REF_NULL_VALUE, target)
         check(base >= 0) {
             "테이블 증설 실패 — wasm 을 `-Wl,--growable-table` 로 빌드했는지 확인 (BUILD.md §14). " +
@@ -255,8 +344,8 @@ internal object SideModuleBinder {
      * [host] 의 테이블이 `[base, base+slots)` 를 담을 수 있도록 **부족한 만큼만** 늘린다.
      * 이미 충분하면(위 limits 변형 때문에 흔하다) 아무것도 하지 않는다.
      */
-    fun ensureCapacity(host: Instance, base: Int, dylink: DylinkInfo) {
-        val need = base + dylink.tableSize + 1
+    fun ensureCapacity(host: Instance, base: Int, dylink: DylinkInfo, gotFuncCount: Int = 0) {
+        val need = base + dylink.tableSize + 1 + gotFuncCount
         val table = host.table(0)
         val short = need - table.size()
         if (short <= 0) return
