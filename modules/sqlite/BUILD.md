@@ -1397,6 +1397,30 @@ String 할당) + `ConcurrentHashMap` 조회를 했다. 경로는 변하지 않�
 이름으로 구워진다. `_<funcId>` 접미사는 컴파일러가 보존하므로(`MethodPrefixer` 계약: *"the function
 id can always be recovered"*) 기존 규약도 안 깨진다.
 
+### 테이블 공유(`--import-table` / `TableLimits.shared`) — 쓰면 **안 된다** (2026-09-08)
+
+**질문**: `TableLimits` 에 `shared` 가 있고 `wasm-ld` 에 `--import-table` 도 있다. 테이블을 하나로
+공유하면 확장 팬아웃과 콜백 shim 배선이 사라지지 않나? (제안: 사용자)
+
+**`shared` 플래그부터**: 기대하는 그것이 아니다. 런타임에서 쓰이는 곳은 `Instance` 의 **import 타입
+호환성 검사** 한 곳뿐이고, 파서는 **정의된** 테이블에 `0x00`/`0x01` 만 허용한다(shared 정의 테이블은
+거부). `0x03`(shared)은 **import 된** 테이블에만 읽힌다. 실제 공유는 플래그가 아니라 **같은
+`TableInstance` 를 import 로 공급**해서 이뤄진다(`Store` 가 하는 일).
+
+**그리고 공유하면 안 된다**: 테이블 슬롯은 `(funcIdx, instance)` **쌍**을 담는다
+(`TableInstance.setRef(index, value, instance)`). 그런데 우리 두 기계장치는 **같은 인덱스가 호스트마다
+다른 인스턴스로** 디스패치해야 한다 —
+- 확장: 그 child 의 side 인스턴스로 (그 child 의 `__stack_pointer`, 불변식 8)
+- 콜백 shim: 그 host 를 캡처한 shim 인스턴스로 (`value_*`/`result_*` 를 호출자 인스턴스에서)
+
+테이블이 하나면 슬롯당 인스턴스도 하나다 → 모든 호스트가 같은 인스턴스로 흘러 불변식 1·6·8 을
+동시에 깬다. **즉 인스턴스별 테이블은 제거할 오버헤드가 아니라 설계의 전제다.**
+
+*예외 하나*: `CALL_INDIRECT` 는 `requireNonNullElse(table.instance(idx), instance)` 로 **인스턴스가
+null 이면 호출자**를 쓴다. 그래서 "같은 모듈의 같은 인덱스" 인 경우(§9 의 child slot 0 트램펄린)에는
+공유 테이블에서도 호스트별 디스패치가 된다. 하지만 shim/확장은 **다른 모듈**이라 funcIdx 가 호출자
+모듈에서 유효하지 않으므로 이 예외를 쓸 수 없다.
+
 ### 그 밖의 실측 메모
 
 - ~~공유메모리 import 패치 필요~~ → **해소**: 확장 툴체인을 sdk 34 threads-PIC 으로 확정하면 산출물이
