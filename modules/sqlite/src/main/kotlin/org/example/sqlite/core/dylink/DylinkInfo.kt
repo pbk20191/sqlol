@@ -1,11 +1,13 @@
 package org.example.sqlite.core.dylink
 
+import run.endive.wasm.WasmModule
+import run.endive.wasm.types.UnknownCustomSection
+
 /**
  * `dylink.0` 커스텀 섹션 (wasm tool-conventions `DynamicLinking.md`).
  *
  * side module 이 로더에게 요구하는 것: 예약할 메모리/테이블 크기와 정렬, 의존 라이브러리 목록,
- * 그리고 심볼별 부가 플래그. 섹션은 **모듈의 첫 섹션**이라 전체를 훑지 않고도 side module 여부를
- * 판별할 수 있다.
+ * 그리고 심볼별 부가 플래그. 이 섹션의 존재 여부가 곧 "side module 인가"의 판정이다.
  *
  * @property memorySize   `__memory_base` 부터 예약해야 하는 바이트 수. **data 세그먼트 총량보다 클 수
  *   있다** — 남는 부분이 `.bss` 이고, 명세는 예약 영역을 **0 으로 초기화**하라고 요구한다.
@@ -35,7 +37,6 @@ internal data class DylinkInfo(
     val memoryReserveBytes: Int get() = memorySize + (1 shl memoryAlign) - 1
 
     companion object {
-        private const val SECTION_CUSTOM = 0
         private const val SUB_MEM_INFO = 1
         private const val SUB_NEEDED = 2
         private const val SUB_EXPORT_INFO = 3
@@ -48,21 +49,23 @@ internal data class DylinkInfo(
         private const val SYM_TLS = 0x100
 
         /**
-         * wasm 바이너리에서 `dylink.0` 를 읽는다. side module 이 아니면 null.
+         * 파싱된 모듈에서 `dylink.0` 를 읽는다. side module 이 아니면 null.
          *
-         * 미지 서브섹션은 **건너뛴다** — 명세가 타입 코드를 계속 늘리고 있고(현재 5종),
+         * 섹션 프레이밍은 **endive 파서가 이미 해 준다** — 커스텀 파서를 등록하지 않은 이름은
+         * `UnknownCustomSection` 으로 보존되므로(`Parser.parseCustomSection` 의 기본 분기),
+         * 여기서는 그 **페이로드**만 다루면 된다. 덕분에 바이너리를 두 번 훑지 않고
+         * 매직/섹션 헤더를 손으로 걸어갈 필요도 없다.
+         * (`Parser.builder().withCustomParsers(...)` 로 전용 `CustomSection` 타입을 만들 수도 있으나,
+         *  `CustomSection` 의 생성자가 package-private 이라 외부에서 상속할 수 없다 — 기본 경로가 맞다.)
+         *
+         * 미지 **서브**섹션은 건너뛴다 — 명세가 타입 코드를 계속 늘리고 있고(현재 5종),
          * 모르는 항목 때문에 로드가 실패하면 툴체인 업그레이드마다 깨진다.
          */
-        fun parse(wasm: ByteArray): DylinkInfo? {
-            val r = Reader(wasm)
-            if (!r.magic()) return null
-            // dylink.0 는 첫 섹션이어야 한다 — 없으면 side module 이 아니다.
-            if (r.eof()) return null
-            val id = r.u8()
-            val size = r.u32()
-            if (id != SECTION_CUSTOM) return null
-            val end = r.pos + size
-            if (r.string() != "dylink.0") return null
+        fun from(module: WasmModule): DylinkInfo? {
+            val sec = module.customSection("dylink.0") as? UnknownCustomSection ?: return null
+            val payload = sec.bytes()      // bytes() 는 방어적 복사 — 한 번만 부른다
+            val r = Reader(payload)
+            val end = payload.size
 
             var memorySize = 0
             var memoryAlign = 0
@@ -98,19 +101,9 @@ internal data class DylinkInfo(
         }
     }
 
-    /** LEB128 기반 최소 리더 — 섹션 헤더와 `dylink.0` 만 읽으면 되므로 전체 파서가 필요 없다. */
+    /** `dylink.0` **페이로드** 전용 LEB128 리더. 섹션 프레이밍은 endive 파서가 이미 처리했다. */
     private class Reader(private val b: ByteArray) {
         var pos = 0
-
-        fun eof() = pos >= b.size
-
-        fun magic(): Boolean {
-            if (b.size < 8) return false
-            val ok = b[0] == 0.toByte() && b[1] == 'a'.code.toByte() &&
-                b[2] == 's'.code.toByte() && b[3] == 'm'.code.toByte()
-            pos = 8
-            return ok
-        }
 
         fun u8(): Int = b[pos++].toInt() and 0xff
 

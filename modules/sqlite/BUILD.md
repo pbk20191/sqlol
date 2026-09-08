@@ -1123,6 +1123,38 @@ Store()
 > **값 0 으로 export** 한다(실측 0). `register` 가 그걸 먼저 store 에 넣으므로, 우리가 할당한 base 로
 > **반드시 뒤에서 덮어써야** 한다. `addGlobal` 은 `put` 이라 나중 값이 이긴다.
 
+### 참조 타입(`externref`/`funcref`)·파서 API 재검토 (2026-09-08)
+
+**질문**: shim 을 만들고 보니 `applyWithRefs` / `externref` / `funcref` / `withCustomParsers` /
+`ParserListener` 를 응용할 여지가 있는가? (제안: 사용자)
+
+**참조 타입 — sqlite 를 향한 경로에는 여지가 없다.** 근거 3개(전부 확인):
+1. 참조 타입은 **linear memory 에 저장할 수 없다**(아래 절의 실측 3종). 그런데 sqlite 가 우리에게
+   되돌려 주는 모든 식별자(`pApp`, `sqlite3_module`/`sqlite3_io_methods` 의 함수 포인터)는 linear
+   memory 의 i32 다.
+2. sqlite 가 `call_indirect` 하는 `__indirect_function_table` 은 **`funcref`** 이고, endive 는 funcref 를
+   object-ref 로 취급하지 **않는다** — `ValType` 주석 그대로 *"GC refs AND externref, but **NOT
+   funcref** (which stays as int for call_indirect dispatch)"*. 그래서 JVM 객체를 함수 포인터 자리에
+   넣을 수 없고 **(import 인덱스, 인스턴스) 쌍이 유일한 경로**다 = shim 이 필요한 이유.
+   - ⚠️ **조용한 함정**: funcref 테이블에 `setObjRef` 를 부르면 오류가 아니다 —
+     `objRefs` 가 null 이라 참조는 버려지고 `refs[index] = 0`(= **함수 인덱스 0**)이 들어간다.
+     §9 가 child 테이블 slot 0 을 부트스트랩 트램펄린으로 쓰므로, 잘못 쓰면 sqlite 콜백이 pthread
+     부트스트랩 디스패처로 흘러간다. funcref 슬롯에는 **반드시 `setRef`** 를 쓴다.
+3. `WasmFunctionHandle.applyWithRefs` 는 wasm 시그니처에 ref 타입 파라미터/반환이 있을 때만
+   관여한다. sqlite 콜백 시그니처는 전부 i32/i64 고정이다.
+
+→ 여지가 있는 곳은 **sqlite 의 C 구조체를 거치지 않는** JVM↔wasm 통로뿐이다(현재 없음). 나중에
+"확장이 Kotlin 서비스를 직접 호출" 류를 만들면 그때는 i32 핸들 레지스트리 대신 externref +
+`applyWithRefs` 가 맞다.
+
+**파서 API — 여기는 실익이 있었다(적용함).** `dylink.0` 를 손수 파싱하며 매직/섹션 헤더를 직접
+걸어갔고 바이너리를 두 번 훑었다. 그런데 endive 파서는 **커스텀 파서를 등록하지 않은 이름을
+`UnknownCustomSection` 으로 보존**한다(`Parser.parseCustomSection` 의 기본 분기). 그래서
+`WasmModule.customSection("dylink.0")` 으로 **페이로드만** 받아 서브섹션 리더만 남겼다 —
+파싱 1회, 프레이밍 코드 제거. `Parser.builder().withCustomParsers(...)` 로 전용 `CustomSection`
+타입을 만들 수도 있으나 **`CustomSection` 생성자가 package-private 이라 외부 상속이 불가**하므로
+기본 경로가 맞다. `ParserListener`(`onSection`)는 전체 모듈이 필요한 우리 용례엔 이득이 없다.
+
 ### 기각 — `externref` 기반 VFS 핸들 (2026-09-07)
 
 "os_jvm VFS 를 `externref` 를 받아 생성하고 install 한다"는 안을 검토했다. **메커니즘은 실재한다**:
