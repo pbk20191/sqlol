@@ -122,7 +122,7 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
 
     /**
      * 콜백 13종의 함수 포인터 공급자 — **`helpers.c` 의 `*Ptr()` 대체**.
-     * 코드 0줄 shim(`callbacks.wasm`)의 import 인덱스를 테이블 슬롯에 심어 만든다.
+     * 코드 0줄 shim([CallbackShim] 이 합성)의 import 인덱스를 테이블 슬롯에 심어 만든다.
      * 자세한 근거는 [CallbackShim] 참조.
      */
     internal val callbackShim = CallbackShim(this)
@@ -230,7 +230,7 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
         val threadSpawn = HostFunction("wasi", "thread-spawn", listOf(ValType.I32), listOf(ValType.I32), spawnHandle)
 
         // 콜백 13종은 더 이상 wasm import 가 아니다 — `helpers.c` 를 없애면서 [CallbackShim] 이
-        // 코드 0줄 shim(`callbacks.wasm`)의 import 를 테이블 슬롯에 심어 함수 포인터를 공급한다.
+        // 코드 0줄 shim([CallbackShim] 이 합성)의 import 를 테이블 슬롯에 심어 함수 포인터를 공급한다.
         // (호출 스레드는 그 커넥션의 워커 VT 또는 sorter VT — 레지스트리/CallbackEnv 모두 스레드 무관.
         //  콜백의 JVM 예외는 wasm 프레임을 관통해 step 호출자에게 전파된다 — sqlite4j 와 같은 시맨틱.)
         val i32 = ValType.I32

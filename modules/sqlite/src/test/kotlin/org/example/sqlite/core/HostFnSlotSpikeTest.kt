@@ -3,7 +3,10 @@ package org.example.sqlite.core
 import run.endive.runtime.HostFunction
 import run.endive.runtime.ImportValues
 import run.endive.runtime.Instance
-import run.endive.wasm.Parser
+import run.endive.wasm.WasmModule
+import run.endive.wasm.types.FunctionImport
+import run.endive.wasm.types.ImportSection
+import run.endive.wasm.types.TypeSection
 import run.endive.wasm.types.FunctionType
 import run.endive.wasm.types.ValType
 import java.util.concurrent.atomic.AtomicInteger
@@ -22,8 +25,9 @@ import kotlin.test.assertTrue
  * 요구하고, **import 는 함수 인덱스 공간 0..N-1 을 선점**한다. 그래서 "import 만 선언한 모듈"을
  * 하나 인스턴스화해 두면 그 인덱스를 슬롯에 심을 수 있다 — C 컴파일러 없이, 손으로 쓴 wat 로.
  *
- * `callbacks.wasm`(= `wasm-lib/callbacks.wat`, endive wabt 로 빌드타임 생성)이 그것이다:
- * **코드 0줄, import 선언 13개.** 이 스파이크는 그 중 첫 번째(`cb.xFunc`, 인덱스 0)만 쓴다.
+ 이 스파이크는 그 최소 형태를 **여기서 직접 합성한다** — import 하나짜리 모듈이다.
+ * (프로덕션의 [CallbackShim] 은 같은 방식으로 13개짜리를 만든다. 종전엔 손으로 쓴 wat 을
+ *  빌드타임에 변환해 썼으나, endive 가 `WasmModule.builder()` 를 공개하므로 그 단계가 사라졌다.)
  *
  * 이게 통과하면 `helpers.c` 의 콜백 절반은 **옮길 게 아니라 삭제 대상**이고,
  * (keep-alive 절반은 이미 `-Wl,-u,pthread_detach` 로 대체 가능함을 실증했다)
@@ -40,12 +44,19 @@ class HostFnSlotSpikeTest {
             val calls = AtomicInteger()
             var lastArgc = -1
 
-            // ① 코드 0줄 shim 을 JVM host function 하나에 붙여 인스턴스화한다.
+            // ① 코드 0줄 shim 을 합성해 JVM host function 하나에 붙여 인스턴스화한다.
             //    memory/table 조차 import 하지 않으므로 배선이 이것뿐이다.
-            // 프로덕션 shim 을 그대로 쓴다 — 스파이크가 실제 배선을 검증한다.
-            val shimModule = javaClass.getResourceAsStream("/callbacks.wasm").use { Parser.parse(it) }
-            // import 13개를 **모듈 선언에서 읽어** 공급한다 — xFunc 만 실제 동작, 나머지는 스텁.
-            // (선언과 공급을 손으로 맞추지 않으므로 wat 이 바뀌어도 이 스파이크는 따라간다)
+            //    void(sqlite3_context*, int argc, sqlite3_value** argv) = sqlite 의 xFunc 시그니처.
+            val xFuncSig = FunctionType.of(
+                listOf(ValType.I32, ValType.I32, ValType.I32), emptyList(),
+            )
+            val shimModule = WasmModule.builder()
+                .setTypeSection(TypeSection.builder().addFunctionType(xFuncSig).build())
+                .setImportSection(
+                    ImportSection.builder().addImport(FunctionImport("cb", "xFunc", 0)).build(),
+                )
+                .build()
+            // import 를 **모듈 선언에서 읽어** 공급한다 — 선언과 공급을 손으로 맞추지 않는다.
             val imp = shimModule.importSection()
             val ts = shimModule.typeSection()
             val hostFns = (0 until imp.importCount()).map { k ->
@@ -69,7 +80,7 @@ class HostFnSlotSpikeTest {
             val table = rt.main.table(0)
             val slot = table.grow(1, run.endive.wasm.types.Value.REF_NULL_VALUE, rt.main)
             assertTrue(slot >= 0, "테이블 증설 실패 (--growable-table 필요)")
-            table.setRef(slot, 0, shim)     // funcId 0 = cb.xFunc (callbacks.wat 의 첫 import)
+            table.setRef(slot, 0, shim)     // funcId 0 = cb.xFunc (이 모듈의 유일한 import)
 
             // ③ 그 슬롯을 sqlite 에 **함수 포인터로** 넘겨 UDF 를 등록한다.
             val db = rt.openDb(":memory:")

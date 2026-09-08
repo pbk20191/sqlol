@@ -80,8 +80,9 @@
 > - 함정 7 (§14): 예약 영역 **zero-init 누락 = data 초기화 통째 실패**. once-only 플래그가 그 영역에
 >   살아 쓰레기 값이 "초기화됨"으로 읽힌다(실측 -1). `mem_size` > data 세그먼트 합(=.bss)도 같은 이유.
 >
-> **검증 그물:** :modules:sqlite **79** (스킵 6 = @Disabled 스파이크 4 + 성능 벤치 2; 크래시 복구 4종 +
-> dylink 스파이크·로더 16 + GOT 해소 + dylink 파싱 fallback 2 포함) + :modules:sqlite-jdbc **464**
+> **검증 그물:** :modules:sqlite **84** (스킵 7 = @Disabled 스파이크 5 + 성능 벤치 2; 크래시 복구 4종 +
+> dylink 스파이크·로더 18 + GOT 해소 + 파싱 fallback 2 + 공유테이블 결정실험 2 포함)
+> + :modules:sqlite-jdbc **464**
 > (스킵 23 = 업스트림 자체 + 저널 시맨틱 2 — 상시 WAL 에선 우리가 정답). JDBC 코퍼스 = xerial 무수정.
 > 빌드: `WASI_SDK=… ./wasm-lib/build.sh` → out/*.wasm 을 chicory-aot/ 복사 → gradle 이 AOT 재생성.
 >
@@ -1352,7 +1353,7 @@ PIE/non-PIE 양쪽 + dlopen 류 호스트 함수까지 구현한 동적 링커�
 | helpers.c 절반 | 대체 | 근거 |
 |---|---|---|
 | `pthread_detach` keep-alive | `-Wl,-u,pthread_detach` | 링커가 GC 하지 못하게 강제. export 유지 실측 |
-| 콜백 13종 `extern`+`*Ptr()` | [CallbackShim] + `wasm-lib/callbacks.wat` | 코드 0줄 shim, 실측 |
+| 콜백 13종 `extern`+`*Ptr()` | [CallbackShim] — 코드 0줄 shim 을 **Kotlin 이 합성** (아래 shim 합성기) | 실측 |
 
 **shim 메커니즘**: endive 의 `TableInstance.setRef(idx, funcId, instance)` 는 `(함수 인덱스, 소유
 인스턴스)` 쌍을 요구하고 **import 가 함수 인덱스 0..N-1 을 선점**한다. 따라서 **import 선언만 있고
@@ -1387,7 +1388,7 @@ PIE/non-PIE 양쪽 + dlopen 류 호스트 함수까지 구현한 동적 링커�
 | endive 기능 | 판정 | 근거 |
 |---|---|---|
 | **linking (`Store`)** | **채택 ✓** | 아래 |
-| **wabt (`Wat2Wasm`)** | **채택 ✓** | wat→wasm 을 빌드타임 생성 → 체크인 바이너리 제거, 외부 도구 불필요, 네이티브 의존 0 유지 |
+| **wabt (`Wat2Wasm`)** | 채택했다가 **철회 (2026-09-08)** | wat→wasm 빌드타임 생성은 체크인 바이너리를 없앴지만, wat 이 **단일 진실이 아니었다** — 시그니처가 Kotlin 에도 있었다. 모듈을 Kotlin 이 직접 합성하면서 wat 자체가 사라져 용처가 없어졌다 (아래 shim 합성기) |
 | `HostModuleProcessor` | 기각 | 아래 |
 | `WasmModuleProcessor` | 기각 | `@WasmModuleInterface` 가 주는 typed exports/imports 는 **`build-time-compiler` 가 이미 준다**(`JvmVfsModule_ModuleExports`). 남는 용처는 로드한 확장의 typed 인터페이스인데 확장은 **런타임에 정해지므로** 컴파일타임 인터페이스가 성립하지 않는다 |
 
@@ -1409,8 +1410,39 @@ PIE/non-PIE 양쪽 + dlopen 류 호스트 함수까지 구현한 동적 링커�
   애노테이션 클래스가 `toHostFunctions()` 를 직접 노출하면 Kotlin↔Java 순환도 없다). 다만 Kotlin
   전용 모듈에 Java 파일이 들어온다.
 - `@CString` 의 이득은 VFS 를 **i32 핸들**로 바꾸면 문자열이 사라져 크게 줄어든다(§14 채택 후보).
-→ 대안으로 **shim 모듈 바이너리를 Kotlin 이 직접 합성**(type+import 섹션뿐이라 LEB128 인코딩 소량)하면
-  단일 진실이 Kotlin 한 곳이 되고 wat·빌드태스크·프로세서가 모두 불필요하다. 아직 미구현 — 후보로 남긴다.
+→ 대안으로 **shim 모듈을 Kotlin 이 직접 합성**하면 단일 진실이 Kotlin 한 곳이 되고 wat·빌드태스크·
+  프로세서가 모두 불필요하다. **2026-09-08 구현 — 아래.**
+
+### shim 합성기 (2026-09-08) — 콜백 13종의 단일 진실을 Kotlin 으로
+
+**문제**: 같은 13종이 **세 곳**에 있었다 — `callbacks.wat`(이름+시그니처), `CallbackShim.names`(순서),
+`hostFunctions()`(이름+시그니처+본문). `init` 의 이름 대조가 **순서** 어긋남은 잡았지만
+**시그니처 불일치는 못 잡았다**(wat 의 `param i32 i32` vs Kotlin 의 `listOf(i32)` 같은 것).
+그 경우 어디서 터지는지도 나쁘다 — 링크가 아니라 콜백이 실제로 불릴 때다.
+
+**해결**: `CallbackShim.SPECS` 하나가 이름·시그니처·본문을 전부 들고, 거기서 모듈을 **합성한다**.
+예상(위 기각 노트)은 "LEB128 인코딩 소량" 이었으나 **인코딩조차 필요 없었다** — endive 가
+`WasmModule.builder()` / `TypeSection.builder()` / `ImportSection.builder()` /
+`FunctionImport(mod, name, typeIdx)` 를 전부 공개한다. 바이트를 만들지 않고 모듈 객체를 만든다.
+
+```kotlin
+val ti = typeIndex.getOrPut(spec.type) { types.addFunctionType(spec.type); typeIndex.size }
+imports.addImport(FunctionImport(MODULE_NAME, spec.name, ti))
+```
+
+**없어진 것**: `wasm-lib/callbacks.wat`, `Wat2WasmTask`, `generateWatModules`, 생성 리소스 srcDir,
+buildscript 의 `run.endive:wabt` 의존. 빌드 단계 하나와 의존 하나가 줄었다.
+
+**부수 효과**: `ptrs()` 가 슬롯을 **이름으로** 찾는다(`SPECS.indexOfFirst`). 종전 `base+0..base+12`
+하드코딩은 `SPECS` 순서가 바뀌면 조용히 틀렸다. 이제 순서에 의존하는 곳이 남지 않았다 —
+테이블에 심는 것도 `SPECS.indices` 이고 import 선언 순서도 같은 리스트에서 나온다.
+
+**전환 절차**: helpers.c→shim 때와 같은 순서를 썼다. 먼저 합성 모듈로 바꾸고 **wat 은 그대로 둔 채**
+JDBC 코퍼스 464 를 통과시켜 등가성을 확인한 뒤, 그 다음에 wat·빌드태스크·의존을 지웠다.
+콜백은 코퍼스가 가장 두껍게 덮는 경로라 이 순서가 위험을 크게 줄인다.
+
+**남은 것**: `HostModuleProcessor` 의 나머지 이득인 `@CString` 마샬링 생성. VFS 를 i32 핸들로 바꾸며
+문자열이 대부분 사라져(아래 절) 이득이 더 줄었다 — 기각 유지.
 
 ### VFS 식별을 파일명 → i32 fileId 로 (2026-09-07) — 성능 이득은 **없었다**
 
