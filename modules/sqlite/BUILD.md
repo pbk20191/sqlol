@@ -1444,6 +1444,42 @@ JDBC 코퍼스 464 를 통과시켜 등가성을 확인한 뒤, 그 다음에 wa
 **남은 것**: `HostModuleProcessor` 의 나머지 이득인 `@CString` 마샬링 생성. VFS 를 i32 핸들로 바꾸며
 문자열이 대부분 사라져(아래 절) 이득이 더 줄었다 — 기각 유지.
 
+### os_jvm.c 제거 타당성 — 원시기능 3종 실증 (2026-09-08, `VfsAbiSpikeTest`)
+
+`os_jvm.c`(99줄)를 Kotlin 으로 옮기려면 셋이 돼야 한다. **전부 실측했다.**
+
+**① 구조체 ABI 를 정확히 읽는가.** 여기가 이 트랙의 최대 위험이다 — `sqlite3_vfs`/`sqlite3_io_methods`
+는 공개 ABI 이고 오프셋을 손으로 맞춰야 하는데, 틀리면 컴파일도 링크도 통과하고 **조용히 이상하게
+돈다.** 그래서 쓰기 전에 **읽기로 검증**했다: 이미 등록된 `jvmvfs` 를 되읽어 독립적으로 아는 값과 대조.
+
+```
+vfs@180528     zName='jvmvfs' szOsFile=12 iVersion=3 mxPathname=512 xOpen(slot)=749
+methods@153716 iVersion=2 xClose=750 xRead=751 xShmBarrier=764 xShmUnmap=765
+```
+`zName`(오프셋 16) = `"jvmvfs"`, `szOsFile`(4) = `sizeof(JvmFile)` = 12 이 동시에 맞는다.
+io vtable 은 슬롯 번호가 스스로를 증명한다 — `xClose=750` 이면 `xShmBarrier` 는 15번째라 `750+14=764`,
+`xShmUnmap` 은 `765`. 오프셋 4·8·60·64 가 전부 예측대로다. **wasm32 = 전 필드 4바이트** 확정.
+
+**② 위임(호스트 → wasm)이 되는가.** 16 메서드 중 **9개가 위임**이다(`REAL(f)->pMethods->xRead(...)`).
+Kotlin 이 그걸 하려면 vtable 의 함수 포인터로 wasm 을 되불러야 한다. `Machine.call(funcIdx, args)` 가
+공개 인터페이스이므로 `table.instance(slot)!!.getMachine().call(table.ref(slot), args)` 로 된다.
+원본 WASI `xFileSize` 를 그렇게 불러 **4096** 을 받았고 디스크 크기와 일치했다.
+
+**③ 함수 포인터 공급.** [CallbackShim] 의 합성 shim 메커니즘 그대로다 — 이미 프로덕션에서 돈다.
+
+**폐기한 설계 하나**: "원본 WASI io_methods 정적 vtable 의 7개 항목만 전역 패치하면 커스텀 VFS 자체가
+불필요하다" — 매력적이지만 **원본 vtable 이 파일 종류마다 다르다**(실측: main=114620,
+journal/wal=114544). 변종을 하나라도 놓치면 그 파일만 조용히 락 없이 돈다. 폐기.
+
+**남은 구현**: `sqlite3_io_methods`(17필드×4=68B) + `sqlite3_vfs`(원본 복사 후 4필드 교체) 를 공유
+메모리에 조립, 16 메서드를 host function 슬롯으로, `xOpen` 에서 real 핸들 할당 + `xClose` 에서 해제,
+락/shm 은 무예외(불변식 3). 슬롯 인덱스는 전 인스턴스 동일해야 한다(CallbackShim 과 같은 불변식).
+
+**비용/이득 (정직하게)**: 이득은 **순정·경계 위생**이지 툴체인 제거가 아니다 — `sqlite3.c` 를 여전히
+컴파일하므로 **wasi-sdk 는 어차피 필요하다.** 없어지는 것은 "wasm 안의 *우리* C" 마지막 99줄이다.
+반면 대상은 **핵심 데이터 경로**이고 실패 양상이 조용하다. 원시기능은 다 증명됐으니 남은 것은
+판단이다.
+
 ### VFS 식별을 파일명 → i32 fileId 로 (2026-09-07) — 성능 이득은 **없었다**
 
 `os_jvm` 의 VFS import 가 호출마다 파일명 포인터를 넘겨 JVM 이 매번 `readCString`(UTF-8 디코드 +
