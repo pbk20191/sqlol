@@ -117,7 +117,7 @@ unix-excl 대체 기각(WASI 에 파일락 시스콜 없음 — os_jvm 이 그 �
 > 테스트 **완료 ✓**(§13 — wal-index 재구성/찢어진 프레임/stale 락/진짜 kill-9 4종). 다음 리드 =
 > ③ Chicory 업스트림 이슈 (함정 3) ④ sqlite4j 업스트림 기여 (THREADSAFE=1 반증 + 함정 4 — 그들도
 > lib.malloc+FREEONCLOSE 패턴) ⑤ SqliteWal 빌림 API 공개 / mainLock 도메인 재검토.
-> **⑥ dylink 확장 로더 (§14, 진행 중 — 현 최우선)**: 타당성 실증 완료(end-to-end 그린) + `--growable-table`
+> **⑥ dylink 확장 로더 (§14, **동결** 2026-09-08 — 명세 구현 완료, 재개 조건 = wasi-libc PIC threads)**: 타당성 실증 완료(end-to-end 그린) + `--growable-table`
 > 재빌드 반영 ✓. data 세그먼트 재적용 확인 **완료 ✓**(함정 6). 남은 순서 = ⓐ wasm 리라이터
 > = **없다.** ~~공유메모리 import 패치~~·~~data 섹션 제거 변종(함정 6)~~은 확장 툴체인을 sdk 34
 > threads-PIC 으로 확정하며, ~~타입 섹션 리맵(함정 5)~~은 endive 1.1.0 이 해소했다 — **신규 wasm
@@ -1568,6 +1568,37 @@ import: [1,max], host initial pages: 512, host max pages: 32767, host shared: tr
 (GOT 포함)를 실제로 만족시킨다. 판단해야 할 것은 "설계가 되는가"가 아니라 "툴체인 비용을 낼
 것인가"다 — ⓐ 메모리 import 패처(작다, 위에서 실증) + main 에 libc 심볼 `-u` 추가, 또는
 ⓑ wasi-libc 를 PIC threads 로 직접 빌드(정공법이지만 무겁다).
+
+### "어차피 컴포넌트 모델로 가면 바뀔 텐데 dylink 를 구현할 필요가 있나" (2026-09-08)
+
+제기: 사용자. 재논의 방지를 위해 답을 못 박는다 — **CM 은 이 용처의 후계가 아니다.**
+
+- **컴포넌트는 linear memory 를 공유하지 않는다.** sqlite 확장은 `sqlite3*` raw 포인터를 받고,
+  sqlite 의 힙에서 할당하고, vtab/UDF 를 **함수 포인터**로 등록한다. 공유 힙이 전제인 물건이라
+  컴포넌트 경계로는 표현이 안 된다 (위 "CM/WASI p2·p3 보류" 항의 근거와 같다).
+- **CM threading 은 concurrency 이지 parallelism 이 아니다** — 우리 헤드라인이 병렬 WAL 이라 채택
+  자체가 다운그레이드다. 이미 그 이유로 보류했다.
+- 어떤 언어로 sqlite 확장 호스트를 만들든 **공유 메모리 동적 링킹 모델**을 쓰게 된다. dylink 는
+  그 모델의 표준 표현이고, CM 은 다른 문제를 푸는 물건이다.
+
+**정말로 이 코드를 바꿀 제안은 `shared-everything-threads` 다.** 그런데 그것이 와도 사라지는 것은
+로더가 아니라 **팬아웃**이다:
+
+| 부품 | shared-everything-threads 이후 |
+|---|---|
+| `dylink.0` 파싱 / GOT.mem·GOT.func / `__wasm_apply_data_relocs` / 메모리·테이블 base 예약 | **그대로** |
+| 불변식 8·9 (child 당 side 인스턴스 + 팬아웃), `SideModuleRegistry` 의 팬아웃 절반 | 단일 인스턴스로 접힐 수 있음 |
+
+즉 그 제안은 이 트랙을 **폐기하는 게 아니라 단순화**한다. 지금 구현해 둔 명세 부분이 그 후에도 남는다.
+
+**그래서 판정: 동결(freeze)이지 철거가 아니다.** 유지 비용이 사실상 0 이기 때문이다 —
+dylink 패키지 774줄 + `JvmVfsRuntime` 훅 1줄(`extensions.attachTo(child)`)이고, 확장을 하나도
+로드하지 않으면 그 훅은 `liveChildren` 에 넣고 즉시 반환한다(`if (snapshot.isEmpty()) return`).
+반대로 철거하면 실측으로 얻은 것(GOT 이 실물 확장에 **필요하다**는 사실, 툴체인 표, 공유 테이블
+결정 실험)이 코드와 함께 사라진다. 재개 조건은 **wasi-libc 가 PIC threads 로 빌드되는 것** 하나다.
+
+참고: `CallbackShim` 은 dylink 패키지를 하나도 import 하지 않는다. 철거하든 동결하든 콜백 경로는
+영향받지 않는다 — 두 트랙은 이미 독립이다.
 
 ### 참고 구현 대조 — toywasm `libdyld` (2026-09-08)
 
