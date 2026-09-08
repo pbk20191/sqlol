@@ -1128,7 +1128,8 @@ Store()
 **질문**: shim 을 만들고 보니 `applyWithRefs` / `externref` / `funcref` / `withCustomParsers` /
 `ParserListener` 를 응용할 여지가 있는가? (제안: 사용자)
 
-**참조 타입 — sqlite 를 향한 경로에는 여지가 없다.** 근거 3개(전부 확인):
+**참조 타입 — sqlite 를 향한 경로**(2026-09-08 정정: "여지가 없다"가 아니라 **"테이블을 공유하면
+가능하나 이득이 작다"** — 아래 externref 절 참조). 아래 3개는 여전히 사실이다:
 1. 참조 타입은 **linear memory 에 저장할 수 없다**(아래 절의 실측 3종). 그런데 sqlite 가 우리에게
    되돌려 주는 모든 식별자(`pApp`, `sqlite3_module`/`sqlite3_io_methods` 의 함수 포인터)는 linear
    memory 의 i32 다.
@@ -1183,14 +1184,37 @@ package-private 생성자를 호출할 수 있다(프로젝트 밖 standalone `k
    3종(메모리 import 패치 / 타입 리맵 / data 제거 변종)은 전부 사라졌지만, 다시 필요해지면
    **섹션 프레이밍을 손으로 짜지 말고 이걸 쓴다.**
 
-### 기각 — `externref` 기반 VFS 핸들 (2026-09-07)
+### `externref` 핸들 — **가능하다(실증)**, 채택은 보류 (2026-09-07 기각 → 2026-09-08 정정)
 
 "os_jvm VFS 를 `externref` 를 받아 생성하고 install 한다"는 안을 검토했다. **메커니즘은 실재한다**:
 `static __externref_t reftab[0];` 가 `table[0] type=externref` 를 만들고 `__builtin_wasm_table_get/
 set/grow/size` 가 진짜 `table.*` 명령으로 나온다(실측). `externref` 파라미터 host import 도 성립하며
 endive 쪽에는 `WasmFunctionHandle.applyWithRefs` 가 있다.
 
-**그런데 우리 실행 모델과 모순이다**: 참조 타입은 linear memory 에 저장할 수 없고(실측: `&r` →
+**2026-09-08 정정 — 아래 "모순"은 C 경로와 비공유 테이블에 한정된 것이었다(지적: 사용자).**
+`Store` 가 [ImportTable] 로 **하나의 externref `TableInstance` 를 전 인스턴스에 공급**하면 모순이
+풀린다. C 로는 테이블을 import 할 수 없지만(실측: *"'import_module' attribute only applies to
+functions"*) **wat 은 할 수 있고**, 등록은 어차피 JVM 이 하므로 C 래퍼도 필요 없다.
+end-to-end 실증(`ExternRefTableSpikeTest`): `TableInstance(ValType.ExternRef)` + `setObjRef` →
+wasm `table.get` → host function 이 `WasmFunctionHandle.applyWithRefs` 로 **JVM 객체를 그대로** 수령
+(빈 슬롯은 null 로 구분). **즉 "불가"가 아니라 비용 대비 판단이다.**
+
+*채택 보류 근거*: 얻는 것은 ⓐ 콜백마다 도는 재진입 `sqlite3_user_data` 크로싱 1회 제거
+(shim 이 인라인으로 부르면) ⓑ JVM 쪽 i32→객체 해시 조회 제거. 치르는 것은 ⓐ **shim 이 "코드 0줄"을
+잃는다** — 지금은 슬롯이 *import* 를 가리켜 host 로 직행하지만, 코드가 생기면 슬롯이 shim 의 정의된
+함수를 가리켜 **인터프리터로 몇 스텝**을 돈다(런타임 로드라 AOT 가 아니다). 절감한 크로싱과 상쇄되거나
+더 나쁠 수 있다. ⓑ 슬롯 할당/해제기를 따로 둬야 한다(기존 키 카운터와 대동소이).
+그리고 우리는 **이 부류의 변경이 벤치에 안 잡힌다는 것을 이미 측정했다**(fileId 건, §14).
+→ 성능 근거가 없고 구조도 단순해지지 않으므로 **보류**. main 에는 externref 가 안 들어가므로
+(shim 에만 국한) 나중에 필요해지면 그때 도입해도 비용이 커지지 않는다.
+
+**어디서 확실히 옳은가**: sqlite 의 C 구조체를 거치지 않는 JVM↔wasm 통로(예: 확장이 Kotlin 서비스를
+직접 호출). 거기서는 i32 핸들 레지스트리 대신 이 방식이 맞고, **이제 동작이 검증돼 있다.**
+
+원래 기각 근거(아래)는 여전히 유효하다 — 참조 타입은 linear memory 에 못 살고, 그래서 **테이블이
+유일한 통로**라는 점:
+
+**그런데 (C 경로에서) 우리 실행 모델과 모순이다**: 참조 타입은 linear memory 에 저장할 수 없고(실측: `&r` →
 *cannot take address of WebAssembly reference*, `__externref_t *p` → *pointer to WebAssembly reference
 type is not allowed*, struct 필드 대입 → LLVM 백엔드 `Cannot select: store funcref`), 그래서 핸들의
 **인덱스**를 공유 메모리에 둘 수밖에 없다. 그런데 **테이블은 인스턴스별 사본**이라 child A 가 넣은
