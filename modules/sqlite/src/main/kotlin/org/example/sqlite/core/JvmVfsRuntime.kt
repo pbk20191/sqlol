@@ -127,10 +127,18 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
      */
     internal val callbackShim = CallbackShim(this)
 
+    /**
+     * 커스텀 VFS `jvmvfs` — **`os_jvm.c` 대체**. 구조체를 Kotlin 이 조립해 등록한다.
+     * 자세한 근거는 [VfsShim] 참조.
+     */
+    internal val vfsShim = VfsShim(this)
+
 
     init {
         exports._initialize()
-        check(exports.installJvmVfs() == 0) { "install_jvm_vfs 실패" }
+        // 종전에는 `os_jvm.c` 의 `install_jvm_vfs()` 를 불렀다. 이제 [VfsShim] 이 구조체를 조립해
+        // 등록한다 — wasm 쪽 C 없이 같은 VFS 다.
+        vfsShim.install()
         arena.base = exports.malloc(ARENA_BYTES)
         // 콜백 슬롯은 **부팅 때** 확보한다 — child 는 이 이후에만 생기므로, 훅만으로 전 인스턴스가
         // 같은 인덱스를 갖게 된다 (지연 예약이면 그 전에 생긴 child 를 따로 추적해야 한다).
@@ -149,6 +157,7 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
         // child 도 같은 스토어에서 import 를 받는다 — 이름 기준이라 순서 함정이 없다.
         spawnHandle.childImports = { hostStore.toImportValues() }
         spawnHandle.onChildCreated = { child ->
+            vfsShim.attachTo(child)           // VFS 슬롯 — 위임이 **이 child 의** 인스턴스로 돌아야 한다
             callbackShim.attachTo(child)      // 콜백 슬롯 — sorter(손자 인스턴스)까지 포함
             extensions.attachTo(child)        // 로드된 dylink 확장
         }
