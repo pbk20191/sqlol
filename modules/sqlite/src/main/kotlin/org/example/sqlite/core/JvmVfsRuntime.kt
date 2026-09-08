@@ -131,7 +131,7 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
      * 커스텀 VFS `jvmvfs` — **`os_jvm.c` 대체**. 구조체를 Kotlin 이 조립해 등록한다.
      * 자세한 근거는 [VfsShim] 참조.
      */
-    internal val vfsShim = VfsShim(this)
+    internal val vfsShim = VfsShim(main, exports, mem, locks, arena, workerErrors)
 
 
     init {
@@ -209,32 +209,9 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
      * 정책을 표현할 수 있다.
      */
     private fun buildHostStore(): Store {
-        // i.memory() = ByteArrayMemory → readCString 이 이미 단건 absolute (§9.1 함정 3 해소)
-        fun cstr(i: Instance, p: Long) = i.memory().readCString(p.toInt())
-        fun hf(name: String, np: Int, body: (Instance, LongArray) -> Long) =
-            HostFunction("vfs", name, FunctionType.of(List(np) { ValType.I32 }, listOf(ValType.I32))) { i, a ->
-                longArrayOf(body(i, a))
-            }
-
-        // VFS import — **문자열은 `open` 에서 한 번만** 다룬다. 나머지는 i32 fileId 라
-        // 호출마다 하던 `readCString`(UTF-8 디코드 + String 할당)과 해시 조회가 사라진다
-        // (`xShmLock` 은 WAL 트랜잭션마다 도는 경로다). 자세한 근거는 [JvmVfsLocks] 참조.
-        val vfsImports = arrayOf(
-            hf("open", 1) { i, a -> locks.idFor(cstr(i, a[0])).toLong() },
-            hf("lock", 3) { _, a -> locks.lock(a[0].toInt(), a[1].toInt(), a[2].toInt()).toLong() },
-            hf("unlock", 3) { _, a -> locks.unlock(a[0].toInt(), a[1].toInt(), a[2].toInt()).toLong() },
-            hf("check_reserved", 2) { _, a -> locks.checkReserved(a[0].toInt(), a[1].toInt()).toLong() },
-            hf("shm_map", 4) { _, a -> arena.map(a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3].toInt()).toLong() },
-            hf("shm_lock", 5) { _, a ->
-                locks.shmLock(a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong()
-            },
-            hf("shm_unmap", 3) { _, a ->
-                val fid = a[1].toInt()
-                locks.shmUnmap(a[0].toInt(), fid)
-                if (a[2].toInt() != 0) arena.dropFile(fid)
-                0L
-            },
-        )
+        // VFS import 는 더 이상 없다 — `os_jvm.c` 를 없애면서 [VfsShim] 이 `sqlite3_vfs` /
+        // `sqlite3_io_methods` 를 직접 조립해 등록한다. 락/shm 본문은 [VfsShim.SPECS] 에 있고
+        // [locks]·[arena] 는 그대로 쓴다.
 
         val threadSpawn = HostFunction("wasi", "thread-spawn", listOf(ValType.I32), listOf(ValType.I32), spawnHandle)
 
@@ -270,7 +247,6 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
         return Store()
             .addFunction(*lockedWasi)
             .addFunction(threadSpawn)
-            .addFunction(*vfsImports)
             .addMemory(ImportMemory("env", "memory", mem))
     }
 

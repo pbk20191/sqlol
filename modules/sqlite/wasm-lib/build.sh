@@ -3,7 +3,7 @@
 #
 # 산출물 2종:
 #   out/sqlite3.wasm        — 단일 커넥션용 (non-threads, THREADSAFE=0) → AOT Sqlite3Module
-#   out/sqlite3-jvmvfs.wasm — 다중 커넥션 WAL (wasm32-wasi-threads + os_jvm VFS) → AOT JvmVfsModule
+#   out/sqlite3-jvmvfs.wasm — 다중 커넥션 WAL (wasm32-wasip1-threads, VFS 는 JVM) → AOT JvmVfsModule
 #
 # 사용: WASI_SDK=/path/to/wasi-sdk-33+ ./build.sh
 # 아말감 위치: ../sqlite-amalgamation (공식 배포본 그대로). 갱신은 https://sqlite.org/download.html 의
@@ -53,17 +53,17 @@ FEATURES=(
   -o "$OUT/sqlite3.wasm" "$OUT/sqlite3-full.o" \
   -Wl,--export-all,--allow-undefined
 
-# ── ② 다중 커넥션 WAL (threads + os_jvm VFS) ────────────────────────────────
-#   helpers.c 는 제거됐다 (2026-09-07):
-#     - pthread_detach keep-alive  → 아래 `-u,pthread_detach` 로 대체 (링커가 GC 하지 못하게 강제)
-#     - 콜백 13종 extern + *Ptr()  → CallbackShim + wasm-lib/callbacks.wat (코드 0줄 shim)
-#   즉 이 wasm 에는 우리 C 가 os_jvm.c 하나만 남는다.
+# ── ② 다중 커넥션 WAL (threads, VFS 는 JVM 쪽) ──────────────────────────────
+#   **이 wasm 에 우리 C 는 0 줄이다.** 업스트림 sqlite3.c 만 컴파일한다.
+#     - helpers.c 제거 (2026-09-07): pthread_detach keep-alive 는 아래 `-u,pthread_detach`,
+#       콜백 13종은 CallbackShim 이 합성하는 코드 0줄 shim
+#     - os_jvm.c 제거 (2026-09-08): sqlite3_vfs / sqlite3_io_methods 구조체를 VfsShim 이
+#       공유 메모리에 조립해 sqlite3_vfs_register 로 등록한다. 파일 I/O 는 원본 WASI VFS 의
+#       함수 포인터로 위임하고 락·shm 만 JVM 으로 뺀다 — os_jvm.c 가 하던 것과 같다.
 "$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$AMALG/sqlite3.c" -o "$OUT/sqlite3-ts.o" \
   -I"$AMALG" -DSQLITE_THREADSAFE=1 "${FEATURES[@]}"
-"$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$SCRIPT_DIR/os_jvm.c" -o "$OUT/os_jvm.o" \
-  -I"$AMALG"
 "$CLANG" --target=wasm32-wasip1-threads -pthread -mexec-model=reactor \
-  -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/os_jvm.o" \
+  -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" \
   -Wl,--shared-memory,--import-memory,--export-all,--allow-undefined,--growable-table,-u,pthread_detach,--initial-memory=33554432,--max-memory=2147483648
 
 ls -la "$OUT"/*.wasm

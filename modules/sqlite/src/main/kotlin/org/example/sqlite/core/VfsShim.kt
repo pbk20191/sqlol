@@ -42,7 +42,15 @@ import java.util.WeakHashMap
  * **파일 종류마다 다르다**(실측: main 과 journal/wal 이 다른 주소). 변종을 하나 놓치면 그 파일만
  * 조용히 락 없이 돈다.
  */
-internal class VfsShim(private val rt: JvmVfsRuntime) {
+internal class VfsShim(
+    private val main: Instance,
+    private val exports: com.example.wasm.JvmVfsModule_ModuleExports,
+    private val mem: Memory,
+    private val locks: JvmVfsLocks,
+    private val arena: ShmArena,
+    /** 무예외 구간에서 삼킨 오류를 여기로 올린다 ([JvmVfsRuntime.workerErrors]). */
+    private val errors: MutableCollection<Throwable>,
+) {
 
     /** 첫 슬롯의 테이블 인덱스. [install] 전에는 -1. */
     var base: Int = -1
@@ -67,21 +75,20 @@ internal class VfsShim(private val rt: JvmVfsRuntime) {
      */
     fun install() {
         check(base < 0) { "이미 설치됨 (base=$base)" }
-        val mem = rt.mem
 
-        origVfs = rt.exports.sqlite3VfsFind(0)
+        origVfs = exports.sqlite3VfsFind(0)
         check(origVfs != 0) { "기본 VFS 를 찾을 수 없다" }
         origSzOsFile = mem.readInt(origVfs + Vfs.SZ_OS_FILE)
         check(origSzOsFile > 0) { "원본 szOsFile=$origSzOsFile — ABI 가정 재검토" }
 
-        base = rt.main.table(0).grow(SPECS.size, Value.REF_NULL_VALUE, rt.main)
+        base = main.table(0).grow(SPECS.size, Value.REF_NULL_VALUE, main)
         check(base >= 0) {
             "VFS 슬롯 확보 실패 — wasm 을 `-Wl,--growable-table` 로 빌드했는지 확인 (BUILD.md §14)"
         }
-        attachTo(rt.main)
+        attachTo(main)
 
         // ── sqlite3_io_methods (iVersion 2 = shm 지원) ──────────────────────────────
-        ioMethodsPtr = rt.malloc(Io.SIZE)
+        ioMethodsPtr = exports.malloc(Io.SIZE)
         check(ioMethodsPtr != 0) { "io_methods 할당 실패" }
         mem.writeI32(ioMethodsPtr + Io.I_VERSION, 2)
         for ((k, spec) in SPECS.withIndex()) {
@@ -94,16 +101,26 @@ internal class VfsShim(private val rt: JvmVfsRuntime) {
         // 나머지(delete/access/fullPathname/randomness/time…)는 원본 함수 포인터 그대로라
         // 위임 코드조차 필요 없다 — `os_jvm.c` 의 `gJvmVfs = *gOrig` 와 같은 수법이다.
         val size = Vfs.sizeFor(mem.readInt(origVfs + Vfs.I_VERSION))
-        vfsPtr = rt.malloc(size)
+        vfsPtr = exports.malloc(size)
         check(vfsPtr != 0) { "sqlite3_vfs 할당 실패" }
         mem.write(vfsPtr, mem.readBytes(origVfs, size))
         mem.writeI32(vfsPtr + Vfs.SZ_OS_FILE, VFile.SIZE)
         mem.writeI32(vfsPtr + Vfs.P_NEXT, 0)
-        mem.writeI32(vfsPtr + Vfs.Z_NAME, rt.cString("jvmvfs"))
+        mem.writeI32(vfsPtr + Vfs.Z_NAME, cString("jvmvfs"))
         mem.writeI32(vfsPtr + Vfs.X_OPEN, base + SPECS.indexOfFirst { it.name == X_OPEN })
 
-        val rc = rt.exports.sqlite3VfsRegister(vfsPtr, 1)
+        val rc = exports.sqlite3VfsRegister(vfsPtr, 1)
         check(rc == 0) { "sqlite3_vfs_register 실패 rc=$rc" }
+    }
+
+    /** `zName` 용 영속 C 문자열 — 등록된 VFS 가 계속 가리키므로 해제하지 않는다. */
+    private fun cString(s: String): Int {
+        val b = s.toByteArray(Charsets.UTF_8)
+        val p = exports.malloc(b.size + 1)
+        check(p != 0) { "zName 할당 실패" }
+        mem.write(p, b)
+        mem.writeByte(p + b.size, 0)
+        return p
     }
 
     /**
@@ -129,7 +146,7 @@ internal class VfsShim(private val rt: JvmVfsRuntime) {
                     try {
                         spec.body(ctx, args)
                     } catch (t: Throwable) {
-                        rt.workerErrors.add(IllegalStateException("VFS ${spec.name} 실패", t))
+                        errors.add(IllegalStateException("VFS ${spec.name} 실패", t))
                         zeros
                     }
                 }
@@ -140,7 +157,7 @@ internal class VfsShim(private val rt: JvmVfsRuntime) {
             shims[host] = shim
             for (k in SPECS.indices) table.setRef(base + k, k, shim)
         } catch (t: Throwable) {
-            rt.workerErrors.add(IllegalStateException("VFS shim 배선 실패 — 이 인스턴스는 파일 I/O 불가", t))
+            errors.add(IllegalStateException("VFS shim 배선 실패 — 이 인스턴스는 파일 I/O 불가", t))
         }
     }
 
@@ -152,8 +169,8 @@ internal class VfsShim(private val rt: JvmVfsRuntime) {
      */
     private class Ctx(private val shim: VfsShim, val host: Instance) {
         val mem: Memory = host.memory()
-        val locks: JvmVfsLocks get() = shim.rt.locks
-        val arena: ShmArena get() = shim.rt.arena
+        val locks: JvmVfsLocks get() = shim.locks
+        val arena: ShmArena get() = shim.arena
 
         /** `JvmFile.real` — 위임 대상 파일 핸들. */
         fun real(f: Int) = mem.readInt(f + VFile.REAL)
@@ -164,8 +181,8 @@ internal class VfsShim(private val rt: JvmVfsRuntime) {
         /** 커넥션 식별자 = 파일 핸들 포인터 (`os_jvm.c` 의 `CONN(f)` 과 같다 — 고유하면 된다). */
         fun conn(f: Int) = f
 
-        fun sqliteMalloc(n: Int) = shim.rt.exports.sqlite3Malloc(n)
-        fun sqliteFree(p: Int) = shim.rt.exports.sqlite3Free(p)
+        fun sqliteMalloc(n: Int) = shim.exports.sqlite3Malloc(n)
+        fun sqliteFree(p: Int) = shim.exports.sqlite3Free(p)
 
         /** 테이블 슬롯을 함수 포인터로 보고 호출한다 — **이 호스트의** 테이블·인스턴스로. */
         fun callSlot(slot: Int, args: LongArray): Long {

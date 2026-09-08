@@ -40,8 +40,9 @@
 >      (콜백 13종 — user_data 키 디스패치: 콜레이션은 sorter VT 에서도 호출, 스레드 스코프 금지)
 >      ├ WASI 공유 1 + RW-락 └ vfs imports: JvmVfsLocks + ShmArena(8MB arena)
 > L1   StatelessBulkMemory — 벌크 = 단건 absolute 합성 (함정 3 근원 수술)
-> L0   sqlite3-jvmvfs.wasm = sqlite 3.53.4(THREADSAFE=1) + **os_jvm.c 하나** (helpers.c 제거 —
->      keep-alive 는 `-u,pthread_detach`, 콜백 13종은 CallbackShim + 코드 0줄 wat shim §14)
+> L0   sqlite3-jvmvfs.wasm = sqlite 3.53.4(THREADSAFE=1) **업스트림만 — 우리 C 0줄** (§14:
+>      helpers.c 제거 → keep-alive 는 `-u,pthread_detach` + 콜백 13종은 CallbackShim;
+>      os_jvm.c 제거 → VFS 구조체를 VfsShim 이 조립. 둘 다 코드 0줄 합성 shim)
 >      — **--export-all + --growable-table + -u,pthread_detach 유지 필수**, **wasi-sdk-34**, 자기재현 md5
 > ```
 >
@@ -80,8 +81,8 @@
 > - 함정 7 (§14): 예약 영역 **zero-init 누락 = data 초기화 통째 실패**. once-only 플래그가 그 영역에
 >   살아 쓰레기 값이 "초기화됨"으로 읽힌다(실측 -1). `mem_size` > data 세그먼트 합(=.bss)도 같은 이유.
 >
-> **검증 그물:** :modules:sqlite **84** (스킵 7 = @Disabled 스파이크 5 + 성능 벤치 2; 크래시 복구 4종 +
-> dylink 스파이크·로더 18 + GOT 해소 + 파싱 fallback 2 + 공유테이블 결정실험 2 포함)
+> **검증 그물:** :modules:sqlite **86** (스킵 7 = @Disabled 스파이크 5 + 성능 벤치 2; 크래시 복구 4종 +
+> dylink 스파이크·로더 18 + GOT 해소 + 파싱 fallback 2 + 공유테이블 결정실험 2 + VFS ABI 실측 2 포함)
 > + :modules:sqlite-jdbc **464**
 > (스킵 23 = 업스트림 자체 + 저널 시맨틱 2 — 상시 WAL 에선 우리가 정답). JDBC 코퍼스 = xerial 무수정.
 > 빌드: `WASI_SDK=… ./wasm-lib/build.sh` → out/*.wasm 을 chicory-aot/ 복사 → gradle 이 AOT 재생성.
@@ -1443,6 +1444,37 @@ JDBC 코퍼스 464 를 통과시켜 등가성을 확인한 뒤, 그 다음에 wa
 
 **남은 것**: `HostModuleProcessor` 의 나머지 이득인 `@CString` 마샬링 생성. VFS 를 i32 핸들로 바꾸며
 문자열이 대부분 사라져(아래 절) 이득이 더 줄었다 — 기각 유지.
+
+### os_jvm.c 제거 **완료** (2026-09-08) — wasm 안의 우리 C 가 0 줄이 됐다
+
+`VfsShim` 이 `sqlite3_vfs` / `sqlite3_io_methods` 를 공유 메모리에 조립해 `sqlite3_vfs_register` 로
+등록한다. 하는 일은 `os_jvm.c` 와 같다 — 기본(WASI) VFS 를 복사해 파일 I/O 는 **원본 함수 포인터로
+위임**하고 락·shm 만 JVM 으로 뺀다.
+
+**구현 요점**
+- `SPECS` 17종이 이름·시그니처·본문의 단일 진실 ([CallbackShim] 과 같은 규율).
+- `sqlite3_vfs` 는 원본을 **통째로 복사하고 4필드만 교체**한다(`szOsFile`/`pNext`/`zName`/`xOpen`).
+  나머지(delete/access/fullPathname/randomness/time…)는 원본 포인터 그대로라 **위임 코드조차 없다** —
+  `os_jvm.c` 의 `gJvmVfs = *gOrig` 와 같은 수법이다.
+- `Ctx` 가 host 를 캡처한다. 위임은 **그 호스트의 테이블**에서 슬롯을 읽어 **그 호스트의 인스턴스**로
+  실행돼야 한다 — 워커에서 main 인스턴스로 `xRead` 를 돌리면 main 의 `__stack_pointer` 를 쓴다(불변식 8).
+  런타임 상태는 생성 시점이 아니라 **호출 시점에** 읽는다(`attachTo` 가 `install` 중간에 불리므로).
+- VFS 호스트 함수는 **예외를 rc 로 바꾼다.** wasm 한가운데서 Java 예외가 관통하면 sqlite 가 정리를
+  못 한다. 조용히 삼키지 않고 `workerErrors` 로 올린다.
+- `VfsShim` 은 `JvmVfsRuntime` 이 아니라 **필요한 조각만**(main/exports/mem/locks/arena/errors) 받는다.
+  덕분에 `JvmPthreadBootstrapSpikeTest` 가 자기 런타임에서 **프로덕션과 같은 코드**를 쓴다.
+
+**전환 절차** (helpers.c→shim, wat→합성기 때와 같다): ⓐ Kotlin VFS 로 갈아끼우고 **wasm 은 그대로 둔 채**
+전체 회귀로 등가성 확인 → ⓑ `os_jvm.c` 를 링크에서 빼고 재빌드 → ⓒ 다시 전체 회귀 → ⓓ 죽은 `vfs.*`
+host function 제거. 각 단계가 독립적으로 되돌릴 수 있다.
+
+**결과**: `import vfs` 7종이 산출물에서 사라졌다. 남은 import 는 `env.memory` + `wasi.thread-spawn` +
+`wasi_snapshot_preview1` 45 뿐이다. 크기 2268224 → **2266886**. 두 번 빌드해 md5 일치(자기재현 유지),
+`sqlite3.wasm`(non-threads, os_jvm 무관)은 종전과 **바이트 동일**이라 툴체인 결정성도 확인됐다.
+회귀 :modules:sqlite + :modules:sqlite-jdbc 464, 실패 0 (크래시 복구 4종·WAL 동시성 포함).
+
+**주의**: 이것으로 **wasi-sdk 가 불필요해지지는 않는다** — `sqlite3.c` 는 여전히 컴파일한다.
+없어진 것은 "wasm 안의 *우리* C" 다.
 
 ### os_jvm.c 제거 타당성 — 원시기능 3종 실증 (2026-09-08, `VfsAbiSpikeTest`)
 
