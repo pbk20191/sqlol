@@ -40,9 +40,9 @@
 >      (콜백 13종 — user_data 키 디스패치: 콜레이션은 sorter VT 에서도 호출, 스레드 스코프 금지)
 >      ├ WASI 공유 1 + RW-락 └ vfs imports: JvmVfsLocks + ShmArena(8MB arena)
 > L1   StatelessBulkMemory — 벌크 = 단건 absolute 합성 (함정 3 근원 수술)
-> L0   sqlite3-jvmvfs.wasm = sqlite 3.53.4(THREADSAFE=1) **업스트림만 — 우리 C 0줄** (§14:
->      helpers.c 제거 → keep-alive 는 `-u,pthread_detach` + 콜백 13종은 CallbackShim;
->      os_jvm.c 제거 → VFS 구조체를 VfsShim 이 조립. 둘 다 코드 0줄 합성 shim)
+> L0   sqlite3-jvmvfs.wasm = sqlite 3.53.4(THREADSAFE=1) + **jvm_wasi_sqlite_extension.c** (§14 —
+>      표준 `sqlite3_<name>_init` 진입점의 VFS 확장; helpers.c 는 제거된 채 유지 —
+>      keep-alive 는 `-u,pthread_detach`, 콜백 13종은 CallbackShim 합성 shim)
 >      — **--export-all + --growable-table + -u,pthread_detach 유지 필수**, **wasi-sdk-34**, 자기재현 md5
 > ```
 >
@@ -81,8 +81,8 @@
 > - 함정 7 (§14): 예약 영역 **zero-init 누락 = data 초기화 통째 실패**. once-only 플래그가 그 영역에
 >   살아 쓰레기 값이 "초기화됨"으로 읽힌다(실측 -1). `mem_size` > data 세그먼트 합(=.bss)도 같은 이유.
 >
-> **검증 그물:** :modules:sqlite **86** (스킵 7 = @Disabled 스파이크 5 + 성능 벤치 2; 크래시 복구 4종 +
-> dylink 스파이크·로더 18 + GOT 해소 + 파싱 fallback 2 + 공유테이블 결정실험 2 + VFS ABI 실측 2 포함)
+> **검증 그물:** :modules:sqlite **87** (스킵 7 = @Disabled 스파이크 5 + 성능 벤치 2; 크래시 복구 4종 +
+> dylink 스파이크·로더 18 + GOT 해소 + 파싱 fallback 2 + 공유테이블 결정실험 2 + VFS ABI·확장 진입점 3 포함)
 > + :modules:sqlite-jdbc **464**
 > (스킵 23 = 업스트림 자체 + 저널 시맨틱 2 — 상시 WAL 에선 우리가 정답). JDBC 코퍼스 = xerial 무수정.
 > 빌드: `WASI_SDK=… ./wasm-lib/build.sh` → out/*.wasm 을 chicory-aot/ 복사 → gradle 이 AOT 재생성.
@@ -1445,7 +1445,47 @@ JDBC 코퍼스 464 를 통과시켜 등가성을 확인한 뒤, 그 다음에 wa
 **남은 것**: `HostModuleProcessor` 의 나머지 이득인 `@CString` 마샬링 생성. VFS 를 i32 핸들로 바꾸며
 문자열이 대부분 사라져(아래 절) 이득이 더 줄었다 — 기각 유지.
 
-### os_jvm.c 제거 **완료** (2026-09-08) — wasm 안의 우리 C 가 0 줄이 됐다
+### jvm_wasi_sqlite_extension 으로 전환 (2026-09-11) — VFS 를 **표준 확장 형태**로
+
+**결정: 사용자.** VFS 를 Kotlin 이 조립하던 것(`VfsShim`, 아래 절)을 되돌리고, C 로 된 **표준 sqlite
+확장**으로 다시 만든다. 근거는 표준화 — VFS 를 제공하는 확장의 정식 모양은 sqlite 본체의
+`ext/misc/memvfs.c`·`vfsstat.c` 와 같은 `int sqlite3_<name>_init(sqlite3*, char**, const
+sqlite3_api_routines*)` 진입점 하나이고, 그 규약을 따르면 우리 빌드 밖 사람도 아는 모양이 된다.
+
+**내가 제기한 반대와 그 처분** (기록용): 이 파일의 가치는 **호스트 결합**(JVM 락·arena)이라 이식 가능한
+확장이 될 수 없고, 따라서 "확장 형태"는 진입점 이름만 표준이 될 뿐 이식성은 0 이다. 그리고 wasm 안
+우리 C 가 0 → 149 줄로 돌아간다. **그럼에도 사용자가 표준 형태를 택했다** — 읽는 사람에게 익숙한
+모양이라는 것 자체가 이득이라는 판단이다.
+
+**이 빌드에서 반드시 지켜야 하는 두 가지 (sqlite3.c 실측 — 둘 다 조용히 안 깨지고 크게 깨진다)**
+1. **진입점은 `SQLITE_OK`(0)를 반환해야 한다.** `sqlite3AutoLoadExtensions` 가
+   `if( xInit && (rc = xInit(db, &zErrmsg, pThunk))!=0 ){ ... 오류 ... }` 로 검사한다.
+   VFS 확장의 흔한 관례인 `SQLITE_OK_LOAD_PERMANENTLY`(256, memvfs) 를 돌려주면 **모든 커넥션
+   열기가 실패한다** — 그 상수는 `sqlite3_load_extension` 전용이다.
+   `VfsAbiSpikeTest.auto_extension 진입점이 커넥션마다 OK 를 낸다` 가 이 규약을 못 박는다.
+2. **`SQLITE_OMIT_LOAD_EXTENSION` 에서는 `pThunk` 가 0** 이다(같은 함수). 그래서 `sqlite3_api`
+   간접층을 쓰면 안 된다 — **`-DSQLITE_CORE`** 로 컴파일해 `SQLITE_EXTENSION_INIT*` 를 no-op 으로
+   만들고 sqlite3 API 를 직접 부른다.
+
+**구성**
+- `sqlite3_jvmwasi_init(db, pzErrMsg, pApi)` — 표준 진입점. `gRegistered` 로 VFS 등록은 1회만.
+- `jvm_wasi_extension_install()` (export) — 임베더가 부팅 때 1회. ⓐ `sqlite3_auto_extension` 등록
+  ⓑ **지금 바로 한 번 호출**. ⓑ 가 없으면 첫 `sqlite3_open` 이 아직 기본인 WASI VFS 로 열린다.
+- 콜백 13종은 **C 로 되돌리지 않았다** — `sqlite3_create_function_v2` 에 넘길 함수 포인터를 공급하는
+  일에는 "확장" 개념이 없어서 표준화할 대상이 아니고, C 로 되돌리면 wasm import 만 13개 늘어난다.
+  [CallbackShim] 의 합성 shim 유지.
+
+**결과**: `import vfs` 7종 복귀(env.memory + wasi.thread-spawn + wasi_snapshot_preview1 45 와 함께).
+export 에 `jvm_wasi_extension_install` / `sqlite3_jvmwasi_init` 확인, 종전 `install_jvm_vfs` 없음.
+크기 2266886 → 2268679. 두 번 빌드해 md5 일치(자기재현 유지).
+회귀 :modules:sqlite + :modules:sqlite-jdbc 464, 실패 0.
+
+**남은 자산**: `VfsAbiSpikeTest` 는 유지한다 — 구조체 ABI(오프셋·`szOsFile`·슬롯 연속성) 실측과
+위임 호출 실증은 구현이 C 든 Kotlin 이든 유효한 회귀 그물이다. 아래 두 절(원시기능 실증 / Kotlin
+VFS)은 **되돌린 구현의 기록**으로 남긴다 — 다시 Kotlin 으로 갈 때 그대로 쓸 수 있고,
+`shared-everything-threads` 로 팬아웃이 접히면 그쪽이 다시 유리해진다.
+
+### (되돌림) os_jvm.c 제거 — wasm 안의 우리 C 가 0 줄이었던 기간 (2026-09-08 ~ 09-11)
 
 `VfsShim` 이 `sqlite3_vfs` / `sqlite3_io_methods` 를 공유 메모리에 조립해 `sqlite3_vfs_register` 로
 등록한다. 하는 일은 `os_jvm.c` 와 같다 — 기본(WASI) VFS 를 복사해 파일 I/O 는 **원본 함수 포인터로

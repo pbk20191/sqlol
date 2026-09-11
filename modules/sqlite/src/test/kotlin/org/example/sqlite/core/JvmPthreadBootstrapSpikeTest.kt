@@ -110,8 +110,26 @@ class JvmPthreadBootstrapSpikeTest {
         preopens.forEach { (g, h) -> optsB.withDirectory(g, h) }
         val wasi = WasiPreview1.builder().withOptions(optsB.build()).build()
 
-        // 종전에는 여기서 `vfs.*` host function 7종을 배선했다. 그 import 는 `os_jvm.c` 와 함께
-        // 사라졌고, 락/shm 본문은 [VfsShim.SPECS] 에 있다 — locks·arena 는 그대로 쓴다.
+        fun cstr(i: Instance, p: Long) = i.memory().readCString(p.toInt())
+        fun hf(name: String, np: Int, body: (Instance, LongArray) -> Long) =
+            HostFunction("vfs", name, List(np) { ValType.I32 }, listOf(ValType.I32)) { i, a -> longArrayOf(body(i, a)) }
+        // 프로덕션과 같은 ABI — 문자열은 `open` 에서 한 번만, 나머지는 i32 fileId (BUILD.md §14).
+        val vfsImports = arrayOf(
+            hf("open", 1) { i, a -> locks.idFor(cstr(i, a[0])).toLong() },
+            hf("lock", 3) { _, a -> locks.lock(a[0].toInt(), a[1].toInt(), a[2].toInt()).toLong() },
+            hf("unlock", 3) { _, a -> locks.unlock(a[0].toInt(), a[1].toInt(), a[2].toInt()).toLong() },
+            hf("check_reserved", 2) { _, a -> locks.checkReserved(a[0].toInt(), a[1].toInt()).toLong() },
+            hf("shm_map", 4) { _, a -> arena.map(a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3].toInt()).toLong() },
+            hf("shm_lock", 5) { _, a ->
+                locks.shmLock(a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong()
+            },
+            hf("shm_unmap", 3) { _, a ->
+                val fid = a[1].toInt()
+                locks.shmUnmap(a[0].toInt(), fid)
+                if (a[2].toInt() != 0) arena.dropFile(fid)
+                0L
+            },
+        )
 
         val module = JvmVfsModule.load()
         // 함수 인덱스 공간에서 wasi.thread-spawn 의 인덱스 (import 가 0..N-1 을 선점)
@@ -139,10 +157,6 @@ class JvmPthreadBootstrapSpikeTest {
         // slot 0 은 LLD 가 "null 함수 포인터" 트랩용으로 예약하는 자리 — 정상 코드는 call_indirect(0) 을
         // 절대 하지 않으므로, child 테이블에서만 본체 ref 로 덮어써도 안전하다. (main 테이블은 그대로)
         val startIdx = 0
-        // 커스텀 VFS 는 이제 Kotlin 이 조립한다([VfsShim]) — main 생성 후에 만들어지므로 홀더로 받고
-        // child 에도 붙인다(위임이 그 child 의 인스턴스로 돌아야 한다 — 불변식 8).
-        var vfsShim: VfsShim? = null
-
         val threadSpawn = HostFunction("wasi", "thread-spawn", listOf(ValType.I32), listOf(ValType.I32)) { parent, args ->
             val startArg = args[0].toInt()
             val th = Thread.ofVirtual().name("spike-pthread-worker").start {
@@ -158,7 +172,6 @@ class JvmPthreadBootstrapSpikeTest {
                         )
                         .withStart(false).withInitialize(true).build()
                     w.table(0).setRef(startIdx, spawnFuncIdx, w)
-                    vfsShim!!.attachTo(w)
                     JvmVfsModule_ModuleExports(w)
                         .wasiThreadStart(Thread.currentThread().threadId().toInt(), startArg)
                 } catch (t: Throwable) {
@@ -203,6 +216,7 @@ class JvmPthreadBootstrapSpikeTest {
                 ImportValues.builder()
                     .addFunction(*lockedArray)
                     .addFunction(threadSpawn)
+                    .addFunction(*vfsImports)
                     .addFunction(*cbStubs)
                     .addMemory(ImportMemory("env", "memory", mem))
                     .build()
@@ -211,9 +225,8 @@ class JvmPthreadBootstrapSpikeTest {
 
         val x = JvmVfsModule_ModuleExports(main)
         x._initialize()
-        // 종전에는 `os_jvm.c` 의 install_jvm_vfs() 를 불렀다. 그 C 는 제거됐고, 같은 VFS 를
-        // [VfsShim] 이 구조체 조립으로 만든다 — 프로덕션과 **같은 코드**를 쓴다.
-        vfsShim = VfsShim(main, x, mem, locks, arena, errors).also { it.install() }
+        // 프로덕션과 같은 경로 — `jvm_wasi_sqlite_extension` 의 1회 부트스트랩.
+        check(x.jvmWasiExtensionInstall() == 0) { "jvm_wasi_extension_install 실패" }
         arena.base = x.malloc(8 * 1024 * 1024)
         return Rt(mem, x, startIdx, bodies, errors)
     }

@@ -3,7 +3,7 @@
 #
 # 산출물 2종:
 #   out/sqlite3.wasm        — 단일 커넥션용 (non-threads, THREADSAFE=0) → AOT Sqlite3Module
-#   out/sqlite3-jvmvfs.wasm — 다중 커넥션 WAL (wasm32-wasip1-threads, VFS 는 JVM) → AOT JvmVfsModule
+#   out/sqlite3-jvmvfs.wasm — 다중 커넥션 WAL (wasm32-wasip1-threads + jvm_wasi_sqlite_extension) → AOT JvmVfsModule
 #
 # 사용: WASI_SDK=/path/to/wasi-sdk-33+ ./build.sh
 # 아말감 위치: ../sqlite-amalgamation (공식 배포본 그대로). 갱신은 https://sqlite.org/download.html 의
@@ -53,17 +53,19 @@ FEATURES=(
   -o "$OUT/sqlite3.wasm" "$OUT/sqlite3-full.o" \
   -Wl,--export-all,--allow-undefined
 
-# ── ② 다중 커넥션 WAL (threads, VFS 는 JVM 쪽) ──────────────────────────────
-#   **이 wasm 에 우리 C 는 0 줄이다.** 업스트림 sqlite3.c 만 컴파일한다.
+# ── ② 다중 커넥션 WAL (threads + jvm_wasi_sqlite_extension) ─────────────────
+#   우리 C 는 jvm_wasi_sqlite_extension.c 하나 — **표준 sqlite 확장 형태**의 VFS 다
+#   (ext/misc/memvfs.c 와 같은 `sqlite3_<name>_init` 진입점).
 #     - helpers.c 제거 (2026-09-07): pthread_detach keep-alive 는 아래 `-u,pthread_detach`,
-#       콜백 13종은 CallbackShim 이 합성하는 코드 0줄 shim
-#     - os_jvm.c 제거 (2026-09-08): sqlite3_vfs / sqlite3_io_methods 구조체를 VfsShim 이
-#       공유 메모리에 조립해 sqlite3_vfs_register 로 등록한다. 파일 I/O 는 원본 WASI VFS 의
-#       함수 포인터로 위임하고 락·shm 만 JVM 으로 뺀다 — os_jvm.c 가 하던 것과 같다.
+#       콜백 13종은 CallbackShim 이 합성하는 코드 0줄 shim (C 없음, 그대로 유지)
+#   `-DSQLITE_CORE` 필수: 정적 링크 확장이므로 sqlite3_api 간접층을 쓰지 않는다
+#   (OMIT_LOAD_EXTENSION 에서 auto_extension 이 넘기는 pThunk 가 0 이다 — sqlite3.c 실측).
 "$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$AMALG/sqlite3.c" -o "$OUT/sqlite3-ts.o" \
   -I"$AMALG" -DSQLITE_THREADSAFE=1 "${FEATURES[@]}"
+"$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -DSQLITE_CORE \
+  -c "$SCRIPT_DIR/jvm_wasi_sqlite_extension.c" -o "$OUT/jvm_wasi_sqlite_extension.o" -I"$AMALG"
 "$CLANG" --target=wasm32-wasip1-threads -pthread -mexec-model=reactor \
-  -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" \
+  -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/jvm_wasi_sqlite_extension.o" \
   -Wl,--shared-memory,--import-memory,--export-all,--allow-undefined,--growable-table,-u,pthread_detach,--initial-memory=33554432,--max-memory=2147483648
 
 ls -la "$OUT"/*.wasm

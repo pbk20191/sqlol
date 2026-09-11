@@ -127,18 +127,12 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
      */
     internal val callbackShim = CallbackShim(this)
 
-    /**
-     * 커스텀 VFS `jvmvfs` — **`os_jvm.c` 대체**. 구조체를 Kotlin 이 조립해 등록한다.
-     * 자세한 근거는 [VfsShim] 참조.
-     */
-    internal val vfsShim = VfsShim(main, exports, mem, locks, arena, workerErrors)
-
 
     init {
         exports._initialize()
-        // 종전에는 `os_jvm.c` 의 `install_jvm_vfs()` 를 불렀다. 이제 [VfsShim] 이 구조체를 조립해
-        // 등록한다 — wasm 쪽 C 없이 같은 VFS 다.
-        vfsShim.install()
+        // `jvm_wasi_sqlite_extension` 설치 — auto_extension 등록 + VFS 를 기본으로.
+        // 진입점은 표준 `sqlite3_jvmwasi_init` 이고 이 함수가 그 위의 1회 부트스트랩이다.
+        check(exports.jvmWasiExtensionInstall() == 0) { "jvm_wasi_extension_install 실패" }
         arena.base = exports.malloc(ARENA_BYTES)
         // 콜백 슬롯은 **부팅 때** 확보한다 — child 는 이 이후에만 생기므로, 훅만으로 전 인스턴스가
         // 같은 인덱스를 갖게 된다 (지연 예약이면 그 전에 생긴 child 를 따로 추적해야 한다).
@@ -157,7 +151,6 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
         // child 도 같은 스토어에서 import 를 받는다 — 이름 기준이라 순서 함정이 없다.
         spawnHandle.childImports = { hostStore.toImportValues() }
         spawnHandle.onChildCreated = { child ->
-            vfsShim.attachTo(child)           // VFS 슬롯 — 위임이 **이 child 의** 인스턴스로 돌아야 한다
             callbackShim.attachTo(child)      // 콜백 슬롯 — sorter(손자 인스턴스)까지 포함
             extensions.attachTo(child)        // 로드된 dylink 확장
         }
@@ -209,9 +202,33 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
      * 정책을 표현할 수 있다.
      */
     private fun buildHostStore(): Store {
-        // VFS import 는 더 이상 없다 — `os_jvm.c` 를 없애면서 [VfsShim] 이 `sqlite3_vfs` /
-        // `sqlite3_io_methods` 를 직접 조립해 등록한다. 락/shm 본문은 [VfsShim.SPECS] 에 있고
-        // [locks]·[arena] 는 그대로 쓴다.
+        // i.memory() = ByteArrayMemory → readCString 이 이미 단건 absolute (§9.1 함정 3 해소)
+        fun cstr(i: Instance, p: Long) = i.memory().readCString(p.toInt())
+        fun hf(name: String, np: Int, body: (Instance, LongArray) -> Long) =
+            HostFunction("vfs", name, FunctionType.of(List(np) { ValType.I32 }, listOf(ValType.I32))) { i, a ->
+                longArrayOf(body(i, a))
+            }
+
+        // `jvm_wasi_sqlite_extension` 이 import 하는 VFS 원시연산 7종.
+        // **문자열은 `open` 에서 한 번만** 다룬다 — 나머지는 i32 fileId 라 호출마다 하던
+        // `readCString`(UTF-8 디코드 + String 할당)과 해시 조회가 없다
+        // (`xShmLock` 은 WAL 트랜잭션마다 도는 경로다). 자세한 근거는 [JvmVfsLocks] 참조.
+        val vfsImports = arrayOf(
+            hf("open", 1) { i, a -> locks.idFor(cstr(i, a[0])).toLong() },
+            hf("lock", 3) { _, a -> locks.lock(a[0].toInt(), a[1].toInt(), a[2].toInt()).toLong() },
+            hf("unlock", 3) { _, a -> locks.unlock(a[0].toInt(), a[1].toInt(), a[2].toInt()).toLong() },
+            hf("check_reserved", 2) { _, a -> locks.checkReserved(a[0].toInt(), a[1].toInt()).toLong() },
+            hf("shm_map", 4) { _, a -> arena.map(a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3].toInt()).toLong() },
+            hf("shm_lock", 5) { _, a ->
+                locks.shmLock(a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong()
+            },
+            hf("shm_unmap", 3) { _, a ->
+                val fid = a[1].toInt()
+                locks.shmUnmap(a[0].toInt(), fid)
+                if (a[2].toInt() != 0) arena.dropFile(fid)
+                0L
+            },
+        )
 
         val threadSpawn = HostFunction("wasi", "thread-spawn", listOf(ValType.I32), listOf(ValType.I32), spawnHandle)
 
@@ -247,6 +264,7 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
         return Store()
             .addFunction(*lockedWasi)
             .addFunction(threadSpawn)
+            .addFunction(*vfsImports)
             .addMemory(ImportMemory("env", "memory", mem))
     }
 

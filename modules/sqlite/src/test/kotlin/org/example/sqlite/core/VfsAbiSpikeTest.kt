@@ -46,6 +46,38 @@ class VfsAbiSpikeTest {
         const val X_SHM_UNMAP = 64
     }
 
+    /**
+     * **확장 진입점 규약** — `sqlite3_jvmwasi_init` 은 `SQLITE_OK`(0)를 돌려줘야 한다.
+     *
+     * `jvm_wasi_extension_install` 이 그 함수를 `sqlite3_auto_extension` 에 걸므로 **커넥션마다**
+     * 불린다. `sqlite3AutoLoadExtensions` 는
+     * `if( xInit && (rc = xInit(db, &zErrmsg, pThunk))!=0 ){ ... 오류 ... }`
+     * 로 검사한다(sqlite3.c 실측). 따라서 VFS 확장의 흔한 관례인
+     * `SQLITE_OK_LOAD_PERMANENTLY`(256, ext/misc/memvfs.c) 를 돌려주면 **모든 커넥션 열기가
+     * 실패한다** — 그 상수는 `sqlite3_load_extension` 전용이다.
+     *
+     * 커넥션을 두 번 여는 것으로 충분히 검사된다: 등록이 idempotent 여야 하고(`gRegistered`),
+     * 매번의 auto-extension 호출이 0 을 내야 열린다.
+     */
+    @Test
+    fun `auto_extension 진입점이 커넥션마다 OK 를 낸다`() {
+        JvmVfsRuntime().use { rt ->
+            repeat(2) { n ->
+                val pp = rt.malloc(4)
+                val rc = rt.exports.sqlite3Open(rt.cString(":memory:"), pp)
+                assertEquals(
+                    0, rc,
+                    "커넥션 ${n + 1} 열기 실패 rc=$rc — 진입점이 0 이 아닌 값을 냈을 가능성 " +
+                        "(SQLITE_OK_LOAD_PERMANENTLY 금지)",
+                )
+                val db = rt.mem.readInt(pp)
+                // 여전히 우리 VFS 가 기본이어야 한다 (등록이 뒤집히지 않았는가)
+                assertEquals("jvmvfs", rt.mem.readCString(rt.mem.readInt(rt.exports.sqlite3VfsFind(0) + 16)))
+                rt.exports.sqlite3CloseV2(db)
+            }
+        }
+    }
+
     @Test
     fun `등록된 jvmvfs 구조체를 Kotlin 이 정확히 읽는다`() {
         JvmVfsRuntime().use { rt ->
