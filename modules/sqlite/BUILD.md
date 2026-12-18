@@ -932,3 +932,48 @@ static mem0 mutex**(SQLITE_MUTEX_STATIC_MEM)를 잡아 메모리 통계(used/hig
 OverlappingFileLockException 으로 잡혀 in-JVM 재오픈 불가 — 진짜 "프로세스 사망"은 파일 스냅샷/자식
 프로세스로만 충실히 모사된다(그래서 위 두 경로로 분리). 체크포인트-중-크래시는 별도 미작성(checkpoint
 는 멱등 — 재오픈이 -wal 전체로 다시 복구하므로 같은 경로로 수렴, 저위험).
+
+## §14. WasmGC 브리지 — GC 객체 결과 경로 + 자바 람다 UDF/UDAF (2026-12-18, 브랜치 `wasmgc-bridge`)
+
+목표: SQLite 본체(wasi-sdk C, linear memory)는 그대로 두고, **JVM 과 맞닿는 면**을 WasmGC 로 옮겨
+결과/인자/누적기가 처음부터 JVM 객체(GC 관리)로 오가게 한다.
+
+### 구성
+- `wasm-lib/gc-bridge/sqlite_gc_bridge.wat` — 손으로 쓴 WAT (clang/wasi-sdk 는 WasmGC 를 못 낸다).
+  `build.sh` = `wasm-tools parse` + `validate --features all` → `chicory-aot/sqlite-gc-bridge.wasm`
+  → `GenerateEndiveModules` 가 `com.example.wasm.GcBridgeModule` 로 AOT (인터프리터 폴백 없음).
+- 쓰는 제안: **GC**(struct/array/i31), **typed function references**(`call_ref`, `ref.func`),
+  **reference types**(`externref` 테이블), **multi-memory**(memory 0 = 공유 sqlite 힙 import,
+  memory 1 = 브리지 전용 — externref 슬롯 free-list).
+- 연결: 모듈 링크가 아니라 **인스턴스 링크** — 브리지 인스턴스가 공유 메모리와 그 커넥션 child 의
+  sqlite3_* exports 를 import 한다. child 마다 1개 (child 의 `__stack_pointer` 위에서 돌아야 함).
+  `Session.gc`(결과 경로)와 `CallbackEnv.gc`(UDF 콜백)가 각각 지연 생성.
+
+### GC 타입 (rec 그룹, 인덱스 고정 — `GcBridge` companion 상수와 짝)
+`$words`=(array (mut i64)) · `$text`=(struct i32 len, (ref $words)) · `$blob`=(struct (ref $words), i32 len)
+· `$int`=(struct i64) · `$real`=(struct f64) · `$row`=(array (mut anyref)) · `$rowvec`=(array (mut (ref null $row)))
+· `$sink`=(func (param anyref) (result i32)).
+- 정수: [-2^30, 2^30) 은 `i31ref` (박싱 없음 — endive 는 31비트로 마스킹하므로 호스트에서 부호 확장),
+  밖은 `$int`. 텍스트/BLOB 바이트는 **i64 단위로 8바이트씩** 패킹 — endive 의 GC 배열이 원소당 long
+  슬롯이라 i8 배열은 8배 메모리를 쓰기 때문.
+- `collect(stmt)` — step/column 루프 전체를 wasm 안에서 돌려 `$rowvec` 하나로 반환 (컬럼당 export
+  왕복·linear memory 스테이징·malloc 없음). `stream(stmt)` — 같은 루프에 호스트 싱크를 typed func ref 로 꽂음.
+- 람다 UDAF 누적기: `sqlite3_aggregate_context` 4바이트엔 externref 테이블 핸들만. 실제 Java 객체는
+  테이블이 쥐고, xFinal 에서 슬롯을 비우면 JVM GC 가 회수 (테스트가 WeakReference 로 확인).
+
+### API (`SqliteConnection`)
+`queryGc(sql, …)`, `forEachRow(sql, …) { row -> Boolean }`, `createFunction(name, n) { args -> … }`,
+`createAggregate(name, n, SqlAggregate(init, step, finish[, inverse, value]))` (inverse 가 있으면 윈도우),
+`dropFunction`. 람다 예외 → `sqlite3_result_error` (SQL 오류), 슬롯은 회수.
+
+### 함정 (발견·수정)
+- **공유 메모리의 data segment 표 덮어쓰기**: endive 는 인스턴스 생성 시 `Memory.initialize(inst, segments)`
+  로 메모리 객체의 passive segment 표를 그 모듈 것으로 바꾼다. 브리지는 segment 가 0개라 공유 메모리를
+  그대로 넘기면 sqlite 본체의 표가 비고, 다음 `pthread_create` 의 TLS `memory.init` 이 AIOOBE 로 터진다
+  (동시 커넥션 생성 + 람다 UDAF 테스트에서 재현). → `initialize` 만 무시하는 위임 `Memory` 뷰를 import.
+
+### 남은 것
+- sqlite 본체 재빌드(wasi-sdk) 없이 한 일이라, 두 모듈은 인스턴스 링크다. binaryen `wasm-merge` 로 한
+  모듈로 합치면 import 왕복도 AOT 안에서 인라인 가능.
+- JDBC 어댑터(`sqlite-jdbc`)의 `Function.Aggregate` 는 아직 기존 경로 — externref 누적기로 옮길 수 있다.
+- `forEachRow` 는 BUSY 재시도를 하지 않는다 (이미 넘긴 행을 되돌릴 수 없어서) — 호출측 재시도 필요.

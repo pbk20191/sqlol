@@ -307,6 +307,63 @@ internal class SqliteWorker private constructor(
             }
         }
 
+        /** 이 child 위의 WasmGC 브리지 (지연 생성) — [queryRowsGc]/[forEachRow] 용. */
+        val gc: GcBridge by lazy { GcBridge(x, mem) }
+
+        private fun cachedStmt(sql: String): Int? {
+            stmts[sql]?.let { return it }
+            val prc = x.sqlite3PrepareV2(db, sqlPtr(sql), -1, pp, 0)
+            val fresh = mem.readInt(pp)
+            if (prc == SQLITE_BUSY || prc == SQLITE_PROTOCOL) return null
+            check(prc == SQLITE_OK && fresh != 0) { "prepare rc=$prc (${errmsg(prc)}): $sql" }
+            stmts[sql] = fresh
+            return fresh
+        }
+
+        /**
+         * [queryRows] 와 같은 결과를 **WasmGC 경로**로 — step/column 루프 전체가 wasm(AOT) 안에서 돌고
+         * 행은 GC 배열(JVM 객체)로 한 번에 나온다. 컬럼당 export 왕복·linear memory 스테이징 없음.
+         */
+        fun queryRowsGc(sql: String, params: List<Any?> = emptyList()): List<SqliteRow> = retryBusy(sql) {
+            val st = cachedStmt(sql) ?: return@retryBusy null
+            try {
+                bindAll(st, params)
+                val cols = columnNames(st)
+                val (rc, rows) = gc.collect(st)
+                when (rc) {
+                    SQLITE_DONE -> rows.map { SqliteRow(cols, it) }
+                    SQLITE_BUSY, SQLITE_PROTOCOL -> null
+                    else -> error("query rc=$rc (${errmsg(rc)})")
+                }
+            } finally {
+                x.sqlite3Reset(st)
+                if (params.isNotEmpty()) x.sqlite3ClearBindings(st)
+            }
+        }
+
+        /**
+         * 스트리밍 SELECT — 행마다 [f] 호출 (false 반환 시 중단). wasm step 루프가 typed function ref
+         * (call_ref)로 호스트 싱크를 부른다. BUSY 재시도는 하지 않는다 (이미 소비한 행을 되돌릴 수 없으므로).
+         * @return 전달한 행 수
+         */
+        fun forEachRow(sql: String, params: List<Any?>, f: (SqliteRow) -> Boolean): Int {
+            val st = cachedStmt(sql) ?: throw SqliteNativeException(SQLITE_BUSY, "prepare busy: $sql")
+            var n = 0
+            try {
+                bindAll(st, params)
+                val cols = columnNames(st)
+                val rc = gc.forEach(st) { vals -> n++; f(SqliteRow(cols, vals)) }
+                if (rc != SQLITE_DONE && rc != SQLITE_ROW) throw SqliteNativeException(rc, "query rc=$rc (${errmsg(rc)}): $sql")
+                return n
+            } finally {
+                x.sqlite3Reset(st)
+                if (params.isNotEmpty()) x.sqlite3ClearBindings(st)
+            }
+        }
+
+        private fun columnNames(st: Int): List<String> =
+            List(x.sqlite3ColumnCount(st)) { mem.readCString(x.sqlite3ColumnName(st, it)) }
+
         /** 다중 행/열 SELECT — LRU 캐시 stmt + 바인딩 + 전 행 materialize. 오류는 예외 (rc 채널 없음). */
         fun queryRows(sql: String, params: List<Any?> = emptyList()): List<SqliteRow> = retryBusy(sql) {
             val st = stmts[sql] ?: run {

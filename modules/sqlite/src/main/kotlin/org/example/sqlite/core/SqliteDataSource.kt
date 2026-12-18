@@ -207,6 +207,69 @@ class SqliteConnection internal constructor(
         return submitTask(sql) { s -> s.queryRows(sql, p) }
     }
 
+    /**
+     * [query] 와 같은 결과를 WasmGC 브리지로 — step/column 루프가 wasm 안에서 돌고 행이 GC 배열로
+     * 한 번에 JVM 으로 넘어온다 (컬럼당 export 왕복 없음).
+     */
+    fun queryGc(sql: String, vararg params: Any?): List<SqliteRow> {
+        val p = params.toList()
+        return submitTask(sql) { s -> s.queryRowsGc(sql, p) }
+    }
+
+    /**
+     * 스트리밍 SELECT — 워커 위에서 행마다 [onRow] 호출, false 반환 시 중단. 전 행을 모으지 않으므로
+     * 대형 결과에 적합. 콜백 안에서 이 커넥션을 다시 쓰면 안 된다 (같은 워커 위 재진입).
+     * @return 전달한 행 수
+     */
+    fun forEachRow(sql: String, vararg params: Any?, onRow: (SqliteRow) -> Boolean): Int {
+        val p = params.toList()
+        return submitTask(sql) { s -> s.forEachRow(sql, p, onRow) }
+    }
+
+    /**
+     * Java/Kotlin 람다 스칼라 함수 등록. 람다는 이 커넥션의 워커 스레드에서 호출된다.
+     * 예외는 SQL 오류(`sqlite3_result_error`)로 바뀐다.
+     */
+    fun createFunction(name: String, nArgs: Int, deterministic: Boolean = true, fn: SqlScalarFunction) {
+        register(name, nArgs, deterministic, LambdaUdf(fn, null), window = false)
+    }
+
+    /**
+     * Java/Kotlin 람다 집계 함수(UDAF) 등록. 누적기 `A` 는 임의의 JVM 객체 — WasmGC externref 테이블에
+     * 보관되고 핸들만 `sqlite3_aggregate_context` 에 들어간다. [SqlAggregate.inverse] 가 있으면
+     * 윈도우 함수로 등록된다 (`OVER (ROWS ...)` 에서 xInverse/xValue 사용).
+     */
+    @Suppress("UNCHECKED_CAST")
+    fun <A> createAggregate(name: String, nArgs: Int, agg: SqlAggregate<A>, deterministic: Boolean = true) {
+        register(name, nArgs, deterministic, LambdaUdf(null, agg as SqlAggregate<Any?>), window = agg.inverse != null)
+    }
+
+    /** 이 커넥션에 등록한 함수 제거 (sqlite 가 xDestroy 로 레지스트리를 해제한다). */
+    fun dropFunction(name: String, nArgs: Int) {
+        val rc = submitTask("drop:$name") { s ->
+            s.x.sqlite3CreateFunctionV2(s.db, s.sqlPtr(name), nArgs, SQLITE_UTF8, 0, 0, 0, 0, 0)
+        }
+        check(rc == 0) { "drop function rc=$rc: $name" }
+    }
+
+    private fun register(name: String, nArgs: Int, deterministic: Boolean, udf: LambdaUdf, window: Boolean) {
+        val cb = ds.rt.callbacks
+        val key = cb.register(udf)
+        val flags = SQLITE_UTF8 or (if (deterministic) SQLITE_DETERMINISTIC else 0)
+        val rc = submitTask("fn:$name") { s ->
+            val p = ds.rt.cbPtrs
+            when {
+                udf.isScalar -> s.x.sqlite3CreateFunctionV2(
+                    s.db, s.sqlPtr(name), nArgs, flags, key, p.xFunc, 0, 0, p.xDestroy)
+                window -> s.x.sqlite3CreateWindowFunction(
+                    s.db, s.sqlPtr(name), nArgs, flags, key, p.xStep, p.xFinal, p.xValue, p.xInverse, p.xDestroy)
+                else -> s.x.sqlite3CreateFunctionV2(
+                    s.db, s.sqlPtr(name), nArgs, flags, key, 0, p.xStep, p.xFinal, p.xDestroy)
+            }
+        }
+        if (rc != 0) { cb.free(key); error("create function rc=$rc: $name") }
+    }
+
     private fun submit(sql: String, isQuery: Boolean, params: List<Any?>): SqlResult {
         check(!closed) { "Connection closed" }
         return worker.run(sql, isQuery, params)

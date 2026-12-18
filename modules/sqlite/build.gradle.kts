@@ -61,6 +61,11 @@ abstract class GenerateEndiveModules : DefaultTask() {
     @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)
     abstract val jvmVfsWasm: org.gradle.api.file.RegularFileProperty
 
+    /** WasmGC 브리지 (wasm-lib/gc-bridge 의 WAT → wasm-tools) — GC/typed funcref/externref/multi-memory. */
+    @get:org.gradle.api.tasks.InputFile
+    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)
+    abstract val gcBridgeWasm: org.gradle.api.file.RegularFileProperty
+
     @get:org.gradle.api.tasks.OutputDirectory
     abstract val outputClasses: org.gradle.api.file.DirectoryProperty
 
@@ -74,6 +79,7 @@ abstract class GenerateEndiveModules : DefaultTask() {
     fun generate() {
         generateOne(sqlite3Wasm.asFile.get(), "com.example.wasm.Sqlite3Module")
         generateOne(jvmVfsWasm.asFile.get(), "com.example.wasm.JvmVfsModule")
+        generateOne(gcBridgeWasm.asFile.get(), "com.example.wasm.GcBridgeModule")
     }
 
     private fun generateOne(wasmFile: File, name: String) {
@@ -101,6 +107,7 @@ val generateWasmAot by tasks.registering(GenerateEndiveModules::class) {
 
     sqlite3Wasm.set(layout.projectDirectory.file("chicory-aot/sqlite3.wasm"))
     jvmVfsWasm.set(layout.projectDirectory.file("chicory-aot/sqlite3-jvmvfs.wasm"))
+    gcBridgeWasm.set(layout.projectDirectory.file("chicory-aot/sqlite-gc-bridge.wasm"))
     outputClasses.set(generatedClassDir)
     outputSources.set(generatedJavaDir)
     outputResources.set(generatedResourcesDir)

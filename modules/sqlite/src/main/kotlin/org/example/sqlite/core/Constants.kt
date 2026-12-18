@@ -18,3 +18,7 @@ internal const val TYPE_NULL = 5
 
 /** sqlite3_bind_text/blob 의 destructor 인자. ((sqlite3_destructor_type)-1) = 즉시 복사 */
 internal const val SQLITE_TRANSIENT = -1
+
+/** sqlite3_create_function eTextRep / 플래그 */
+internal const val SQLITE_UTF8 = 1
+internal const val SQLITE_DETERMINISTIC = 0x800
