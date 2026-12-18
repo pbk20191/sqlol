@@ -35,6 +35,9 @@ dependencies {
     // (2026-07 Chicory → endive: Bytecode Alliance 이관, com.dylibso.chicory → run.endive)
     implementation("run.endive:runtime:1.0.1")
     implementation("run.endive:wasi:1.0.1")
+    // 임시 파일(sorter 스필·임시 테이블·VACUUM)을 JVM 힙에 두는 옵션 (TempStore.JVM_HEAP) —
+    // WASI "/tmp" preopen 을 인메모리 NIO FileSystem 으로. 파일 내용 = 힙 블록, 삭제·close 시 GC 회수.
+    implementation("com.google.jimfs:jimfs:1.3.0")
 
     testImplementation(kotlin("test"))
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")

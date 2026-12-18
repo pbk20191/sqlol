@@ -977,3 +977,27 @@ OverlappingFileLockException 으로 잡혀 in-JVM 재오픈 불가 — 진짜 "�
   모듈로 합치면 import 왕복도 AOT 안에서 인라인 가능.
 - JDBC 어댑터(`sqlite-jdbc`)의 `Function.Aggregate` 는 아직 기존 경로 — externref 누적기로 옮길 수 있다.
 - `forEachRow` 는 BUSY 재시도를 하지 않는다 (이미 넘긴 행을 되돌릴 수 없어서) — 호출측 재시도 필요.
+
+## §15. 메모리 절약 — 임시 스필을 JVM 힙으로 (`TempStore.JVM_HEAP`) (2026-12-18)
+
+wasm 선형 메모리는 **한 번 커지면 줄지 않는다** (memory.grow 만 있고 shrink 없음). 이 런타임은 모든 커넥션이
+공유 메모리 하나를 쓰므로, 큰 정렬 하나가 키운 메모리가 프로세스 수명 내내 남는다.
+
+- `SqliteDataSource(dir, file, SqliteOptions(tempStore = TempStore.JVM_HEAP, cacheSizeKiB = 1024))`
+  - WASI `"/tmp"` preopen 을 인메모리 NIO FS(Jimfs, 64KiB 블록, 해제 블록 캐시 0)로. sorter PMA 스필·임시
+    테이블/인덱스·statement 저널·VACUUM 임시 파일이 **JVM 힙**에 생기고, SQLite 가 지우고 닫으면 GC 가 회수.
+  - `cacheSizeKiB` = 커넥션별 `PRAGMA cache_size=-N`. sorter 의 메모리 내 버퍼도 이 값을 따르므로 작게 잡을수록
+    일찍 스필한다 → 선형 메모리 상한을 예측 가능하게 묶는다.
+- 측정 (`HeapTempStoreTest`, 25만 행 × 200B 키 ORDER BY + 임시 테이블/인덱스):
+  `temp_store=MEMORY` **32 → 161 MiB**, `JVM_HEAP` **32 → 32 MiB** (선형 메모리 증가 0).
+- 함정: endive WASI `path_filestat_get` 은 `unix:*` 속성을 읽는다 → Jimfs 에 unix 뷰를 켜야 함. 안 켜면
+  NPE 가 wasm 을 관통해 **SQLite 뮤텍스를 쥔 채 스택이 풀리고 다른 커넥션이 전부 교착**했다.
+  → 일반 방어로 WASI 파일 함수(fd_/path_/sock_/poll)의 Java 예외를 errno EIO 로 바꾸는 가드 추가
+  (`JvmVfsRuntime.wasiHostErrors` / `lastWasiHostError` 로 진단).
+
+### 다음 단계 (C 재빌드 필요)
+- `SQLITE_CONFIG_PCACHE2` 로 페이지 캐시 본체를 JVM 힙(byte[]/GC 배열)으로, 선형 메모리엔 핀된 페이지 슬롯만.
+  pcache 계약상 재-fetch 시 같은 버퍼 주소를 기대하는 PgHdr/MemPage(pExtra) 처리가 핵심 설계 포인트.
+- `SQLITE_CONFIG_HEAP`(memsys5) + 고정 힙으로 dlmalloc 대체, `MEMSTATUS=1` + soft heap limit.
+- 이 환경에서는 GitHub 릴리스 다운로드가 막혀 wasi-sdk 를 못 받았다. apt clang-18/lld-18 + 소스 빌드
+  wasi-libc(threads)로 대체 툴체인 구성이 가능한지는 아직 검증 안 함.

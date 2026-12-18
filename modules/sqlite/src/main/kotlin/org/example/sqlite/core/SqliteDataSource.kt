@@ -27,7 +27,11 @@ import kotlin.concurrent.withLock
  * [getConnection] 의 워커 spawn 은 내부 락으로 직렬화된다 (§9 규율 — 사용자에게 노출 안 됨).
  */
 @OptIn(InternalRuntimeApi::class)
-class SqliteDataSource(hostDir: Path, fileName: String) : AutoCloseable {
+class SqliteDataSource @JvmOverloads constructor(
+    hostDir: Path,
+    fileName: String,
+    private val options: SqliteOptions = SqliteOptions(),
+) : AutoCloseable {
 
     internal val rt: JvmVfsRuntime
     private val guestPath: String
@@ -37,7 +41,7 @@ class SqliteDataSource(hostDir: Path, fileName: String) : AutoCloseable {
     @Volatile private var closed = false
 
     init {
-        when (val h = openRuntime(hostDir, fileName)) {
+        when (val h = openRuntime(hostDir, fileName, options.tempStore)) {
             is RuntimeHandle -> {
                 rt = h.rt
                 guestPath = h.guestPath
@@ -52,10 +56,19 @@ class SqliteDataSource(hostDir: Path, fileName: String) : AutoCloseable {
         spawnLock.withLock {                       // §9: 동시 spawn 금지 — 내부에서 직렬화
             val worker = SqliteWorker.spawn(rt, guestPath)
             val con = SqliteConnection(this, worker)
+            options.cacheSizeKiB?.let { kib ->
+                runCatching { con.execute("PRAGMA cache_size=-$kib") }.onFailure { con.close(); throw it }
+            }
             connections += con
             return con
         }
     }
+
+    /**
+     * 공유 선형 메모리(모든 커넥션의 SQLite C 힙) 현재 크기 — wasm 메모리는 커지기만 하므로 이 값이
+     * 곧 지금까지의 최고 수위다.
+     */
+    fun linearMemoryBytes(): Long = rt.mem.pages().toLong() * 65536
 
     internal fun onConnectionClosed(c: SqliteConnection) {
         connections -= c
@@ -91,6 +104,7 @@ class SqliteDataSource(hostDir: Path, fileName: String) : AutoCloseable {
         private val hostTmp: Path,
         internal val ownerLock: DbOwnerLock?,   // null = :memory:
         private val deleteTmpOnClose: Boolean,
+        private val tmpFs: java.nio.file.FileSystem? = null,   // TempStore.JVM_HEAP 의 인메모리 FS
     ) : IRuntimeHandle {
         private val spawnLock = ReentrantLock()
 
@@ -102,7 +116,8 @@ class SqliteDataSource(hostDir: Path, fileName: String) : AutoCloseable {
                 rt.close()
             } finally {
                 ownerLock?.close()
-                if (deleteTmpOnClose) runCatching {
+                tmpFs?.let { runCatching { it.close() } }
+                if (deleteTmpOnClose && tmpFs == null) runCatching {
                     Files.list(hostTmp).use { l -> l.forEach { Files.deleteIfExists(it) } }
                     Files.deleteIfExists(hostTmp)
                 }
@@ -117,20 +132,40 @@ class SqliteDataSource(hostDir: Path, fileName: String) : AutoCloseable {
          * 임시 테이블) preopen → 파일 선-생성 + WAL 영속화 (동시 생성/wal-index 초기화 경합 방지).
          */
         @InternalRuntimeApi
-        fun openRuntime(hostDir: Path, fileName: String): IRuntimeHandle {
+        @JvmOverloads
+        fun openRuntime(hostDir: Path, fileName: String, tempStore: TempStore = TempStore.DISK): IRuntimeHandle {
             val ownerLock = DbOwnerLock.acquire(hostDir, fileName)
+            var tmpFs: java.nio.file.FileSystem? = null
             try {
-                val tmp = hostDir.resolve(".tmp").also { Files.createDirectories(it) }
+                val tmp = when (tempStore) {
+                    TempStore.DISK -> hostDir.resolve(".tmp").also { Files.createDirectories(it) }
+                    TempStore.JVM_HEAP -> heapTmpDir().also { tmpFs = it.fileSystem }
+                }
                 val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp))
                 val guestPath = "/db/$fileName"
                 val init = rt.openDb(guestPath)
                 rt.exec(init, "PRAGMA journal_mode=WAL")
                 rt.closeDb(init)
-                return RuntimeHandle(rt, guestPath, tmp, ownerLock, deleteTmpOnClose = false)
+                return RuntimeHandle(rt, guestPath, tmp, ownerLock, deleteTmpOnClose = false, tmpFs = tmpFs)
             } catch (t: Throwable) {
                 ownerLock.close()
+                tmpFs?.let { runCatching { it.close() } }
                 throw t
             }
+        }
+
+        /** JVM 힙 인메모리 "/tmp" — 블록 단위로 커지고, 파일이 지워지고 닫히면 블록이 GC 된다. */
+        private fun heapTmpDir(): Path {
+            val fs = com.google.common.jimfs.Jimfs.newFileSystem(
+                com.google.common.jimfs.Configuration.unix().toBuilder()
+                    // endive WASI 의 path_filestat_get 이 "unix:*" 속성을 읽는다 (없으면 NPE → wasm 관통
+                    // → SQLite 뮤텍스 고아 → 다른 커넥션 교착). unix 뷰까지 켠다.
+                    .setAttributeViews("basic", "owner", "posix", "unix")
+                    .setBlockSize(64 * 1024)
+                    .setMaxCacheSize(0)        // 해제 블록을 캐시하지 않음 → 즉시 GC 대상
+                    .build()
+            )
+            return fs.getPath("/tmp").also { Files.createDirectories(it) }
         }
 
         /** `:memory:` 런타임 — 워커별 사유 인메모리 DB. backup/restore 중계용 "/tmp" preopen. */

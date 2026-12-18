@@ -62,6 +62,23 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
     val delegatedSpawns = AtomicInteger()
     val wasiLock = ReentrantReadWriteLock()
 
+    /**
+     * WASI 파일 함수가 던진 Java 예외 수 / 마지막 예외 (진단용). 예외를 wasm 으로 흘리면 그 호출이
+     * SQLite 뮤텍스(VFS 전역 뮤텍스 등)를 쥔 채로 스택이 풀려 **다른 커넥션 전부가 교착**한다
+     * (인메모리 FS 의 속성 미지원 NPE 로 실제 재현). → errno EIO 로 바꿔 SQLite 가 SQLITE_IOERR 로 처리하게 한다.
+     */
+    val wasiHostErrors = AtomicInteger()
+    @Volatile var lastWasiHostError: Throwable? = null
+        private set
+
+    private inline fun wasiGuard(name: String, f: () -> LongArray?): LongArray? = try {
+        f()
+    } catch (e: RuntimeException) {
+        wasiHostErrors.incrementAndGet()
+        lastWasiHostError = RuntimeException("WASI $name 실패", e)
+        longArrayOf(WASI_EIO)
+    }
+
     /** wasm→JVM 콜백 레지스트리 (UDF/콜레이션/훅 — user_data 키 디스패치, §10 ① helpers.c 짝). */
     val callbacks = JvmCallbacks()
 
@@ -228,12 +245,12 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
             when {
                 name == "path_open" || name == "fd_close" || name == "fd_renumber" ->
                     HostFunction(old.module(), old.name(), old.functionType()) { a, b ->
-                        wasiLock.write { old.handle().apply(a, *b) }
+                        wasiGuard(name) { wasiLock.write { old.handle().apply(a, *b) } }
                     }
                 name == "poll_oneoff" || name.startsWith("fd_") ||
                     name.startsWith("path_") || name.startsWith("sock_") ->
                     HostFunction(old.module(), old.name(), old.functionType()) { a, b ->
-                        wasiLock.read { old.handle().apply(a, *b) }
+                        wasiGuard(name) { wasiLock.read { old.handle().apply(a, *b) } }
                     }
                 else -> old
             }
@@ -541,3 +558,6 @@ class SpawnWorkerHandle(
         }
     }
 }
+
+/** WASI preview1 errno: EIO */
+private const val WASI_EIO = 29L
