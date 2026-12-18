@@ -1,11 +1,11 @@
 #!/bin/bash
 # SQLite 아말감(sqlite3.c/h) → wasm 빌드. autoconf/configure 불필요 (BUILD.md §2).
 #
-# 산출물 2종:
-#   out/sqlite3.wasm        — 단일 커넥션용 (non-threads, THREADSAFE=0) → AOT Sqlite3Module
-#   out/sqlite3-jvmvfs.wasm — 다중 커넥션 WAL (wasm32-wasi-threads + os_jvm VFS) → AOT JvmVfsModule
+# 산출물 1종 (2026-12: 단일 커넥션용 non-threads 변형과 별도 브리지 모듈 제거):
+#   ../chicory-aot/sqlite3-jvm.wasm — wasm32-wasi-threads SQLite + os_jvm VFS + helpers
+#                                     + WasmGC 브리지(gc-bridge/*.wat) 합성 → AOT JvmVfsModule
 #
-# 사용: WASI_SDK=/path/to/wasi-sdk-33+ ./build.sh
+# 사용: WASI_SDK=/path/to/wasi-sdk-33+ WASM_MERGE=/path/to/binaryen/bin/wasm-merge ./build.sh
 # 아말감 위치: ../sqlite-amalgamation (공식 배포본 그대로). 갱신은 https://sqlite.org/download.html 의
 #   sqlite-amalgamation-XXXXXXX.zip 을 그 폴더에 풀어 교체.
 #
@@ -18,6 +18,8 @@ set -euxo pipefail
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 SDK="${WASI_SDK:-$HOME/Downloads/wasi-sdk-33.0-arm64-macos}"
 CLANG="$SDK/bin/clang"
+WASM_MERGE="${WASM_MERGE:-wasm-merge}"   # binaryen version_130+ (GC + threads + multi-memory)
+WASM_TOOLS="${WASM_TOOLS:-wasm-tools}"   # cargo install wasm-tools
 AMALG="$SCRIPT_DIR/../sqlite-amalgamation"
 OUT="$SCRIPT_DIR/out"
 mkdir -p "$OUT"
@@ -42,13 +44,6 @@ FEATURES=(
   -DSQLITE_DEFAULT_MEMSTATUS=0
 )
 
-# ── ① 단일 커넥션용 (non-threads) ─────────────────────────────────────────────
-"$CLANG" --target=wasm32-wasip1 -O2 -c "$AMALG/sqlite3.c" -o "$OUT/sqlite3-full.o" \
-  -I"$AMALG" -DSQLITE_THREADSAFE=0 "${FEATURES[@]}"
-"$CLANG" --target=wasm32-wasip1 -O2 -mexec-model=reactor \
-  -o "$OUT/sqlite3.wasm" "$OUT/sqlite3-full.o" \
-  -Wl,--export-all,--allow-undefined
-
 # ── ② 다중 커넥션 WAL (threads + os_jvm VFS + helpers keep-alive) ───────────
 "$CLANG" --target=wasm32-wasi-threads -pthread -O2 -c "$AMALG/sqlite3.c" -o "$OUT/sqlite3-ts.o" \
   -I"$AMALG" -DSQLITE_THREADSAFE=1 "${FEATURES[@]}"
@@ -58,7 +53,15 @@ FEATURES=(
   -I"$AMALG"
 "$CLANG" --target=wasm32-wasi-threads -pthread -mexec-model=reactor \
   -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/os_jvm.o" "$OUT/helpers.o" \
-  -Wl,--shared-memory,--import-memory,--export-all,--allow-undefined,--initial-memory=33554432,--max-memory=2147483648
+  -Wl,--shared-memory,--import-memory,--export-memory,--export-all,--allow-undefined,--initial-memory=33554432,--max-memory=2147483648
 
-ls -la "$OUT"/*.wasm
-echo "다음 단계: out/*.wasm 을 ../chicory-aot/ 로 복사 후 gradle 빌드(AOT 자동 재생성) + 전체 테스트"
+# ── ③ WasmGC 브리지(WAT) 를 합성 → 단일 모듈 ───────────────────────────────
+# clang 은 WasmGC 를 못 내므로 GC 쪽은 손으로 쓴 WAT. "sqlite" 이름으로 위 모듈의 export(sqlite3_*)를
+# 브리지 import 에 연결해 한 모듈로 합친다 (브리지 함수가 각 pthread child 인스턴스 안에서 직접 돈다).
+"$WASM_TOOLS" parse "$SCRIPT_DIR/gc-bridge/sqlite_gc_bridge.wat" -o "$OUT/gc-bridge.wasm"
+"$WASM_MERGE" "$OUT/sqlite3-jvmvfs.wasm" sqlite "$OUT/gc-bridge.wasm" gc --all-features \
+  -o "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm"
+"$WASM_TOOLS" validate --features all "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm"
+
+ls -la "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm"
+echo "다음 단계: gradle 빌드(AOT 자동 재생성) + 전체 테스트"

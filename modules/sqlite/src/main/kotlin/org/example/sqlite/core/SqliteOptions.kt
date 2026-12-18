@@ -18,10 +18,13 @@ enum class TempStore {
  * @param tempStore 임시 파일 위치.
  * @param cacheSizeKiB 커넥션당 SQLite 페이지 캐시 상한 (KiB, `PRAGMA cache_size=-N`). null = SQLite 기본(2MiB).
  *   페이지 캐시와 sorter 의 메모리 내 버퍼가 이 값을 따르므로, 작게 잡으면 그만큼 일찍 [tempStore] 로 스필한다.
+ * @param jvmPageCache 메인 DB/WAL 읽기를 JVM 힙 공유 캐시([JvmPageCache], SoftReference)로 받는다.
+ *   [cacheSizeKiB] 를 작게 잡아도 미스가 파일 I/O 대신 JVM 힙 memcpy 로 채워진다.
  */
 data class SqliteOptions @JvmOverloads constructor(
     val tempStore: TempStore = TempStore.DISK,
     val cacheSizeKiB: Int? = null,
+    val jvmPageCache: Boolean = true,
 ) {
     init {
         require(cacheSizeKiB == null || cacheSizeKiB > 0) { "cacheSizeKiB must be > 0" }

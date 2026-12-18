@@ -46,6 +46,7 @@ class SqliteDataSource @JvmOverloads constructor(
                 rt = h.rt
                 guestPath = h.guestPath
                 ownerLock = h.ownerLock!!
+                rt.pageCache.enabled = options.jvmPageCache
             }
         }
     }
@@ -69,6 +70,9 @@ class SqliteDataSource @JvmOverloads constructor(
      * 곧 지금까지의 최고 수위다.
      */
     fun linearMemoryBytes(): Long = rt.mem.pages().toLong() * 65536
+
+    /** 런타임 공유 JVM 힙 페이지 캐시 (통계/진단). */
+    val pageCache: JvmPageCache get() = rt.pageCache
 
     internal fun onConnectionClosed(c: SqliteConnection) {
         connections -= c

@@ -1,5 +1,9 @@
 # JVM SQLite (WASM + Chicory) 빌드 노트
 
+> **2026-12-19 현재 구성**: 산출물은 단일 합성 모듈 `chicory-aot/sqlite3-jvm.wasm`(threads SQLite + os_jvm VFS +
+> helpers + WasmGC 브리지 WAT) 하나 → AOT `JvmVfsModule`. 단일 커넥션용 `sqlite3.wasm`/`Native`/`Sqlite3Module`
+> 은 삭제됨. 아래 §2~§4 의 두 모듈 서술은 그 이전 기록이다 — 현재 빌드는 §16, GC 브리지는 §14, 메모리 절약은 §15·§16.
+
 순수 JVM에서 동작하는 전체 기능 SQLite. 네이티브 코드/JNI 없음.
 파이프라인: **SQLite(C) → wasm32-wasi(.wasm) → Chicory AOT(JVM 바이트코드) → Kotlin C API 래퍼**
 
@@ -995,9 +999,39 @@ wasm 선형 메모리는 **한 번 커지면 줄지 않는다** (memory.grow 만
   → 일반 방어로 WASI 파일 함수(fd_/path_/sock_/poll)의 Java 예외를 errno EIO 로 바꾸는 가드 추가
   (`JvmVfsRuntime.wasiHostErrors` / `lastWasiHostError` 로 진단).
 
-### 다음 단계 (C 재빌드 필요)
-- `SQLITE_CONFIG_PCACHE2` 로 페이지 캐시 본체를 JVM 힙(byte[]/GC 배열)으로, 선형 메모리엔 핀된 페이지 슬롯만.
-  pcache 계약상 재-fetch 시 같은 버퍼 주소를 기대하는 PgHdr/MemPage(pExtra) 처리가 핵심 설계 포인트.
-- `SQLITE_CONFIG_HEAP`(memsys5) + 고정 힙으로 dlmalloc 대체, `MEMSTATUS=1` + soft heap limit.
-- 이 환경에서는 GitHub 릴리스 다운로드가 막혀 wasi-sdk 를 못 받았다. apt clang-18/lld-18 + 소스 빌드
-  wasi-libc(threads)로 대체 툴체인 구성이 가능한지는 아직 검증 안 함.
+### 다음 단계
+- 페이지 캐시 → §16 에서 VFS 계층 JVM 힙 캐시로 해결.
+- `SQLITE_CONFIG_HEAP`(memsys5) + 고정 힙으로 dlmalloc 대체, `MEMSTATUS=1` + soft heap limit (미착수).
+
+## §16. 단일 합성 모듈 + JVM 힙 페이지 캐시 (2026-12-19, C 재빌드: wasi-sdk-33 / clang 22, binaryen 130)
+
+### 단일 모듈 `chicory-aot/sqlite3-jvm.wasm` (→ AOT `JvmVfsModule`)
+- 기존 3개(`sqlite3.wasm` 단일 커넥션 non-threads, `sqlite3-jvmvfs.wasm`, `sqlite-gc-bridge.wasm`)를 하나로.
+  단일 커넥션용 `Native`/`Sqlite3Module` 과 그것만 쓰던 M1/M2 테스트(SqliteDb·SqliteTest·MultiConnTest 등) 삭제.
+- `wasm-lib/build.sh`: threads SQLite(+os_jvm+helpers) 링크 → WAT 브리지 어셈블 → `wasm-merge sqlite … gc`
+  로 합성. 브리지 import `"sqlite" "sqlite3_*"` / `"sqlite" "memory"` 가 본체 export 에 연결된다
+  (본체는 `--export-memory` 로 import 한 공유 메모리를 다시 export — 안 하면 env.memory import 가 2개가 되어
+  endive 생성 인터페이스가 `memory()` 중복으로 컴파일 실패).
+- 효과: 브리지 함수가 각 pthread child 인스턴스 **안에서** 돈다 → 별도 브리지 인스턴스·import 왕복·
+  §14 의 data segment 표 덮어쓰기 우회(위임 Memory 뷰)가 모두 사라짐. 브리지 전역/externref 테이블/전용 메모리
+  (memory 1)는 child 별.
+- 합성 후 GC type 인덱스가 재번호되므로 `gc_probe` export 가 만든 샘플 값의 typeIdx 로 디코드 표를 만든다.
+- `host.sink`(스트리밍 콜백)는 런타임 import — 같은 스레드에서 동기 호출되므로 ThreadLocal 로 라우팅.
+
+### JVM 힙 페이지 캐시 (`JvmPageCache`, os_jvm.c `vfs.pc_*`)
+PCACHE2 를 쓰지 않은 이유: pcache 는 재-fetch 시 같은 버퍼 주소를 전제한다 (pExtra 안의 PgHdr.pData/pPage,
+MemPage.aData). 페이지를 다른 슬롯으로 되살리면 PgHdr 를 무효화해야 하고, 그러면 pager 가 어차피 파일에서 다시
+읽는다. → **파일 읽기 계층**에 캐시를 두는 게 같은 효과를 내면서 SQLite 내부 불변식을 건드리지 않는다.
+- 메인 DB / WAL 의 `xRead` 를 런타임 공유 JVM 힙 캐시에서 먼저 찾고(memcpy), 미스면 실제 읽기 후 채운다.
+  값은 SoftReference → 힙 압박 시 GC 가 비운다. 키 = (파일, 오프셋, 길이).
+- 일관성: 같은 런타임의 모든 쓰기/절단/삭제가 이 VFS 를 거친다(단독 소유 락). 쓰기 **후** 겹치는 구간 무효화
+  + 파일 세대 증가, 읽기 미스는 실제 읽기 **전** 세대를 토큰으로 받아 채울 때 세대가 같을 때만 저장.
+- 이제 `cache_size`(선형 메모리 pcache)를 작게 잡아도 미스가 파일 I/O 대신 JVM 힙 적중으로 처리된다.
+- 측정 (`JvmPageCacheTest`, 32MB DB 를 커넥션 20개가 동시에 2회 스캔): 기본 pcache 선형 메모리 **32 → 51 MiB**,
+  `cacheSizeKiB=128` + JVM 캐시 **32 → 32 MiB**, 적중 313k / 미스 8k (97%), 캐시 31MiB 는 JVM 힙.
+  (40MB × 24개로 돌렸을 때는 32 → 59 MiB 대 32 → 32 MiB, 적중 98%.)
+- 일관성 테스트: 이체 불변식(합계 일정) + 반복 `wal_checkpoint(RESTART)` + 동시 읽기 4개, integrity_check ok.
+- `SqliteOptions(jvmPageCache = true)` 가 기본. 진단: `SqliteDataSource.pageCache` (hits/misses/fills/invalidations/liveBytes).
+
+### 툴체인
+- wasi-sdk-33 (`WASI_SDK`), binaryen version_130+ `wasm-merge` (`WASM_MERGE`), wasm-tools (`WASM_TOOLS`).

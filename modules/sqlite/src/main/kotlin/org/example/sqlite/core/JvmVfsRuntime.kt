@@ -10,6 +10,8 @@ import run.endive.runtime.WasmFunctionHandle
 import run.endive.wasm.types.ExternalType
 import run.endive.wasm.types.MemoryLimits
 import run.endive.wasm.types.ValType
+import run.endive.wasm.types.FunctionType
+import run.endive.runtime.CallResult
 import run.endive.wasi.WasiOptions
 import run.endive.wasi.WasiPreview1
 import com.example.wasm.JvmVfsModule
@@ -81,6 +83,9 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
 
     /** wasm→JVM 콜백 레지스트리 (UDF/콜레이션/훅 — user_data 키 디스패치, §10 ① helpers.c 짝). */
     val callbacks = JvmCallbacks()
+
+    /** JVM 힙 페이지 캐시 (os_jvm.c `vfs.pc_*` 짝, §16) — 이 런타임의 모든 커넥션이 공유. */
+    val pageCache = JvmPageCache()
 
     /** 호출 인스턴스 → [CallbackEnv] 캐시 — exports 파사드 생성(이름 조회 수백 건)이 비싸 인스턴스당 1회.
      *  weak: 워커/sorter 인스턴스는 커넥션 churn 으로 계속 생기고 죽는다. */
@@ -173,6 +178,40 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
             },
         )
 
+        val pc = pageCache
+        val I32 = ValType.I32; val I64 = ValType.I64
+        val pageCacheImports = arrayOf(
+            HostFunction("vfs", "pc_open", listOf(I32, I32), listOf(I32)) { i, a ->
+                longArrayOf(pc.open(cstr(i, a[0])).toLong())
+            },
+            HostFunction("vfs", "pc_read", listOf(I32, I32, I32, I64), listOf(I64)) { i, a ->
+                longArrayOf(pc.read(a[0].toInt(), i.memory(), a[1].toInt(), a[2].toInt(), a[3]))
+            },
+            HostFunction("vfs", "pc_fill", listOf(I32, I32, I32, I64, I64), emptyList<ValType>()) { i, a ->
+                pc.fill(a[0].toInt(), i.memory(), a[1].toInt(), a[2].toInt(), a[3], a[4]); null
+            },
+            HostFunction("vfs", "pc_write", listOf(I32, I64, I32), emptyList<ValType>()) { _, a ->
+                pc.write(a[0].toInt(), a[1], a[2].toInt()); null
+            },
+            HostFunction("vfs", "pc_truncate", listOf(I32, I64), emptyList<ValType>()) { _, a ->
+                pc.truncate(a[0].toInt(), a[1]); null
+            },
+            HostFunction("vfs", "pc_drop", listOf(I32), emptyList<ValType>()) { i, a ->
+                pc.drop(cstr(i, a[0])); null
+            },
+        )
+
+        // WasmGC 브리지(합성 모듈)의 스트리밍 싱크 — typed funcref 로 call_ref 되는 호스트 함수. anyref 인자라
+        // applyWithRefs 경로로만 들어온다 (refArgs[0] = 행 GC 배열).
+        val gcSink = HostFunction("host", "sink",
+            FunctionType.of(listOf(ValType.AnyRef), listOf(ValType.I32)),
+            object : WasmFunctionHandle {
+                override fun apply(instance: Instance, vararg args: Long): LongArray =
+                    throw UnsupportedOperationException("host.sink 는 참조 인자 — applyWithRefs 전용")
+                override fun applyWithRefs(instance: Instance, args: LongArray, refArgs: Array<Any?>): CallResult =
+                    CallResult.of(longArrayOf(GcBridge.dispatchSink(refArgs[0]).toLong()), null)
+            })
+
         val threadSpawn = HostFunction("wasi", "thread-spawn", listOf(ValType.I32), listOf(ValType.I32), spawnHandle)
 
         // helpers.c 콜백 13종 (env.*) — user_data 키로 레지스트리 디스패치. 호출 스레드는 그 커넥션의
@@ -260,6 +299,8 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
             .addFunction(*lockedWasi)
             .addFunction(threadSpawn)
             .addFunction(*vfsImports)
+            .addFunction(*pageCacheImports)
+            .addFunction(gcSink)
             .addFunction(*callbackImports)
             .addMemory(ImportMemory("env", "memory", mem))
             .build()

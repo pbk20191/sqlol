@@ -56,18 +56,13 @@ val generatedResourcesDir = layout.projectDirectory.dir("chicory-aot/build/resou
  * → generateModuleInterface (moduleInterface 가 설정된 경우).
  */
 abstract class GenerateEndiveModules : DefaultTask() {
+    /**
+     * 단일 합성 모듈 — SQLite(wasi-sdk threads 빌드 + os_jvm VFS + helpers) 와 손으로 쓴 WasmGC 브리지(WAT)를
+     * binaryen wasm-merge 로 합친 것 (wasm-lib/build.sh). GC/typed funcref/externref/multi-memory/threads.
+     */
     @get:org.gradle.api.tasks.InputFile
     @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)
-    abstract val sqlite3Wasm: org.gradle.api.file.RegularFileProperty
-
-    @get:org.gradle.api.tasks.InputFile
-    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)
-    abstract val jvmVfsWasm: org.gradle.api.file.RegularFileProperty
-
-    /** WasmGC 브리지 (wasm-lib/gc-bridge 의 WAT → wasm-tools) — GC/typed funcref/externref/multi-memory. */
-    @get:org.gradle.api.tasks.InputFile
-    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)
-    abstract val gcBridgeWasm: org.gradle.api.file.RegularFileProperty
+    abstract val sqliteJvmWasm: org.gradle.api.file.RegularFileProperty
 
     @get:org.gradle.api.tasks.OutputDirectory
     abstract val outputClasses: org.gradle.api.file.DirectoryProperty
@@ -80,9 +75,7 @@ abstract class GenerateEndiveModules : DefaultTask() {
 
     @org.gradle.api.tasks.TaskAction
     fun generate() {
-        generateOne(sqlite3Wasm.asFile.get(), "com.example.wasm.Sqlite3Module")
-        generateOne(jvmVfsWasm.asFile.get(), "com.example.wasm.JvmVfsModule")
-        generateOne(gcBridgeWasm.asFile.get(), "com.example.wasm.GcBridgeModule")
+        generateOne(sqliteJvmWasm.asFile.get(), "com.example.wasm.JvmVfsModule")
     }
 
     private fun generateOne(wasmFile: File, name: String) {
@@ -108,9 +101,7 @@ val generateWasmAot by tasks.registering(GenerateEndiveModules::class) {
     group = "code generation"
     description = "endive build-time-compiler 를 인프로세스로 실행해 wasm → Java/클래스 생성"
 
-    sqlite3Wasm.set(layout.projectDirectory.file("chicory-aot/sqlite3.wasm"))
-    jvmVfsWasm.set(layout.projectDirectory.file("chicory-aot/sqlite3-jvmvfs.wasm"))
-    gcBridgeWasm.set(layout.projectDirectory.file("chicory-aot/sqlite-gc-bridge.wasm"))
+    sqliteJvmWasm.set(layout.projectDirectory.file("chicory-aot/sqlite3-jvm.wasm"))
     outputClasses.set(generatedClassDir)
     outputSources.set(generatedJavaDir)
     outputResources.set(generatedResourcesDir)

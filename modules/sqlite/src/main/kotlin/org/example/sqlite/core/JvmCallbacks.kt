@@ -101,7 +101,7 @@ class CallbackEnv internal constructor(
      * 이 인스턴스(= 콜백을 부른 wasm pthread child) 전용 WasmGC 브리지 — 람다 UDF/UDAF 가 인자 디코드와
      * externref 누적기 보관에 쓴다. 지연 생성 (람다 함수를 안 쓰는 커넥션은 비용 0).
      */
-    internal val gc: GcBridge by lazy { GcBridge(x, mem) }
+    internal val gc: GcBridge by lazy { GcBridge(x) }
 
     /** sqlite3_user_data(ctx) — 레지스트리 키. */
     fun userData(ctx: Int): Int = x.sqlite3UserData(ctx)

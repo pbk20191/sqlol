@@ -308,7 +308,7 @@ internal class SqliteWorker private constructor(
         }
 
         /** 이 child 위의 WasmGC 브리지 (지연 생성) — [queryRowsGc]/[forEachRow] 용. */
-        val gc: GcBridge by lazy { GcBridge(x, mem) }
+        val gc: GcBridge by lazy { GcBridge(x) }
 
         private fun cachedStmt(sql: String): Int? {
             stmts[sql]?.let { return it }

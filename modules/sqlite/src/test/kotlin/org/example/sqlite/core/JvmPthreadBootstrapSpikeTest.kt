@@ -204,6 +204,18 @@ class JvmPthreadBootstrapSpikeTest {
             cbStub("xRollback", listOf(i32), emptyList()),
             cbStub("xUpdate", listOf(i32, i32, i32, i32, i64), emptyList()),
         )
+        // 합성 모듈(§16)의 추가 import — 스파이크는 페이지 캐시/GC 스트리밍 미사용: pc_open=0 → 캐시 꺼짐
+        fun vfsStub(name: String, params: List<ValType>, results: List<ValType>) =
+            HostFunction("vfs", name, params, results) { _, _ -> if (results.isEmpty()) null else longArrayOf(0) }
+        val extraStubs = arrayOf(
+            vfsStub("pc_open", listOf(i32, i32), listOf(i32)),
+            vfsStub("pc_read", listOf(i32, i32, i32, i64), listOf(i64)),
+            vfsStub("pc_fill", listOf(i32, i32, i32, i64, i64), emptyList()),
+            vfsStub("pc_write", listOf(i32, i64, i32), emptyList()),
+            vfsStub("pc_truncate", listOf(i32, i64), emptyList()),
+            vfsStub("pc_drop", listOf(i32), emptyList()),
+            HostFunction("host", "sink", listOf(ValType.AnyRef), listOf(i32)) { _, _ -> longArrayOf(1) },
+        )
 
         val main = Instance.builder(module)
             .withMachineFactory(JvmVfsModule::create)
@@ -213,6 +225,7 @@ class JvmPthreadBootstrapSpikeTest {
                     .addFunction(threadSpawn)
                     .addFunction(*vfsImports)
                     .addFunction(*cbStubs)
+                    .addFunction(*extraStubs)
                     .addMemory(ImportMemory("env", "memory", mem))
                     .build()
             )

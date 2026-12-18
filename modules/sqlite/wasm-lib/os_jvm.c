@@ -18,12 +18,31 @@ VFSIMPORT("shm_map")        extern int  jvm_shm_map(const char *z, int iRegion, 
 VFSIMPORT("shm_lock")       extern int  jvm_shm_lock(int conn, const char *z, int offset, int n, int flags);
 VFSIMPORT("shm_unmap")      extern int  jvm_shm_unmap(int conn, const char *z, int deleteFlag);
 
+/* --- JVM 힙 페이지 캐시 (§16) ---------------------------------------------------------------
+ * 메인 DB / WAL 파일의 읽기를 JVM 힙(런타임 공유, SoftReference)에 write-through 로 미러링한다.
+ * SQLite 자체 페이지 캐시(pcache, 선형 메모리)는 cache_size 로 작게 두고, 미스는 파일 대신 이 캐시에서
+ * memcpy 로 채운다 → 선형 메모리 사용량은 작게 고정, 캐시 본체는 JVM GC 관리, 커넥션 간 공유.
+ * 일관성: 모든 쓰기/절단/삭제가 이 VFS 를 거치므로(단독 소유 락) 쓰기 후 무효화 + 세대 검사로 충분.
+ *   pc_open(z, kind)          -> id (0 = 캐시 안 함)
+ *   pc_read(id, buf, n, off)  -> -1 = 적중(buf 채움), >=0 = 미스 세대 토큰
+ *   pc_fill(id, buf, n, off, token)  실제 읽기 성공 후 (토큰 세대가 그대로일 때만 저장)
+ *   pc_write(id, off, n)      실제 쓰기 후 겹치는 구간 무효화 + 세대 증가
+ *   pc_truncate(id, size)     size 이후 무효화
+ *   pc_drop(z)                파일 삭제 시 전부 폐기 */
+VFSIMPORT("pc_open")        extern int       jvm_pc_open(const char *z, int kind);
+VFSIMPORT("pc_read")        extern long long jvm_pc_read(int id, void *buf, int n, long long off);
+VFSIMPORT("pc_fill")        extern void      jvm_pc_fill(int id, const void *buf, int n, long long off, long long token);
+VFSIMPORT("pc_write")       extern void      jvm_pc_write(int id, long long off, int n);
+VFSIMPORT("pc_truncate")    extern void      jvm_pc_truncate(int id, long long size);
+VFSIMPORT("pc_drop")        extern void      jvm_pc_drop(const char *z);
+
 static sqlite3_vfs *gOrig;          /* 위임 대상(기본 WASI VFS) */
 static sqlite3_vfs  gJvmVfs;
 
 typedef struct JvmFile {
     sqlite3_file base;              /* 우리 io_methods */
     sqlite3_file *real;             /* 위임 대상 파일 핸들 */
+    int pcId;                       /* JVM 페이지 캐시 id (0 = 캐시 안 함) */
     char zName[1024];               /* 락/shm 키 */
 } JvmFile;
 
@@ -32,9 +51,26 @@ typedef struct JvmFile {
 #define CONN(f) ((int)(intptr_t)(f))     /* 커넥션 식별자 = 파일 핸들 포인터 */
 
 static int    jClose(sqlite3_file *f){ int rc=REAL(f)->pMethods->xClose(REAL(f)); sqlite3_free(REAL(f)); return rc; }
-static int    jRead(sqlite3_file *f,void *b,int n,sqlite3_int64 o){ return REAL(f)->pMethods->xRead(REAL(f),b,n,o); }
-static int    jWrite(sqlite3_file *f,const void *b,int n,sqlite3_int64 o){ return REAL(f)->pMethods->xWrite(REAL(f),b,n,o); }
-static int    jTruncate(sqlite3_file *f,sqlite3_int64 sz){ return REAL(f)->pMethods->xTruncate(REAL(f),sz); }
+#define PCID(f) (((JvmFile *)(f))->pcId)
+static int    jRead(sqlite3_file *f,void *b,int n,sqlite3_int64 o){
+    int id=PCID(f);
+    if(!id) return REAL(f)->pMethods->xRead(REAL(f),b,n,o);
+    long long tok=jvm_pc_read(id,b,n,o);
+    if(tok<0) return SQLITE_OK;                       /* JVM 힙 캐시 적중 */
+    int rc=REAL(f)->pMethods->xRead(REAL(f),b,n,o);
+    if(rc==SQLITE_OK) jvm_pc_fill(id,b,n,o,tok);      /* SHORT_READ(0 채움)는 캐시하지 않음 */
+    return rc;
+}
+static int    jWrite(sqlite3_file *f,const void *b,int n,sqlite3_int64 o){
+    int rc=REAL(f)->pMethods->xWrite(REAL(f),b,n,o);
+    if(PCID(f)) jvm_pc_write(PCID(f),o,n);            /* 실패해도 무효화 (부분 쓰기 가능성) */
+    return rc;
+}
+static int    jTruncate(sqlite3_file *f,sqlite3_int64 sz){
+    int rc=REAL(f)->pMethods->xTruncate(REAL(f),sz);
+    if(PCID(f)) jvm_pc_truncate(PCID(f),sz);
+    return rc;
+}
 static int    jSync(sqlite3_file *f,int flags){ return REAL(f)->pMethods->xSync(REAL(f),flags); }
 static int    jFileSize(sqlite3_file *f,sqlite3_int64 *p){ return REAL(f)->pMethods->xFileSize(REAL(f),p); }
 static int    jFileControl(sqlite3_file *f,int op,void *a){ sqlite3_io_methods const*m=REAL(f)->pMethods; return m->xFileControl? m->xFileControl(REAL(f),op,a):SQLITE_NOTFOUND; }
@@ -71,8 +107,16 @@ static int jOpen(sqlite3_vfs *v,const char *zName,sqlite3_file *pFile,int flags,
     int rc=gOrig->xOpen(gOrig,zName,p->real,flags,pOut);
     if(rc!=SQLITE_OK){ sqlite3_free(p->real); return rc; }
     if(zName) strncpy(p->zName,zName,sizeof(p->zName)-1);
+    if(zName && (flags & (SQLITE_OPEN_MAIN_DB|SQLITE_OPEN_WAL)) && !(flags & SQLITE_OPEN_DELETEONCLOSE))
+        p->pcId=jvm_pc_open(p->zName,(flags & SQLITE_OPEN_WAL)?2:1);
     p->base.pMethods=&JVM_IO;
     return SQLITE_OK;
+}
+
+static int jDelete(sqlite3_vfs *v,const char *zName,int syncDir){
+    int rc=gOrig->xDelete(gOrig,zName,syncDir);
+    if(zName) jvm_pc_drop(zName);
+    return rc;
 }
 
 /* JVM 이 _initialize 후 1회 호출: jvmvfs 를 기본 VFS 로 등록 */
@@ -85,5 +129,6 @@ int install_jvm_vfs(void){
     gJvmVfs.szOsFile=sizeof(JvmFile);
     gJvmVfs.pNext=0;
     gJvmVfs.xOpen=jOpen;
+    gJvmVfs.xDelete=jDelete;
     return sqlite3_vfs_register(&gJvmVfs, 1 /*makeDefault*/);
 }

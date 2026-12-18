@@ -1,11 +1,11 @@
 ;; sqlite_gc_bridge.wat — SQLite(linear memory, wasi-sdk 빌드) ↔ WasmGC(= JVM 힙) 브리지.
 ;;
-;; 왜 별도 모듈인가: clang/wasi-sdk 는 C 를 linear memory 코드로만 내린다 (GC 타입을 C 로 표현할
-;; 수단이 없음). 그래서 SQLite 본체는 그대로 wasi-sdk 산출물(sqlite3-jvmvfs.wasm)로 두고, GC 쪽은
-;; 이 손으로 쓴 WAT 가 맡는다. 두 인스턴스는 같은 endive Store/JVM 안에서 import 로 묶인다:
-;;   - memory 0 ($heap) = SQLite 의 공유 linear memory 를 import (env.memory, shared)
+;; 왜 WAT 인가: clang/wasi-sdk 는 C 를 linear memory 코드로만 내린다 (GC 타입을 C 로 표현할
+;; 수단이 없음). 그래서 GC 쪽은 이 손으로 쓴 WAT 가 맡고, wasm-lib/build.sh 가 binaryen wasm-merge 로
+;; SQLite 본체(wasi-sdk threads 빌드)와 **한 모듈로 합성**한다 ("sqlite" import = 본체의 sqlite3_* export):
+;;   - memory 0 ($heap) = SQLite 의 공유 linear memory (본체가 export 한 "memory" — 합성 후 같은 memory 0)
 ;;   - memory 1 ($priv) = 이 브리지 전용 비공유 메모리 (multi-memory) — externref 슬롯 free-list
-;;   - SQLite C API 는 "sqlite" 모듈 import (호출 인스턴스 = 그 커넥션의 wasm pthread child)
+;;   - SQLite C API 는 "sqlite" import → 합성 후 같은 모듈 안의 직접 호출 (각 pthread child 인스턴스 안에서 돈다)
 ;;
 ;; endive 에서 WasmGC struct/array 는 **JVM 객체**(WasmStruct/WasmArray)이고 externref 는 Java
 ;; 객체 참조 그 자체다 → 여기서 만든 값은 전부 JVM GC 가 수거한다 (wasm 측 GC/free 없음).
@@ -27,23 +27,23 @@
     ;; 행 싱크 — typed function reference 로 넘기는 콜백 시그니처 (call_ref 대상, 테이블/서명검사 없음)
     (type $sink (func (param anyref) (result i32))))
 
-  (import "env" "memory" (memory $heap 512 32768 shared))
+  (import "sqlite" "memory" (memory $heap 512 32768 shared))
 
-  (import "sqlite" "step" (func $step (param i32) (result i32)))
-  (import "sqlite" "column_count" (func $column_count (param i32) (result i32)))
-  (import "sqlite" "column_type" (func $column_type (param i32 i32) (result i32)))
-  (import "sqlite" "column_int64" (func $column_int64 (param i32 i32) (result i64)))
-  (import "sqlite" "column_double" (func $column_double (param i32 i32) (result f64)))
-  (import "sqlite" "column_text" (func $column_text (param i32 i32) (result i32)))
-  (import "sqlite" "column_blob" (func $column_blob (param i32 i32) (result i32)))
-  (import "sqlite" "column_bytes" (func $column_bytes (param i32 i32) (result i32)))
-  (import "sqlite" "value_type" (func $value_type (param i32) (result i32)))
-  (import "sqlite" "value_int64" (func $value_int64 (param i32) (result i64)))
-  (import "sqlite" "value_double" (func $value_double (param i32) (result f64)))
-  (import "sqlite" "value_text" (func $value_text (param i32) (result i32)))
-  (import "sqlite" "value_blob" (func $value_blob (param i32) (result i32)))
-  (import "sqlite" "value_bytes" (func $value_bytes (param i32) (result i32)))
-  (import "sqlite" "aggregate_context" (func $aggregate_context (param i32 i32) (result i32)))
+  (import "sqlite" "sqlite3_step" (func $step (param i32) (result i32)))
+  (import "sqlite" "sqlite3_column_count" (func $column_count (param i32) (result i32)))
+  (import "sqlite" "sqlite3_column_type" (func $column_type (param i32 i32) (result i32)))
+  (import "sqlite" "sqlite3_column_int64" (func $column_int64 (param i32 i32) (result i64)))
+  (import "sqlite" "sqlite3_column_double" (func $column_double (param i32 i32) (result f64)))
+  (import "sqlite" "sqlite3_column_text" (func $column_text (param i32 i32) (result i32)))
+  (import "sqlite" "sqlite3_column_blob" (func $column_blob (param i32 i32) (result i32)))
+  (import "sqlite" "sqlite3_column_bytes" (func $column_bytes (param i32 i32) (result i32)))
+  (import "sqlite" "sqlite3_value_type" (func $value_type (param i32) (result i32)))
+  (import "sqlite" "sqlite3_value_int64" (func $value_int64 (param i32) (result i64)))
+  (import "sqlite" "sqlite3_value_double" (func $value_double (param i32) (result f64)))
+  (import "sqlite" "sqlite3_value_text" (func $value_text (param i32) (result i32)))
+  (import "sqlite" "sqlite3_value_blob" (func $value_blob (param i32) (result i32)))
+  (import "sqlite" "sqlite3_value_bytes" (func $value_bytes (param i32) (result i32)))
+  (import "sqlite" "sqlite3_aggregate_context" (func $aggregate_context (param i32 i32) (result i32)))
   ;; 스트리밍 싱크 — 행 1개를 JVM 으로 밀어낸다. 반환 비0 = 중단.
   (import "host" "sink" (func $host_sink (type $sink)))
 
@@ -151,8 +151,17 @@
                                   (call $value_bytes (local.get $v))))))
     (ref.null none))
 
+  ;; 타입 탐침 — 합성(wasm-merge) 후 모듈 전체 type 인덱스가 바뀌므로, 호스트는 하드코딩 대신 이 값들의
+  ;; typeIdx 를 읽어 디코드 표를 만든다: [$int, $real, $text, $blob]
+  (func (export "gc_probe") (result (ref $row))
+    (array.new_fixed $row 4
+      (struct.new $int (i64.const 0))
+      (struct.new $real (f64.const 0))
+      (struct.new $text (i32.const 0) (array.new_fixed $words 0))
+      (struct.new $blob (array.new_fixed $words 0) (i32.const 0))))
+
   ;; UDF/UDAF 인자 argv(sqlite3_value**, $heap) 를 한 번에 GC 행으로 — 인자당 export 왕복 제거
-  (func (export "args") (param $argc i32) (param $argv i32) (result (ref $row))
+  (func (export "gc_args") (param $argc i32) (param $argv i32) (result (ref $row))
     (local $i i32) (local $r (ref $row))
     (local.set $r (array.new $row (ref.null none) (local.get $argc)))
     (block $d
@@ -194,13 +203,13 @@
     (i32.const 0))
 
   ;; 전 행 materialize → rc. 결과는 take() 로 수거.
-  (func (export "collect") (param $st i32) (result i32)
+  (func (export "gc_collect") (param $st i32) (result i32)
     (global.set $acc (array.new $rowvec (ref.null $row) (i32.const 16)))
     (global.set $accn (i32.const 0))
     (call $drive (local.get $st) (ref.func $collect_sink)))
 
   ;; collect() 결과를 정확한 길이로 잘라 넘기고 누적기를 비운다 (GC 루트 해제)
-  (func (export "take") (result (ref $rowvec))
+  (func (export "gc_take") (result (ref $rowvec))
     (local $out (ref $rowvec))
     (local.set $out (array.new $rowvec (ref.null $row) (global.get $accn)))
     (array.copy $rowvec $rowvec (local.get $out) (i32.const 0) (global.get $acc) (i32.const 0) (global.get $accn))
@@ -209,12 +218,12 @@
     (local.get $out))
 
   ;; 스트리밍: 같은 drive 루프에 호스트 import 를 함수 참조로 꽂는다
-  (func (export "stream") (param $st i32) (result i32)
+  (func (export "gc_stream") (param $st i32) (result i32)
     (call $drive (local.get $st) (ref.func $host_sink)))
 
   ;; ---------------------------------------------------------------- externref 핸들 테이블
   ;; 핸들 = 슬롯+1 (0 = NULL 과 겹치지 않게). free-list 는 $priv (memory 1) 에 둔다.
-  (func $obj_put (export "obj_put") (param $o externref) (result i32)
+  (func $obj_put (export "gc_obj_put") (param $o externref) (result i32)
     (local $top i32) (local $slot i32)
     (local.set $top (i32.load $priv (i32.const 0)))
     (if (local.get $top)
@@ -229,11 +238,11 @@
     (global.set $live (i32.add (global.get $live) (i32.const 1)))
     (i32.add (local.get $slot) (i32.const 1)))
 
-  (func $obj_get (export "obj_get") (param $h i32) (result externref)
+  (func $obj_get (export "gc_obj_get") (param $h i32) (result externref)
     (if (i32.eqz (local.get $h)) (then (return (ref.null extern))))
     (table.get $objs (i32.sub (local.get $h) (i32.const 1))))
 
-  (func $obj_drop (export "obj_drop") (param $h i32)
+  (func $obj_drop (export "gc_obj_drop") (param $h i32)
     (local $top i32) (local $need i32)
     (if (i32.eqz (local.get $h)) (then (return)))
     (table.set $objs (i32.sub (local.get $h) (i32.const 1)) (ref.null extern))
@@ -246,19 +255,19 @@
     (i32.store $priv (i32.const 0) (i32.add (local.get $top) (i32.const 1)))
     (global.set $live (i32.sub (global.get $live) (i32.const 1))))
 
-  (func (export "obj_live") (result i32) (global.get $live))
+  (func (export "gc_obj_live") (result i32) (global.get $live))
 
   ;; ---------------------------------------------------------------- UDAF 누적기 (aggregate context ↔ externref)
   ;; sqlite3_aggregate_context 는 그룹마다 $heap 에 4바이트를 준다 → 거기에 핸들(i32)만 둔다.
   ;; 실제 누적기는 Java 객체이고 $objs 테이블이 쥔다. take 로 슬롯을 비우면 JVM GC 가 회수.
-  (func (export "agg_get") (param $ctx i32) (result externref)
+  (func (export "gc_agg_get") (param $ctx i32) (result externref)
     (local $p i32)
     (local.set $p (call $aggregate_context (local.get $ctx) (i32.const 0)))
     (if (i32.eqz (local.get $p)) (then (return (ref.null extern))))
     (call $obj_get (i32.load $heap (local.get $p))))
 
   ;; 반환 0 = aggregate_context 할당 실패 (SQLITE_NOMEM 상황)
-  (func (export "agg_set") (param $ctx i32) (param $o externref) (result i32)
+  (func (export "gc_agg_set") (param $ctx i32) (param $o externref) (result i32)
     (local $p i32) (local $h i32)
     (local.set $p (call $aggregate_context (local.get $ctx) (i32.const 4)))
     (if (i32.eqz (local.get $p)) (then (return (i32.const 0))))
@@ -269,7 +278,7 @@
     (i32.const 1))
 
   ;; xFinal 용: 누적기를 꺼내고 슬롯을 반납 (그룹 종료 = 그 Java 객체의 wasm 루트 소멸)
-  (func (export "agg_take") (param $ctx i32) (result externref)
+  (func (export "gc_agg_take") (param $ctx i32) (result externref)
     (local $p i32) (local $h i32) (local $o externref)
     (local.set $p (call $aggregate_context (local.get $ctx) (i32.const 0)))
     (if (i32.eqz (local.get $p)) (then (return (ref.null extern))))
