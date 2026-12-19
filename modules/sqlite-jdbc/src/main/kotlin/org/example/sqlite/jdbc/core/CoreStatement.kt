@@ -177,8 +177,8 @@ abstract class CoreStatement protected constructor(@JvmField val conn: SQLiteCon
      * SQLite's last_insert_rowid() function is DB-specific. However, in this implementation we
      * ensure the Generated Key result set is statement-specific by executing the query immediately
      * after an insert operation is performed. The caller is simply responsible for calling
-     * updateGeneratedKeys on the statement object right after execute in a synchronized(connection)
-     * block.
+     * updateGeneratedKeys on the statement object right after execute while holding the connection's
+     * [SQLiteConnection.connLock].
      */
     @Throws(SQLException::class)
     fun updateGeneratedKeys() {

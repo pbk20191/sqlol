@@ -15,7 +15,7 @@ class JvmVfsStage1Test {
     @Test
     fun `커스텀 VFS 로 단일 커넥션 WAL 진입`() {
         val dir = Files.createTempDirectory("jvmvfs1")
-        JvmVfsRuntime.open(preopens = mapOf("/db" to dir)).use { rt ->
+        JvmVfsRuntime(preopens = mapOf("/db" to dir)).use { rt ->
             val db = rt.openDb("/db/test.db")
             assertEquals("wal", rt.scalarText(db, "PRAGMA journal_mode=WAL"), "커스텀 VFS shm 으로 WAL 진입")
             assertEquals(0, rt.exec(db, "CREATE TABLE t(x)"))

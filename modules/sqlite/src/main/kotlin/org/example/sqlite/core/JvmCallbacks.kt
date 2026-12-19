@@ -19,8 +19,8 @@ class JvmCallbacks internal constructor() {
 
     /**
      * UDF 훅 — 호출 스레드(그 커넥션의 워커 VT) 위에서 실행된다. [env] 의 value/result 메서드를
-     * **직접**(큐 없이) 호출할 것 — 지금 그 스레드가 wasm step 안에 있으므로 재진입 export 호출이
-     * 정확하고, 자기 큐에 제출하면 데드락이다.
+     * **직접** 호출할 것 — 지금 그 스레드가 wasm step 안에 있으므로 재진입 export 호출이
+     * 정확하고, 커넥션 API 로 다시 들어가면 같은 워커를 기다리게 된다.
      */
     interface Udf {
         fun xFunc(env: CallbackEnv, ctx: Int, argc: Int, argv: Int)
@@ -102,8 +102,6 @@ class CallbackEnv internal constructor(
      */
     internal val gc: GcBridge by lazy { GcBridge(x) }
 
-    /** String ↔ C 문자열 (§18). */
-    private val str = LinearStrings(mem)
 
     /**
      * 집계 그룹별 상태 — `sqlite3_aggregate_context` 4바이트엔 핸들만, 객체는 [gc] 브리지의 externref
@@ -128,12 +126,12 @@ class CallbackEnv internal constructor(
     fun deref(p: Int): Int = mem.readInt(p)
 
     fun valueText(v: Int): String? {
-        return str.packed(x.jvmValueText(v))
+        return mem.packedText(x.jvmValueText(v))
     }
 
     fun valueBlob(v: Int): ByteArray? {
         val p = x.sqlite3ValueBlob(v)
-        return if (p == 0) null else str.bytes(p, x.sqlite3ValueBytes(v))
+        return if (p == 0) null else mem.bytesAt(p, x.sqlite3ValueBytes(v))
     }
 
     fun valueDouble(v: Int): Double = x.sqlite3ValueDouble(v)
@@ -163,7 +161,7 @@ class CallbackEnv internal constructor(
     private inline fun withScratch(b: ByteArray, f: (Int, Int) -> Unit) {
         val p = x.malloc(maxOf(b.size, 1))
         try {
-            str.write(p, b)
+            mem.putBytes(p, b)
             f(p, b.size)
         } finally {
             x.free(p)

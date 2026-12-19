@@ -5,6 +5,8 @@ import org.example.sqlite.core.SqliteDataSource
 import org.example.sqlite.core.SqliteDataSource.IRuntimeHandle
 import org.example.sqlite.core.WorkerDbPort
 import java.nio.file.Path
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * 런타임 공유 캐시 (JDBC 전용 정책 레이어).
@@ -15,59 +17,55 @@ import java.nio.file.Path
  * 런타임 생성/종료(단독 소유 락 등 안전 불변식)는 core 의 opt-in SPI
  * ([SqliteDataSource.openRuntime]/[SqliteDataSource.openMemoryRuntime])가 담당하고,
  * 여기는 공유/refcount **정책**만 가진다.
+ *
+ * [lock] 은 표(맵·refcount)만 지킨다 — 워커 spawn 은 락 밖에서 한다. refcount 를 먼저 올려 두므로
+ * spawn 도중 다른 커넥션이 닫혀도 런타임이 내려가지 않고, spawn 자체의 직렬화는 런타임마다의
+ * spawn 락(core `JvmVfsRuntime.newWorker`)이 맡는다. 그래서 서로 다른 파일의 커넥션은 동시에 열린다.
  */
 @OptIn(InternalRuntimeApi::class)
 internal object WorkerDbRuntimes {
-    private class FileEntry(val handle: IRuntimeHandle) {
+    private class Entry(val handle: IRuntimeHandle) {
         var refs = 0
     }
 
-    private val files = HashMap<Path, FileEntry>()
-    private var memHandle: IRuntimeHandle? = null
-    private var memRefs = 0
+    private val lock = ReentrantLock()
+    private val files = HashMap<Path, Entry>()
+    private var memory: Entry? = null
 
-    @Synchronized
     fun openFile(path: Path, readOnly: Boolean): WorkerDbPort {
         val abs = path.toAbsolutePath().normalize()
-        val entry = files.getOrPut(abs) {
-            val dir = abs.parent ?: error("절대 경로 필요: $abs")
-            FileEntry(SqliteDataSource.openRuntime(dir, abs.fileName.toString()))
+        val entry = lock.withLock {
+            files.getOrPut(abs) {
+                val dir = abs.parent ?: error("절대 경로 필요: $abs")
+                Entry(SqliteDataSource.openRuntime(dir, abs.fileName.toString()))
+            }.also { it.refs++ }
         }
-        entry.refs++
-        try {
-            return entry.handle.spawnPort(readOnly) { releaseFile(abs) }
-        } catch (t: Throwable) {
-            releaseFile(abs)
-            throw t
-        }
+        return spawn(entry, readOnly) { release(entry) { files.remove(abs, entry) } }
     }
 
-    @Synchronized
-    private fun releaseFile(path: Path) {
-        val entry = files[path] ?: return
-        if (--entry.refs <= 0) {
-            files.remove(path)
-            entry.handle.close()
-        }
-    }
-
-    @Synchronized
     fun openMemory(readOnly: Boolean): WorkerDbPort {
-        val handle = memHandle ?: SqliteDataSource.openMemoryRuntime().also { memHandle = it }
-        memRefs++
-        try {
-            return handle.spawnPort(readOnly) { releaseMemory() }
-        } catch (t: Throwable) {
-            releaseMemory()
-            throw t
+        val entry = lock.withLock {
+            (memory ?: Entry(SqliteDataSource.openMemoryRuntime()).also { memory = it }).also { it.refs++ }
         }
+        return spawn(entry, readOnly) { release(entry) { if (memory === entry) memory = null } }
     }
 
-    @Synchronized
-    private fun releaseMemory() {
-        if (--memRefs <= 0) {
-            memHandle?.close()
-            memHandle = null
+    private fun spawn(entry: Entry, readOnly: Boolean, release: Runnable): WorkerDbPort =
+        try {
+            entry.handle.spawnPort(readOnly, release)
+        } catch (t: Throwable) {
+            release.run()
+            throw t
+        }
+
+    /**
+     * refcount 를 내리고 0 이면 표에서 빼고([unlink]) 런타임을 닫는다. 닫기도 락 안에서 한다 — 같은 파일을
+     * 곧바로 다시 여는 쪽이 아직 반납 안 된 단독 소유 락([DbOwnerLock])과 부딪히지 않게.
+     */
+    private inline fun release(entry: Entry, unlink: () -> Unit) = lock.withLock {
+        if (--entry.refs <= 0) {
+            unlink()
+            entry.handle.close()
         }
     }
 }

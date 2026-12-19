@@ -15,6 +15,8 @@
  */
 package org.example.sqlite.jdbc
 
+import kotlin.concurrent.withLock
+import java.util.concurrent.locks.ReentrantLock
 import org.example.sqlite.jdbc.core.Codes
 import org.example.sqlite.jdbc.core.DB
 import java.sql.Connection
@@ -33,6 +35,9 @@ import java.sql.SQLException
  * function.
  */
 abstract class Function {
+    /** 컨텍스트 포인터 접근 직렬화 — 예전 `@Synchronized` 모니터 자리. */
+    private val lock = ReentrantLock()
+
     private var conn: SQLiteConnection? = null
     private var db: DB? = null
 
@@ -71,115 +76,129 @@ abstract class Function {
     /**
      * Returns the number of arguments passed to the function. Can only be called from `xFunc()`.
      */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun args(): Int {
-        checkContext()
-        return argCount
+        lock.withLock {
+            checkContext()
+            return argCount
+        }
     }
 
     /** Called by `xFunc` to return a value. */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun result(value: ByteArray) {
-        checkContext()
-        db!!.result_blob(contextPtr, value)
+        lock.withLock {
+            checkContext()
+            db!!.result_blob(contextPtr, value)
+        }
     }
 
     /** Called by `xFunc` to return a value. */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun result(value: Double) {
-        checkContext()
-        db!!.result_double(contextPtr, value)
+        lock.withLock {
+            checkContext()
+            db!!.result_double(contextPtr, value)
+        }
     }
 
     /** Called by `xFunc` to return a value. */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun result(value: Int) {
-        checkContext()
-        db!!.result_int(contextPtr, value)
+        lock.withLock {
+            checkContext()
+            db!!.result_int(contextPtr, value)
+        }
     }
 
     /** Called by `xFunc` to return a value. */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun result(value: Long) {
-        checkContext()
-        db!!.result_long(contextPtr, value)
+        lock.withLock {
+            checkContext()
+            db!!.result_long(contextPtr, value)
+        }
     }
 
     /** Called by `xFunc` to return a value. */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun result() {
-        checkContext()
-        db!!.result_null(contextPtr)
+        lock.withLock {
+            checkContext()
+            db!!.result_null(contextPtr)
+        }
     }
 
     /** Called by `xFunc` to return a value. */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun result(value: String) {
-        checkContext()
-        db!!.result_text(contextPtr, value)
+        lock.withLock {
+            checkContext()
+            db!!.result_text(contextPtr, value)
+        }
     }
 
     /** Called by `xFunc` to throw an error. */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun error(err: String) {
-        checkContext()
-        db!!.result_error(contextPtr, err)
+        lock.withLock {
+            checkContext()
+            db!!.result_error(contextPtr, err)
+        }
     }
 
     /** Called by `xFunc` to access the value of an argument. */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun value_text(arg: Int): String? {
-        checkValue(arg)
-        return db!!.value_text(this, arg)
+        lock.withLock {
+            checkValue(arg)
+            return db!!.value_text(this, arg)
+        }
     }
 
     /** Called by `xFunc` to access the value of an argument. */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun value_blob(arg: Int): ByteArray? {
-        checkValue(arg)
-        return db!!.value_blob(this, arg)
+        lock.withLock {
+            checkValue(arg)
+            return db!!.value_blob(this, arg)
+        }
     }
 
     /** Called by `xFunc` to access the value of an argument. */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun value_double(arg: Int): Double {
-        checkValue(arg)
-        return db!!.value_double(this, arg)
+        lock.withLock {
+            checkValue(arg)
+            return db!!.value_double(this, arg)
+        }
     }
 
     /** Called by `xFunc` to access the value of an argument. */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun value_int(arg: Int): Int {
-        checkValue(arg)
-        return db!!.value_int(this, arg)
+        lock.withLock {
+            checkValue(arg)
+            return db!!.value_int(this, arg)
+        }
     }
 
     /** Called by `xFunc` to access the value of an argument. */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun value_long(arg: Int): Long {
-        checkValue(arg)
-        return db!!.value_long(this, arg)
+        lock.withLock {
+            checkValue(arg)
+            return db!!.value_long(this, arg)
+        }
     }
 
     /** Called by `xFunc` to access the value of an argument. */
-    @Synchronized
     @Throws(SQLException::class)
     protected fun value_type(arg: Int): Int {
-        checkValue(arg)
-        return db!!.value_type(this, arg)
+        lock.withLock {
+            checkValue(arg)
+            return db!!.value_type(this, arg)
+        }
     }
 
     @Throws(SQLException::class)

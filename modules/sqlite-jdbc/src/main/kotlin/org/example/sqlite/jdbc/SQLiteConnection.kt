@@ -14,6 +14,10 @@ import java.util.Properties
 import java.util.concurrent.Executor
 
 abstract class SQLiteConnection : Connection {
+    /** 커넥션 단위 직렬화(문장 prepare+exec+생성 키 갱신, typeMap) — 예전 `synchronized(conn)` 모니터 자리. */
+    @JvmField
+    val connLock = java.util.concurrent.locks.ReentrantLock()
+
     private val dbHandle: DB
     open val database: DB
         get() = dbHandle

@@ -15,6 +15,8 @@
  */
 package org.example.sqlite.jdbc.core
 
+import kotlin.concurrent.withLock
+import java.util.concurrent.locks.ReentrantLock
 import org.example.sqlite.jdbc.SQLiteConnection
 import java.sql.DatabaseMetaData
 import java.sql.PreparedStatement
@@ -23,6 +25,9 @@ import java.sql.SQLException
 import java.util.regex.Pattern
 
 abstract class CoreDatabaseMetaData protected constructor(conn: SQLiteConnection) : DatabaseMetaData {
+    /** 메타데이터 문장 캐시 보호 — 예전 `@Synchronized` 모니터 자리. 하위 클래스도 같은 락을 쓴다. */
+    protected val metaLock = ReentrantLock()
+
     @JvmField
     protected var conn: SQLiteConnection?
     protected var getTables: PreparedStatement? = null
@@ -87,33 +92,34 @@ abstract class CoreDatabaseMetaData protected constructor(conn: SQLiteConnection
     /**
      * @throws SQLException
      */
-    @Synchronized
     @Throws(SQLException::class)
     fun close() {
-        if (conn == null) {
-            return
-        }
+        metaLock.withLock {
+            if (conn == null) {
+                return
+            }
 
-        try {
-            getTables?.close(); getTables = null
-            getTableTypes?.close(); getTableTypes = null
-            getTypeInfo?.close(); getTypeInfo = null
-            getCatalogs?.close(); getCatalogs = null
-            getSchemas?.close(); getSchemas = null
-            getUDTs?.close(); getUDTs = null
-            getColumnsTblName?.close(); getColumnsTblName = null
-            getSuperTypes?.close(); getSuperTypes = null
-            getSuperTables?.close(); getSuperTables = null
-            getTablePrivileges?.close(); getTablePrivileges = null
-            getIndexInfo?.close(); getIndexInfo = null
-            getProcedures?.close(); getProcedures = null
-            getProcedureColumns?.close(); getProcedureColumns = null
-            getAttributes?.close(); getAttributes = null
-            getBestRowIdentifier?.close(); getBestRowIdentifier = null
-            getVersionColumns?.close(); getVersionColumns = null
-            getColumnPrivileges?.close(); getColumnPrivileges = null
-        } finally {
-            conn = null
+            try {
+                getTables?.close(); getTables = null
+                getTableTypes?.close(); getTableTypes = null
+                getTypeInfo?.close(); getTypeInfo = null
+                getCatalogs?.close(); getCatalogs = null
+                getSchemas?.close(); getSchemas = null
+                getUDTs?.close(); getUDTs = null
+                getColumnsTblName?.close(); getColumnsTblName = null
+                getSuperTypes?.close(); getSuperTypes = null
+                getSuperTables?.close(); getSuperTables = null
+                getTablePrivileges?.close(); getTablePrivileges = null
+                getIndexInfo?.close(); getIndexInfo = null
+                getProcedures?.close(); getProcedures = null
+                getProcedureColumns?.close(); getProcedureColumns = null
+                getAttributes?.close(); getAttributes = null
+                getBestRowIdentifier?.close(); getBestRowIdentifier = null
+                getVersionColumns?.close(); getVersionColumns = null
+                getColumnPrivileges?.close(); getColumnPrivileges = null
+            } finally {
+                conn = null
+            }
         }
     }
 

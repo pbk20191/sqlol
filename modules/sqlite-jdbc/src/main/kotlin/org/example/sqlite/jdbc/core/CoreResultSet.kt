@@ -15,6 +15,7 @@
  */
 package org.example.sqlite.jdbc.core
 
+import kotlin.concurrent.withLock
 import org.example.sqlite.jdbc.SQLiteConnectionConfig
 import org.example.sqlite.jdbc.core.SafeStmtPtr.SafePtrFunction
 import org.example.sqlite.jdbc.core.SafeStmtPtr.SafePtrIntFunction
@@ -158,7 +159,7 @@ abstract class CoreResultSet
         }
 
         val db = stmt.database
-        synchronized(db) {
+        db.lock.withLock {
             if (!stmt.pointer!!.isClosed()) {
                 stmt.pointer!!.safeRunInt { obj, stmt -> obj.reset(stmt) }
 

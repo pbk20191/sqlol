@@ -15,6 +15,8 @@
  */
 package org.example.sqlite.jdbc.core
 
+import kotlin.concurrent.withLock
+import java.util.concurrent.locks.ReentrantLock
 import org.example.sqlite.jdbc.*
 import org.example.sqlite.jdbc.Function
 import org.example.sqlite.jdbc.BusyHandler
@@ -46,6 +48,13 @@ import kotlin.concurrent.Volatile
  * The subclass, NativeDB, provides the actual access to SQLite functions.
  */
 abstract class DB(@JvmField val url: String, private val fileName: String, @JvmField val config: SQLiteConfig) : Codes {
+    /**
+     * 이 커넥션의 직렬화 락 — 예전 `synchronized(db)`/`@Synchronized` 모니터 자리 (재진입 가능).
+     * [SafeStmtPtr]·[CoreResultSet]·문장 실행 경로가 같은 락을 잡는다.
+     */
+    @JvmField
+    val lock = ReentrantLock()
+
     private val closed = AtomicBoolean(true)
 
     /** The "begin;"and "commit;" statement handles.  */
@@ -174,23 +183,24 @@ abstract class DB(@JvmField val url: String, private val fileName: String, @JvmF
      * @throws SQLException
      * @see [https://www.sqlite.org/c3ref/exec.html](https://www.sqlite.org/c3ref/exec.html)
      */
-    @Synchronized
     @Throws(SQLException::class)
     fun exec(sql: String, autoCommit: Boolean) {
-        val pointer = prepare(sql)
-        try {
-            val rc = pointer.safeRunInt { obj, stmt -> obj.step(stmt) }
-            when (rc) {
-                Codes.SQLITE_DONE -> {
-                    ensureAutoCommit(autoCommit)
-                    return
-                }
+        lock.withLock {
+            val pointer = prepare(sql)
+            try {
+                val rc = pointer.safeRunInt { obj, stmt -> obj.step(stmt) }
+                when (rc) {
+                    Codes.SQLITE_DONE -> {
+                        ensureAutoCommit(autoCommit)
+                        return
+                    }
 
-                Codes.SQLITE_ROW -> return
-                else -> throwex(rc)
+                    Codes.SQLITE_ROW -> return
+                    else -> throwex(rc)
+                }
+            } finally {
+                pointer.close()
             }
-        } finally {
-            pointer.close()
         }
     }
 
@@ -202,18 +212,19 @@ abstract class DB(@JvmField val url: String, private val fileName: String, @JvmF
      * @throws SQLException
      * @see [https://www.sqlite.org/c3ref/open.html](https://www.sqlite.org/c3ref/open.html)
      */
-    @Synchronized
     @Throws(SQLException::class)
     fun open(file: String, openFlags: Int) {
-        _open(file, openFlags)
-        closed.set(false)
+        lock.withLock {
+            _open(file, openFlags)
+            closed.set(false)
 
-        if (fileName.startsWith("file:") && !fileName.contains("cache=")) {
-            // URI cache overrides flags
-            shared_cache(config.isEnabledSharedCache)
+            if (fileName.startsWith("file:") && !fileName.contains("cache=")) {
+                // URI cache overrides flags
+                shared_cache(config.isEnabledSharedCache)
+            }
+            enable_load_extension(config.isEnabledLoadExtension)
+            busy_timeout(config.getBusyTimeout())
         }
-        enable_load_extension(config.isEnabledLoadExtension)
-        busy_timeout(config.getBusyTimeout())
     }
 
     /**
@@ -223,20 +234,21 @@ abstract class DB(@JvmField val url: String, private val fileName: String, @JvmF
      * @throws SQLException
      * @see [https://www.sqlite.org/c3ref/close.html](https://www.sqlite.org/c3ref/close.html)
      */
-    @Synchronized
     @Throws(SQLException::class)
     fun close() {
-        // finalize any remaining statements before closing db
-        for (element in stmts) {
-            element.close()
+        lock.withLock {
+            // finalize any remaining statements before closing db
+            for (element in stmts) {
+                element.close()
+            }
+
+            // clean up commit object
+            if (begin != null) begin!!.close()
+            if (commit != null) commit!!.close()
+
+            closed.set(true)
+            _close()
         }
-
-        // clean up commit object
-        if (begin != null) begin!!.close()
-        if (commit != null) commit!!.close()
-
-        closed.set(true)
-        _close()
     }
 
     /**
@@ -246,18 +258,19 @@ abstract class DB(@JvmField val url: String, private val fileName: String, @JvmF
      * @throws SQLException
      * @see [https://www.sqlite.org/c3ref/prepare.html](https://www.sqlite.org/c3ref/prepare.html)
      */
-    @Synchronized
     @Throws(SQLException::class)
     fun prepare(stmt: CoreStatement) {
-        if (stmt.sql == null) {
-            throw NullPointerException()
+        lock.withLock {
+            if (stmt.sql == null) {
+                throw NullPointerException()
+            }
+            if (stmt.pointer != null) {
+                stmt.pointer!!.close()
+            }
+            stmt.pointer = prepare(stmt.sql!!)
+            val added = stmts.add(stmt.pointer!!)
+            check(added) { "Already added pointer to statements set" }
         }
-        if (stmt.pointer != null) {
-            stmt.pointer!!.close()
-        }
-        stmt.pointer = prepare(stmt.sql!!)
-        val added = stmts.add(stmt.pointer!!)
-        check(added) { "Already added pointer to statements set" }
     }
 
     /**
@@ -269,13 +282,14 @@ abstract class DB(@JvmField val url: String, private val fileName: String, @JvmF
      * @throws SQLException if finalization fails
      * @see [https://www.sqlite.org/c3ref/finalize.html](https://www.sqlite.org/c3ref/finalize.html)
      */
-    @Synchronized
     @Throws(SQLException::class)
     fun finalize(safePtr: SafeStmtPtr, ptr: Long): Int {
-        try {
-            return finalize(ptr)
-        } finally {
-            stmts.remove(safePtr)
+        lock.withLock {
+            try {
+                return finalize(ptr)
+            } finally {
+                stmts.remove(safePtr)
+            }
         }
     }
 
@@ -862,12 +876,13 @@ abstract class DB(@JvmField val url: String, private val fileName: String, @JvmF
      * @return String array of column names.
      * @throws SQLException
      */
-    @Synchronized
     @Throws(SQLException::class)
     fun column_names(stmt: Long): Array<String> {
-        val count = column_count(stmt)
+        lock.withLock {
+            val count = column_count(stmt)
 
-        return (0..<count).map { column_name(stmt, it) }.toTypedArray()
+            return (0..<count).map { column_name(stmt, it) }.toTypedArray()
+        }
     }
 
     /**
@@ -880,31 +895,32 @@ abstract class DB(@JvmField val url: String, private val fileName: String, @JvmF
      * @throws SQLException
      * @see [https://www.sqlite.org/c3ref/bind_blob.html](https://www.sqlite.org/c3ref/bind_blob.html)
      */
-    @Synchronized
     @Throws(SQLException::class)
     fun sqlbind(stmt: Long, pos: Int, v: Any?): Int {
-        var pos = pos
-        pos++
-        if (v == null) {
-            return bind_null(stmt, pos)
-        } else if (v is Int) {
-            return bind_int(stmt, pos, v)
-        } else if (v is Short) {
-            return bind_int(stmt, pos, v.toInt())
-        } else if (v is Long) {
-            return bind_long(stmt, pos, v)
-        } else if (v is Float) {
-            return bind_double(stmt, pos, v.toDouble())
-        } else if (v is Double) {
-            return bind_double(stmt, pos, v)
-        } else if (v is String) {
-            return bind_text(stmt, pos, v)
-        } else if (v is ByteArray) {
-            return bind_blob(stmt, pos, v)
-        } else if (v is SQLiteArray) {
-            return bind_array(stmt, pos, v)
-        } else {
-            throw SQLException("unexpected param type: " + v.javaClass)
+        lock.withLock {
+            var pos = pos
+            pos++
+            if (v == null) {
+                return bind_null(stmt, pos)
+            } else if (v is Int) {
+                return bind_int(stmt, pos, v)
+            } else if (v is Short) {
+                return bind_int(stmt, pos, v.toInt())
+            } else if (v is Long) {
+                return bind_long(stmt, pos, v)
+            } else if (v is Float) {
+                return bind_double(stmt, pos, v.toDouble())
+            } else if (v is Double) {
+                return bind_double(stmt, pos, v)
+            } else if (v is String) {
+                return bind_text(stmt, pos, v)
+            } else if (v is ByteArray) {
+                return bind_blob(stmt, pos, v)
+            } else if (v is SQLiteArray) {
+                return bind_array(stmt, pos, v)
+            } else {
+                throw SQLException("unexpected param type: " + v.javaClass)
+            }
         }
     }
 
@@ -923,63 +939,65 @@ abstract class DB(@JvmField val url: String, private val fileName: String, @JvmF
      * commands execute successfully;
      * @throws SQLException if statement is not open or is being used elsewhere
      */
-    @Synchronized
     @Throws(SQLException::class)
     fun executeBatch(
         stmt: SafeStmtPtr, count: Int, vals: Array<Any?>?, autoCommit: Boolean
     ): LongArray {
-        return stmt.safeRun<LongArray> { _, ptr ->
-            this.executeBatch(ptr, count, vals, autoCommit)
+        lock.withLock {
+            return stmt.safeRun<LongArray> { _, ptr ->
+                this.executeBatch(ptr, count, vals, autoCommit)
+            }
         }
     }
 
-    @Synchronized
     @Throws(SQLException::class)
     private fun executeBatch(
         stmt: Long, count: Int, vals: Array<Any?>?, autoCommit: Boolean
     ): LongArray {
-        if (count < 1) {
-            throw SQLException("count (" + count + ") < 1")
-        }
+        lock.withLock {
+            if (count < 1) {
+                throw SQLException("count (" + count + ") < 1")
+            }
 
-        val params = bind_parameter_count(stmt)
+            val params = bind_parameter_count(stmt)
 
-        var rc: Int
-        val changes = LongArray(count)
+            var rc: Int
+            val changes = LongArray(count)
 
-        try {
-            for (i in 0..<count) {
-                reset(stmt)
-                for (j in 0..<params) {
-                    rc = sqlbind(stmt, j, vals!![(i * params) + j])
-                    if (rc != Codes.SQLITE_OK) {
+            try {
+                for (i in 0..<count) {
+                    reset(stmt)
+                    for (j in 0..<params) {
+                        rc = sqlbind(stmt, j, vals!![(i * params) + j])
+                        if (rc != Codes.SQLITE_OK) {
+                            throwex(rc)
+                        }
+                    }
+
+                    rc = step(stmt)
+                    if (rc != Codes.SQLITE_DONE) {
+                        reset(stmt)
+                        if (rc == Codes.SQLITE_ROW) {
+                            throw BatchUpdateException(
+                                "batch entry " + i + ": query returns results",
+                                null,
+                                0,
+                                changes,
+                                null
+                            )
+                        }
                         throwex(rc)
                     }
-                }
 
-                rc = step(stmt)
-                if (rc != Codes.SQLITE_DONE) {
-                    reset(stmt)
-                    if (rc == Codes.SQLITE_ROW) {
-                        throw BatchUpdateException(
-                            "batch entry " + i + ": query returns results",
-                            null,
-                            0,
-                            changes,
-                            null
-                        )
-                    }
-                    throwex(rc)
+                    changes[i] = changes()
                 }
-
-                changes[i] = changes()
+            } finally {
+                ensureAutoCommit(autoCommit)
             }
-        } finally {
-            ensureAutoCommit(autoCommit)
-        }
 
-        reset(stmt)
-        return changes
+            reset(stmt)
+            return changes
+        }
     }
 
     /**
@@ -990,55 +1008,57 @@ abstract class DB(@JvmField val url: String, private val fileName: String, @JvmF
      * @return True if a row of ResultSet is ready; false otherwise.
      * @throws SQLException
      */
-    @Synchronized
     @Throws(SQLException::class)
     fun execute(stmt: CoreStatement, vals: Array<Any?>?): Boolean {
-        val statusCode =
-            stmt.pointer!!.safeRunInt { _, ptr -> execute(ptr, vals) }
-        when (statusCode and 0xFF) {
-            Codes.SQLITE_DONE -> {
-                ensureAutoCommit(stmt.conn.getAutoCommit())
-                return false
-            }
+        lock.withLock {
+            val statusCode =
+                stmt.pointer!!.safeRunInt { _, ptr -> execute(ptr, vals) }
+            when (statusCode and 0xFF) {
+                Codes.SQLITE_DONE -> {
+                    ensureAutoCommit(stmt.conn.getAutoCommit())
+                    return false
+                }
 
-            Codes.SQLITE_ROW -> return true
-            Codes.SQLITE_BUSY, Codes.SQLITE_LOCKED, Codes.SQLITE_MISUSE, Codes.SQLITE_CONSTRAINT -> throw newSQLException(
-                statusCode
-            )
+                Codes.SQLITE_ROW -> return true
+                Codes.SQLITE_BUSY, Codes.SQLITE_LOCKED, Codes.SQLITE_MISUSE, Codes.SQLITE_CONSTRAINT -> throw newSQLException(
+                    statusCode
+                )
 
-            else -> {
-                stmt.pointer!!.close()
-                throw newSQLException(statusCode)
+                else -> {
+                    stmt.pointer!!.close()
+                    throw newSQLException(statusCode)
+                }
             }
         }
     }
 
-    @Synchronized
     @Throws(SQLException::class)
     private fun execute(ptr: Long, vals: Array<Any?>?): Int {
-        if (vals != null) {
-            val params = bind_parameter_count(ptr)
-            if (params > vals.size) {
-                throw SQLException(
-                    ("assertion failure: param count ("
-                            + params
-                            + ") > value count ("
-                            + vals.size
-                            + ")")
-                )
-            }
+        lock.withLock {
+            if (vals != null) {
+                val params = bind_parameter_count(ptr)
+                if (params > vals.size) {
+                    throw SQLException(
+                        ("assertion failure: param count ("
+                                + params
+                                + ") > value count ("
+                                + vals.size
+                                + ")")
+                    )
+                }
 
-            for (i in 0..<params) {
-                val rc = sqlbind(ptr, i, vals[i])
-                if (rc != Codes.SQLITE_OK) {
-                    throwex(rc)
+                for (i in 0..<params) {
+                    val rc = sqlbind(ptr, i, vals[i])
+                    if (rc != Codes.SQLITE_OK) {
+                        throwex(rc)
+                    }
                 }
             }
-        }
 
-        val statusCode = step(ptr)
-        if ((statusCode and 0xFF) == Codes.SQLITE_DONE) reset(ptr)
-        return statusCode
+            val statusCode = step(ptr)
+            if ((statusCode and 0xFF) == Codes.SQLITE_DONE) reset(ptr)
+            return statusCode
+        }
     }
 
     /**
@@ -1049,19 +1069,20 @@ abstract class DB(@JvmField val url: String, private val fileName: String, @JvmF
      * @throws SQLException
      * @see [https://www.sqlite.org/c3ref/exec.html](https://www.sqlite.org/c3ref/exec.html)
      */
-    @Synchronized
     @Throws(SQLException::class)
     fun execute(sql: String, autoCommit: Boolean): Boolean {
-        val statusCode = _exec(sql)
-        when (statusCode) {
-            Codes.SQLITE_OK -> return false
-            Codes.SQLITE_DONE -> {
-                ensureAutoCommit(autoCommit)
-                return false
-            }
+        lock.withLock {
+            val statusCode = _exec(sql)
+            when (statusCode) {
+                Codes.SQLITE_OK -> return false
+                Codes.SQLITE_DONE -> {
+                    ensureAutoCommit(autoCommit)
+                    return false
+                }
 
-            Codes.SQLITE_ROW -> return true
-            else -> throw newSQLException(statusCode)
+                Codes.SQLITE_ROW -> return true
+                else -> throw newSQLException(statusCode)
+            }
         }
     }
 
@@ -1075,19 +1096,20 @@ abstract class DB(@JvmField val url: String, private val fileName: String, @JvmF
      * completed SQL.
      * @throws SQLException
      */
-    @Synchronized
     @Throws(SQLException::class)
     fun executeUpdate(stmt: CoreStatement, vals: Array<Any?>?): Long {
-        try {
-            if (execute(stmt, vals)) {
-                throw SQLException("query returns results")
+        lock.withLock {
+            try {
+                if (execute(stmt, vals)) {
+                    throw SQLException("query returns results")
+                }
+            } finally {
+                if (!stmt.pointer!!.isClosed()) {
+                    stmt.pointer!!.safeRunInt { obj, stmt -> obj.reset(stmt) }
+                }
             }
-        } finally {
-            if (!stmt.pointer!!.isClosed()) {
-                stmt.pointer!!.safeRunInt { obj, stmt -> obj.reset(stmt) }
-            }
+            return changes()
         }
-        return changes()
     }
 
     @Throws(SQLException::class)
@@ -1096,35 +1118,39 @@ abstract class DB(@JvmField val url: String, private val fileName: String, @JvmF
     @Throws(SQLException::class)
     abstract fun set_update_listener(enabled: Boolean)
 
-    @Synchronized
     @Throws(SQLException::class)
     fun addUpdateListener(listener: SQLiteUpdateListener) {
-        if (updateListeners.add(listener) && updateListeners.size == 1) {
-            set_update_listener(true)
+        lock.withLock {
+            if (updateListeners.add(listener) && updateListeners.size == 1) {
+                set_update_listener(true)
+            }
         }
     }
 
-    @Synchronized
     @Throws(SQLException::class)
     fun addCommitListener(listener: SQLiteCommitListener) {
-        if (commitListeners.add(listener) && commitListeners.size == 1) {
-            set_commit_listener(true)
+        lock.withLock {
+            if (commitListeners.add(listener) && commitListeners.size == 1) {
+                set_commit_listener(true)
+            }
         }
     }
 
-    @Synchronized
     @Throws(SQLException::class)
     fun removeUpdateListener(listener: SQLiteUpdateListener) {
-        if (updateListeners.remove(listener) && updateListeners.isEmpty()) {
-            set_update_listener(false)
+        lock.withLock {
+            if (updateListeners.remove(listener) && updateListeners.isEmpty()) {
+                set_update_listener(false)
+            }
         }
     }
 
-    @Synchronized
     @Throws(SQLException::class)
     fun removeCommitListener(listener: SQLiteCommitListener) {
-        if (commitListeners.remove(listener) && commitListeners.isEmpty()) {
-            set_commit_listener(false)
+        lock.withLock {
+            if (commitListeners.remove(listener) && commitListeners.isEmpty()) {
+                set_commit_listener(false)
+            }
         }
     }
 
@@ -1230,14 +1256,14 @@ abstract class DB(@JvmField val url: String, private val fileName: String, @JvmF
     @Throws(SQLException::class)
     private fun ensureBeginAndCommit() {
         if (begin == null) {
-            synchronized(this) {
+            lock.withLock {
                 if (begin == null) {
                     begin = prepare("begin;")
                 }
             }
         }
         if (commit == null) {
-            synchronized(this) {
+            lock.withLock {
                 if (commit == null) {
                     commit = prepare("commit;")
                 }

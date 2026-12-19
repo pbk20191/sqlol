@@ -1,5 +1,6 @@
 package org.example.sqlite.core
 
+import kotlin.concurrent.withLock
 import com.example.wasm.JvmVfsModule_ModuleExports
 import run.endive.runtime.WasmArray
 import run.endive.runtime.WasmExternRef
@@ -34,7 +35,7 @@ internal class GcBridge(private val x: JvmVfsModule_ModuleExports) {
         tReal = (p.getRef(1) as WasmStruct).typeIdx()
         tText = (p.getRef(2) as WasmStruct).typeIdx()
         tBlob = (p.getRef(3) as WasmStruct).typeIdx()
-        ALL.add(this)
+        ALL_LOCK.withLock { ALL.add(this) }
     }
 
     // ------------------------------------------------------------------ 행
@@ -104,11 +105,11 @@ internal class GcBridge(private val x: JvmVfsModule_ModuleExports) {
 
     companion object {
         /** 진단/테스트용 — 살아 있는 모든 브리지(약참조). */
-        private val ALL: MutableSet<GcBridge> =
-            java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(java.util.WeakHashMap()))
+        private val ALL_LOCK = java.util.concurrent.locks.ReentrantLock()
+        private val ALL: MutableSet<GcBridge> = java.util.Collections.newSetFromMap(java.util.WeakHashMap())   // guarded by ALL_LOCK
 
         /** 모든 브리지의 externref 테이블에 남은 객체 수 합 — 누적기 누수 검사용. */
-        fun totalLiveObjects(): Int = synchronized(ALL) { ALL.sumOf { it.liveObjects() } }
+        fun totalLiveObjects(): Int = ALL_LOCK.withLock { ALL.sumOf { it.liveObjects() } }
 
         /** `gc_stream` 컨텍스트로 wasm 을 왕복하는 소비자. */
         internal fun interface RowSink {

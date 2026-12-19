@@ -1,5 +1,6 @@
 package org.example.sqlite.jdbc.core
 
+import kotlin.concurrent.withLock
 import java.sql.SQLException
 
 /**
@@ -41,7 +42,7 @@ class SafeStmtPtr(
      */
     @Throws(SQLException::class)
     fun close(): Int {
-        synchronized(db) {
+        db.lock.withLock {
             return internalClose()
         }
     }
@@ -73,7 +74,7 @@ class SafeStmtPtr(
      */
     @Throws(SQLException::class)
     fun safeRunInt(run: SafePtrIntFunction): Int {
-        synchronized(db) {
+        db.lock.withLock {
             this.ensureOpen()
             return run.run(db, ptr.toLong())
         }
@@ -88,7 +89,7 @@ class SafeStmtPtr(
      */
     @Throws(SQLException::class)
     fun safeRunLong(run: SafePtrLongFunction): Long {
-        synchronized(db) {
+        db.lock.withLock {
             this.ensureOpen()
             return run.run(db, ptr.toLong())
         }
@@ -103,7 +104,7 @@ class SafeStmtPtr(
      */
     @Throws(SQLException::class)
     fun safeRunDouble(run: SafePtrDoubleFunction): Double {
-        synchronized(db) {
+        db.lock.withLock {
             this.ensureOpen()
             return run.run(db, ptr.toLong())
         }
@@ -118,7 +119,7 @@ class SafeStmtPtr(
      */
     @Throws(SQLException::class)
     fun <T> safeRun(run: SafePtrFunction<T>): T {
-        synchronized(db) {
+        db.lock.withLock {
             this.ensureOpen()
             return run.run(db, ptr.toLong())
         }
@@ -132,7 +133,7 @@ class SafeStmtPtr(
      */
     @Throws(SQLException::class)
     fun safeRunConsume(run: SafePtrConsumer) {
-        synchronized(db) {
+        db.lock.withLock {
             this.ensureOpen()
             run.run(db, ptr.toLong())
         }

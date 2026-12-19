@@ -3,8 +3,7 @@ package org.example.sqlite.core
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.withLock
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * JDBC 형 온디맨드 커넥션 — `javax.sql.DataSource`/`java.sql.Connection` 의 형태에 맞춘 표면.
@@ -24,7 +23,8 @@ import kotlin.concurrent.withLock
  *
  * 동시성 모델: 커넥션마다 독립 WAL 커넥션이므로 **여러 커넥션이 동시에 읽고 쓸 수 있다** —
  * writer 간 직렬화는 WAL 자체의 write 락([JvmVfsLocks] = 진짜 JVM 락) + busy 재시도가 담당한다.
- * [getConnection] 의 워커 spawn 은 내부 락으로 직렬화된다 (§9 규율 — 사용자에게 노출 안 됨).
+ * 워커 spawn 은 런타임 하나의 spawn 락([JvmVfsRuntime.newWorker])으로 직렬화된다 (§9 규율 — 사용자에게 노출 안 됨).
+ * 런타임·단독 소유 락·임시 FS 의 수명은 [RuntimeHandle] 하나가 맡는다.
  */
 @OptIn(InternalRuntimeApi::class)
 class SqliteDataSource @JvmOverloads constructor(
@@ -33,36 +33,27 @@ class SqliteDataSource @JvmOverloads constructor(
     private val options: SqliteOptions = SqliteOptions(),
 ) : AutoCloseable {
 
-    internal val rt: JvmVfsRuntime
-    private val guestPath: String
-    private val ownerLock: DbOwnerLock
-    private val spawnLock = ReentrantLock()
+    private val handle: RuntimeHandle =
+        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0)
+    internal val rt: JvmVfsRuntime get() = handle.rt
     private val connections = ConcurrentHashMap.newKeySet<SqliteConnection>()
-    @Volatile private var closed = false
+    private val closed = AtomicBoolean(false)
 
     init {
-        when (val h = openRuntime(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0)) {
-            is RuntimeHandle -> {
-                rt = h.rt
-                guestPath = h.guestPath
-                ownerLock = h.ownerLock!!
-                rt.pageCache.enabled = options.jvmPageCache
-            }
-        }
+        rt.pageCache.enabled = options.jvmPageCache
     }
 
     /** 커넥션 생성 — 워커를 그때그때 spawn (open+WAL+warmup 완료 후 반환). */
     fun getConnection(): SqliteConnection {
-        check(!closed) { "DataSource closed" }
-        spawnLock.withLock {                       // §9: 동시 spawn 금지 — 내부에서 직렬화
-            val worker = SqliteWorker.spawn(rt, guestPath)
-            val con = SqliteConnection(this, worker)
-            options.cacheSizeKiB?.let { kib ->
-                runCatching { con.execute("PRAGMA cache_size=-$kib") }.onFailure { con.close(); throw it }
-            }
-            connections += con
-            return con
+        check(!closed.get()) { "DataSource closed" }
+        val con = SqliteConnection(this, rt.newWorker(handle.guestPath))
+        connections += con
+        // close() 와 경합했으면 방금 만든 커넥션은 close() 의 스냅샷에 빠졌을 수 있다 → 직접 닫는다.
+        if (closed.get()) { con.close(); error("DataSource closed") }
+        options.cacheSizeKiB?.let { kib ->
+            runCatching { con.execute("PRAGMA cache_size=-$kib") }.onFailure { con.close(); throw it }
         }
+        return con
     }
 
     /**
@@ -84,15 +75,13 @@ class SqliteDataSource @JvmOverloads constructor(
         connections -= c
     }
 
-    /** 열려 있는 커넥션을 전부 닫고 런타임을 내린 뒤 단독 소유 락을 해제한다. */
+    /** 열려 있는 커넥션을 전부 닫고 런타임을 내린다 (단독 소유 락·임시 FS 반납은 [RuntimeHandle.close]). 멱등. */
     override fun close() {
-        if (closed) return
-        closed = true
+        if (!closed.compareAndSet(false, true)) return
         try {
             connections.toList().forEach { it.close() }
-            rt.close()
         } finally {
-            ownerLock.close()   // 정리 실패 시에도 소유권은 반납 (잔류 락 방지)
+            handle.close()
         }
     }
 
@@ -104,10 +93,14 @@ class SqliteDataSource @JvmOverloads constructor(
         /** 이 런타임 위에 워커 포트 1개 spawn — 같은 핸들의 포트들은 런타임을 공유한다. */
         fun spawnPort(readOnly: Boolean, release: Runnable): WorkerDbPort
 
-        /** 런타임 종료 + 단독 소유 락 반납 + (`:memory:`) 임시 디렉터리 정리. */
+        /** 런타임 종료 + 단독 소유 락 반납 + 임시 저장소(디스크 `:memory:` 디렉터리 / JVM 힙 FS) 정리. 멱등. */
         fun close()
     }
 
+    /**
+     * 런타임 수명의 **유일한 주인** — [SqliteDataSource]·[SqliteWal]·JDBC 가 모두 이것 하나로 연다/닫는다.
+     * close 순서: 런타임(WASI·spawn 실행기) → 단독 소유 락 → 임시 저장소. 앞 단계가 실패해도 뒤는 반드시 돈다.
+     */
     internal class RuntimeHandle(
         internal val rt: JvmVfsRuntime,
         internal val guestPath: String,
@@ -116,12 +109,13 @@ class SqliteDataSource @JvmOverloads constructor(
         private val deleteTmpOnClose: Boolean,
         private val tmpFs: java.nio.file.FileSystem? = null,   // TempStore.JVM_HEAP 의 인메모리 FS
     ) : IRuntimeHandle {
-        private val spawnLock = ReentrantLock()
+        private val closed = AtomicBoolean(false)
 
         override fun spawnPort(readOnly: Boolean, release: Runnable): WorkerDbPort =
-            WorkerDbPort.spawn(rt, guestPath, spawnLock, readOnly, hostTmp, release)
+            WorkerDbPort.spawn(rt, guestPath, readOnly, hostTmp, release)
 
         override fun close() {
+            if (!closed.compareAndSet(false, true)) return
             try {
                 rt.close()
             } finally {
@@ -148,7 +142,14 @@ class SqliteDataSource @JvmOverloads constructor(
             fileName: String,
             tempStore: TempStore = TempStore.DISK,
             fixedHeapMiB: Int = 0,
-        ): IRuntimeHandle {
+        ): IRuntimeHandle = openRuntimeHandle(hostDir, fileName, tempStore, fixedHeapMiB)
+
+        internal fun openRuntimeHandle(
+            hostDir: Path,
+            fileName: String,
+            tempStore: TempStore = TempStore.DISK,
+            fixedHeapMiB: Int = 0,
+        ): RuntimeHandle {
             val ownerLock = DbOwnerLock.acquire(hostDir, fileName)
             var tmpFs: java.nio.file.FileSystem? = null
             try {
@@ -157,11 +158,16 @@ class SqliteDataSource @JvmOverloads constructor(
                     TempStore.JVM_HEAP -> heapTmpDir().also { tmpFs = it.fileSystem }
                 }
                 val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), fixedHeapMiB * 1024 * 1024)
-                val guestPath = "/db/$fileName"
-                val init = rt.openDb(guestPath)
-                rt.exec(init, "PRAGMA journal_mode=WAL")
-                rt.closeDb(init)
-                return RuntimeHandle(rt, guestPath, tmp, ownerLock, deleteTmpOnClose = false, tmpFs = tmpFs)
+                try {
+                    val guestPath = "/db/$fileName"
+                    val init = rt.openDb(guestPath)
+                    rt.exec(init, "PRAGMA journal_mode=WAL")
+                    rt.closeDb(init)
+                    return RuntimeHandle(rt, guestPath, tmp, ownerLock, deleteTmpOnClose = false, tmpFs = tmpFs)
+                } catch (t: Throwable) {
+                    runCatching { rt.close() }
+                    throw t
+                }
             } catch (t: Throwable) {
                 ownerLock.close()
                 tmpFs?.let { runCatching { it.close() } }
@@ -199,15 +205,15 @@ class SqliteDataSource @JvmOverloads constructor(
 }
 
 /**
- * 워커 1개(= 독립 WAL 커넥션)를 소유하는 JDBC 형 커넥션. 스레드 안전 — 여러 caller 가 제출하면
- * 워커 큐에서 순서대로 실행된다 (JDBC Connection 과 같은 "한 커넥션 = 한 실행 스트림" 시맨틱).
+ * 워커 1개(= 독립 WAL 커넥션)를 소유하는 JDBC 형 커넥션. 스레드 안전 — 여러 caller 가 동시에 부르면
+ * 워커의 per-child 락에서 하나씩 실행된다 (JDBC Connection 과 같은 "한 커넥션 = 한 실행 스트림" 시맨틱).
  */
 class SqliteConnection internal constructor(
     private val ds: SqliteDataSource,
     private val worker: SqliteWorker,
 ) : AutoCloseable {
 
-    @Volatile private var closed = false
+    private val closed = AtomicBoolean(false)
     private val statements = ConcurrentHashMap.newKeySet<SqlitePreparedStatement>()
 
     /**
@@ -222,7 +228,7 @@ class SqliteConnection internal constructor(
     /** ?-바인딩 prepared statement 생성 — stmt 는
      *  이 커넥션의 워커 소유 (LRU 캐시 밖, [SqlitePreparedStatement.close] 까지). */
     fun prepare(sql: String): SqlitePreparedStatement {
-        val (st, n) = submitTask("prepare:$sql") { s -> s.prepareUser(sql) }
+        val (st, n) = submitTask { s -> s.prepareUser(sql) }
         val ps = SqlitePreparedStatement(this, st, n, sql)
         statements += ps
         return ps
@@ -254,7 +260,7 @@ class SqliteConnection internal constructor(
      */
     fun query(sql: String, vararg params: Any?): List<SqliteRow> {
         val p = params.toList()
-        return submitTask(sql) { s -> s.queryRows(sql, p) }
+        return submitTask { s -> s.queryRows(sql, p) }
     }
 
     /**
@@ -263,7 +269,7 @@ class SqliteConnection internal constructor(
      */
     fun queryGc(sql: String, vararg params: Any?): List<SqliteRow> {
         val p = params.toList()
-        return submitTask(sql) { s -> s.queryRowsGc(sql, p) }
+        return submitTask { s -> s.queryRowsGc(sql, p) }
     }
 
     /**
@@ -273,7 +279,7 @@ class SqliteConnection internal constructor(
      */
     fun forEachRow(sql: String, vararg params: Any?, onRow: (SqliteRow) -> Boolean): Int {
         val p = params.toList()
-        return submitTask(sql) { s -> s.forEachRow(sql, p, onRow) }
+        return submitTask { s -> s.forEachRow(sql, p, onRow) }
     }
 
     /**
@@ -296,39 +302,29 @@ class SqliteConnection internal constructor(
 
     /** 이 커넥션에 등록한 함수 제거 (sqlite 가 xDestroy 로 레지스트리를 해제한다). */
     fun dropFunction(name: String, nArgs: Int) {
-        val rc = submitTask("drop:$name") { s ->
-            s.x.sqlite3CreateFunctionV2(s.db, s.sqlPtr(name), nArgs, SQLITE_UTF8, 0, 0, 0, 0, 0)
-        }
+        val rc = submitTask { s -> s.dropFunction(name, nArgs) }
         check(rc == 0) { "drop function rc=$rc: $name" }
     }
 
     private fun register(name: String, nArgs: Int, deterministic: Boolean, udf: LambdaUdf, window: Boolean) {
-        val flags = SQLITE_UTF8 or (if (deterministic) SQLITE_DETERMINISTIC else 0)
-        val rc = submitTask("fn:$name") { s ->
-            val p = ds.rt.cbPtrs
-            // user_data = 이 커넥션 child 의 브리지 핸들 → 호출 때 Udf 객체가 맵 없이 바로 온다 (§19).
-            // 등록이 실패하면 sqlite 가 xDestroy(user_data) 로 슬롯을 비운다 — 여기서 따로 해제하지 않는다.
-            val h = s.gc.fnPut(udf)
-            when {
-                udf.isScalar -> s.x.sqlite3CreateFunctionV2(
-                    s.db, s.sqlPtr(name), nArgs, flags, h, p.xFunc, 0, 0, p.xDestroy)
-                window -> s.x.sqlite3CreateWindowFunction(
-                    s.db, s.sqlPtr(name), nArgs, flags, h, p.xStep, p.xFinal, p.xValue, p.xInverse, p.xDestroy)
-                else -> s.x.sqlite3CreateFunctionV2(
-                    s.db, s.sqlPtr(name), nArgs, flags, h, 0, p.xStep, p.xFinal, p.xDestroy)
-            }
+        val flags = if (deterministic) FunctionFlags.UTF8 or FunctionFlags.DETERMINISTIC else FunctionFlags.UTF8
+        val kind = when {
+            udf.isScalar -> FunctionKind.SCALAR
+            window -> FunctionKind.WINDOW
+            else -> FunctionKind.AGGREGATE
         }
+        val rc = submitTask { s -> s.createFunction(name, nArgs, flags, udf, kind, ds.rt.cbPtrs) }
         check(rc == 0) { "create function rc=$rc: $name" }
     }
 
     private fun submit(sql: String, isQuery: Boolean, params: List<Any?>): SqlResult {
-        check(!closed) { "Connection closed" }
+        check(!closed.get()) { "Connection closed" }
         return worker.run(sql, isQuery, params)
     }
 
     /** [SqlitePreparedStatement] 용 클로저 실행 — caller 스레드에서 직접 (per-child 락 직렬화). */
-    internal fun <T> submitTask(label: String, fn: (SqliteWorker.Session) -> T): T {
-        check(!closed) { "Connection closed" }
+    internal fun <T> submitTask(fn: (SqliteWorker.Session) -> T): T {
+        check(!closed.get()) { "Connection closed" }
         return worker.run(fn)
     }
 
@@ -338,8 +334,7 @@ class SqliteConnection internal constructor(
 
     /** 워커 종료 — in-flight 호출은 per-child 락으로 자연 대기. 멱등. */
     override fun close() {
-        if (closed) return
-        closed = true
+        if (!closed.compareAndSet(false, true)) return
         // 열린 stmt 는 닫힘 표시만 — 실제 finalize 는 워커 종료(Session.close)가 일괄 수행
         statements.forEach { it.markClosed() }
         statements.clear()

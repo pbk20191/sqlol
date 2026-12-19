@@ -1,5 +1,7 @@
 package org.example.sqlite.core
 
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import run.endive.runtime.Memory
 import java.lang.ref.SoftReference
 import java.util.TreeMap
@@ -36,10 +38,11 @@ class JvmPageCache(
     private class Entry(val len: Int, val data: SoftReference<ByteArray>)
 
     private inner class CachedFile(val name: String) {
-        var gen = 0L                       // guarded by this
-        val map = TreeMap<Long, Entry>()   // guarded by this; key = offset
+        val lock = ReentrantLock()
+        var gen = 0L                       // guarded by lock
+        val map = TreeMap<Long, Entry>()   // guarded by lock; key = offset
 
-        fun read(mem: Memory, buf: Int, n: Int, off: Long): Long = synchronized(this) {
+        fun read(mem: Memory, buf: Int, n: Int, off: Long): Long = lock.withLock {
             val e = map[off]
             if (e != null && e.len == n) {
                 val d = e.data.get()
@@ -56,7 +59,7 @@ class JvmPageCache(
 
         fun fill(mem: Memory, buf: Int, n: Int, off: Long, token: Long) {
             val bytes = mem.readBytes(buf, n)               // 락 밖에서 복사
-            synchronized(this) {
+            lock.withLock {
                 if (token != gen) return                     // 읽는 사이 쓰기가 끼었다
                 if (map.put(off, Entry(n, SoftReference(bytes))) == null) size.incrementAndGet()
                 fills.incrementAndGet()
@@ -65,7 +68,7 @@ class JvmPageCache(
         }
 
         /** [off, off+n) 와 겹치는 엔트리 제거. 엔트리는 최대 [MAX_LEN] 이라 off-MAX_LEN 부터 보면 된다. */
-        fun write(off: Long, n: Int) = synchronized(this) {
+        fun write(off: Long, n: Int) = lock.withLock {
             gen++
             val it = map.subMap(off - MAX_LEN, true, off + n, false).entries.iterator()
             while (it.hasNext()) {
@@ -74,7 +77,7 @@ class JvmPageCache(
             }
         }
 
-        fun truncate(sz: Long) = synchronized(this) {
+        fun truncate(sz: Long) = lock.withLock {
             gen++
             val tail = map.tailMap(sz - MAX_LEN, true).entries.iterator()
             while (tail.hasNext()) {
@@ -83,7 +86,7 @@ class JvmPageCache(
             }
         }
 
-        fun clear() = synchronized(this) {
+        fun clear() = lock.withLock {
             gen++
             size.addAndGet(-map.size)
             invalidations.addAndGet(map.size.toLong())
@@ -92,7 +95,7 @@ class JvmPageCache(
 
         /** 하나 건너 하나 제거 (근사 — 정확한 LRU 보다 락 경합/메모리 오버헤드가 작고, 앞쪽 핫 페이지를
          *  몰아서 버리지 않는다). 제거는 무효화가 아니라 세대는 그대로. */
-        fun dropHalf() = synchronized(this) {
+        fun dropHalf() = lock.withLock {
             var odd = false
             val it = map.entries.iterator()
             while (it.hasNext()) { it.next(); if (odd) { it.remove(); size.decrementAndGet() }; odd = !odd }
@@ -113,7 +116,7 @@ class JvmPageCache(
     internal fun read(id: Int, mem: Memory, buf: Int, n: Int, off: Long): Long {
         if (n > MAX_LEN) return 0L.also { misses.incrementAndGet() }
         val f = files[id] ?: return 0L
-        if (!enabled) return f.synchronizedGen()
+        if (!enabled) return f.lockedGen()
         return f.read(mem, buf, n, off)
     }
 
@@ -134,12 +137,12 @@ class JvmPageCache(
 
     /** 실제로 살아 있는 캐시 바이트 (진단 — 전 엔트리를 훑는다). */
     fun liveBytes(): Long = files.values.sumOf { f ->
-        synchronized(f) { f.map.values.sumOf { (it.data.get()?.size ?: 0).toLong() } }
+        f.lock.withLock { f.map.values.sumOf { (it.data.get()?.size ?: 0).toLong() } }
     }
 
     private fun trim() = files.values.forEach { if (size.get() > maxEntries) it.dropHalf() }
 
-    private fun CachedFile.synchronizedGen(): Long = synchronized(this) { gen }
+    private fun CachedFile.lockedGen(): Long = lock.withLock { gen }
 
     companion object {
         /** 캐시할 최대 읽기 길이 (SQLite 최대 페이지 64KiB + WAL 프레임). 더 큰 읽기는 통과. */

@@ -181,6 +181,8 @@ clang --target=wasm32-wasi -O2 -mexec-model=reactor -o sqlite3.wasm sqlite3-full
 
 ## 4. 라이브러리 API (`src/main/kotlin/org/example/sqlite/`)
 
+> **기록용 (M2 시절 단일 인스턴스 API).** `SqliteDb`/`SqliteStmt`/`Native` 는 지금 없다 — 현재 구성은 §20.
+
 `java-library` 모듈. 실행 진입점(main) 없음 — 사용은 테스트/외부 코드에서.
 
 | 파일 | 역할 |
@@ -323,6 +325,8 @@ WASM(`wasm32-wasi-threads`) SQLite + Chicory + JVM 보조 커스텀 VFS 로 **�
 
 ## 6. 라이브러리 구성 (M3 WAL 런타임)
 
+> **기록용.** `conn_worker.c`·채널 워커·`SqliteWalPool` 은 §9.2 park-carrier 모델로 대체되어 없다 — 현재 구성은 §20.
+
 C 측 (`wasm-lib/`, threads 빌드 → `sqlite3-jvmvfs.wasm`):
 - `os_jvm.c` — 커스텀 VFS(기본 VFS 복사 + 락/shm 만 import). `install_jvm_vfs()` 로 등록.
 - `conn_worker.c` — pthread 워커: 채널 기반(`ch_*`) + 자율 벤치(`start_bench`).
@@ -336,6 +340,8 @@ JVM 측 (`src/main/kotlin/org/example/sqlite/`):
 - `SqliteWalPool.kt` — WAL 커넥션 풀 (M4).
 
 ## 7. WAL 커넥션 풀 (`SqliteWalPool`)
+
+> **기록용.** 지금의 고정 풀형은 `SqliteWal`(§9.1~§9.2), 온디맨드형은 `SqliteDataSource`. 아래 `synchronized(wasi)` 는 §20 에서 `ReentrantReadWriteLock`(`wasiLock`) 으로 바뀌었다.
 
 각 워커 = 파일+WAL 커넥션을 쥔 wasm pthread 스레드(채널 기반). JVM 은 풀에서 워커를 빌려 SQL 제출, 여러 스레드 동시 접근.
 ```kotlin
@@ -439,6 +445,8 @@ wasm 은 `--export-all` 이라 그 위조를 libc 에게 시킬 수 있다. (`Jv
   그대로(~25% 깨짐) → rwl(write 배타) 시맨틱 유지. 둘 다 적용하면 12/12.
 
 ### §9.1 본 구현 — `SqliteWal` + `JvmVfsRuntime.spawnPthread` (main, shipped)
+
+> 이 절의 워커 큐·STOP 센티널·워치독은 §9.2 에서 per-child 락 직접 실행으로 대체됐다. spawn 직렬화는 §20 의 런타임 spawn 락 하나.
 
 **[2026-06-11 — 다중 행/열 (= ResultSet): 코어스닝 materialize, JDBC 선행 조건 완결]**
 - 표면: `query(sql, vararg params): List<SqliteRow>` — SqliteConnection / SqliteWal(reader 풀) /
@@ -1085,19 +1093,22 @@ MemPage.aData). 페이지를 다른 슬롯으로 되살리면 PgHdr 를 무효�
 - 큰 함수: endive AOT 는 함수를 쪼개지 않는다. 너무 크면 인터프리터 폴백 또는 빌드 실패 — 이 레포는 `InterpreterFallback.FAIL` +
   인터프리트 집합 0 으로 `-O2` 빌드가 통과하므로 `sqlite3VdbeExec` 는 JVM 64KB 메서드 한계 안에 들어온다.
 
-### `LinearStrings` (core)
-- 페이지 배열을 `MethodHandles.privateLookupIn` 으로 직접 본다 (클래스패스에선 endive 가 이름 없는 모듈이라 허용; 막히면 공개 API 로 자동 폴백).
-  읽기는 한 페이지 안이면 `String(page, off, n, UTF_8)` (임시 배열 없음), NUL 탐색은 8바이트씩 SWAR, 쓰기는 `getBytes` + arraycopy 1회.
-  직접 읽기 전에 `mem.pages()`(volatile) 로 grow 와 happens-before.
+### C 문자열 경로 — `CStrings.kt` (core, §20 에서 `LinearStrings` 를 대체)
+- 처음엔 `LinearStrings` 가 `ByteArrayMemory` 의 페이지 배열을 리플렉션(`privateLookupIn`)으로 직접 읽었다. 내부 필드에 기대는 방식이라
+  §20 에서 걷어 내고, endive **공개 API 만 쓰는 `Memory` 확장 함수**로 바꿨다: `cstrlen`(8바이트 정렬 뒤 `readLong` SWAR 로 NUL 탐색),
+  `cstr`, `utf8`, `packedText(lenPtr)`, `bytesAt`, `putBytes(p, b, nulTerminate)`.
+- 검토하고 버린 대안: Kotlin `Memory by` 위임 래퍼 (모든 wasm load/store 에 간접 호출 1단 추가 — AOT 코드가 이 Memory 를 직접 부른다),
+  `(array i8)` GC 배열로 C 문자열 전달 (endive 가 원소당 long 8바이트로 들고, SQLite 는 어차피 선형 메모리 포인터가 필요).
 - 적용: Session(SQL 버퍼·바인딩·컬럼 이름·errmsg·결과 텍스트/BLOB), WorkerDbPort(JDBC columnText/Blob/errmsg), CallbackEnv(UDF 인자/결과),
   런타임 VFS·update hook 문자열.
 - helpers.c `jvm_column_text` / `jvm_value_text`: 텍스트 포인터와 길이를 export 1회로 (`(len << 32) | ptr`).
 - os_jvm.c: 메인 DB/WAL 은 열 때 `vfs.name_id` 로 파일명을 1회 intern → 락/shm 호출(WAL 읽기 트랜잭션마다 여러 번)이 이름 문자열 대신 id.
-- 측정 (`StringCodecBenchTest`, `-Dsqlol.bench=true`): readCString 16B 37→20ns, 100B 99→25ns, 1KiB 984→155ns;
-  readString 1.1~1.9배, 쓰기 1.2~2배. **끝단 쿼리 시간은 그대로**: `TextQueryBenchTest` (2만 행 × 텍스트 3열) 변경 전/후 모두
-  INSERT ~630ms, SELECT ~350ms — 행당 비용은 변환이 아니라 export 호출·VDBE 실행이 지배한다.
+- 측정 (`StringCodecBenchTest`, `-Dsqlol.bench=true`, endive 기본 대비): readCString 16B 39→33ns, 100B 100→41ns, 1KiB 753→266ns,
+  한글 60자 293→208ns; writeCString 1.2~2배. (리플렉션판은 1KiB 155ns 로 더 빨랐지만 내부 구조 의존을 없애는 쪽을 택했다.)
+  **끝단 쿼리 시간은 그대로**: `TextQueryBenchTest` (2만 행 × 텍스트 3열) INSERT ~630ms, SELECT ~350ms — 행당 비용은 변환이 아니라
+  export 호출·VDBE 실행이 지배한다.
 - 채택하지 않은 것: CharsetEncoder 로 페이지에 직접 인코딩(`CharBuffer.wrap(String)` 이 배열 기반이 아니라 `getBytes` 인트린식보다 느림),
-  `(array i8)` C 문자열 (endive 에서 원소당 8바이트), 페이지 반납/decommit (ByteArrayMemory 가 페이지 null 을 전제 — §17 고정 힙으로 대신).
+  페이지 반납/decommit (ByteArrayMemory 가 페이지 null 을 전제 — §17 고정 힙으로 대신).
 
 ### 스트리밍 싱크: ThreadLocal → wasm 컨텍스트 인자
 - WAT `$sink` = `(func (param externref) (param anyref) (result i32))`, `gc_stream(st, ctx externref)` 가 ctx 를 행마다 싱크 첫 인자로 돌려준다
@@ -1105,8 +1116,7 @@ MemPage.aData). 페이지를 다른 슬롯으로 되살리면 PgHdr 를 무효�
   ThreadLocal·전역 레지스트리 없음, 재진입도 호출마다 자기 컨텍스트. `collect` 의 내부 싱크는 ref.null 을 받는다.
 
 ### 남은 개선 후보
-- UDF 디스패치의 `envOf(instance)` 는 런타임 공유 `synchronizedMap(WeakHashMap)` 을 지난다 — child spawn 때 CallbackEnv 를 만들어 두거나,
-  user_data 를 브리지 externref 로 바꿔 WAT 트램펄린이 (env, udf) 를 직접 넘기게 하면 맵·락이 없어진다 (콜레이션은 sorter child 에서도 돌아 런타임 레지스트리 유지).
+- ~~UDF 디스패치의 런타임 공유 맵~~ → §19 에서 user_data 로 해결.
 - 큰 TEXT/BLOB 바인딩을 `SQLITE_STATIC` + 파라미터별 스크래치로 (SQLite 내부 복사 1회 절약, memsys5 단일 할당 한계 완화) — 수명 관리 필요, 측정 먼저.
 - memsys5 모드가 24 커넥션 스캔에서 ~1.5배 느림 (풀 64MiB 로 압박이 없어도 같음 → 압박이 아니라 할당 경로/뮤텍스 비용). 원인 분석 미착수.
 
@@ -1127,3 +1137,47 @@ MemPage.aData). 페이지를 다른 슬롯으로 되살리면 PgHdr 를 무효�
   엔트리가 풀리지 않던 누수.
 - 측정 (`UdfCallBenchTest`, `-Dsqlol.bench=true`): 스칼라 UDF 1회 ≈ 0.5µs (30만 행 재귀 CTE 7.0s 중 UDF 몫 0.16s) — 쿼리 시간은
   SQLite 실행이 지배. 테스트: `UdfUserDataTest` (슬롯 회수, 커넥션별 분리).
+
+
+## §20. 구조 정리 — 스레딩·수명·타입 (2026-12-19)
+
+### 락 지도 (모니터 0개)
+`synchronized`/`@Synchronized`/`wait`/`notify` 는 core·JDBC 모두에서 없앴다 — 전부 `java.util.concurrent` 락이나 아토믹.
+
+| 락 | 지키는 것 |
+|----|-----------|
+| `JvmVfsRuntime.mainLock` | main 인스턴스 export 호출 (단일 `__stack_pointer`): open/exec/close/malloc/free/interrupt/spawn·join |
+| `JvmVfsRuntime.spawnLock` | 워커 spawn 직렬화 (§9 경합 방지) — **유일한 spawn 경로 `newWorker`**. 예전엔 DataSource·RuntimeHandle·JDBC 전역 모니터 셋이 따로 있었다 |
+| `JvmVfsRuntime.wasiLock` (RW) | 공유 WASI fd table (§7) |
+| 워커 per-child 락 | 한 커넥션 = 한 실행 스트림 (§9.2) |
+| `JvmVfsLocks` / `ShmArena` | VFS 파일 락·wal-index |
+| `JvmPageCache.CachedFile.lock` | 파일별 캐시 맵·세대 |
+| `FileNameTable` 락 | VFS 이름 intern |
+| JDBC `DB.lock` | 예전 `synchronized(db)`·`@Synchronized`(DB/WorkerDB/SafeStmtPtr/CoreResultSet/JDBC3Statement) — 같은 객체라 하나로 |
+| JDBC `SQLiteConnection.connLock` | 예전 `synchronized(conn)` (문장 prepare+exec+생성 키, typeMap) |
+| JDBC `Function.lock`, `CoreDatabaseMetaData.metaLock` | 각자의 예전 `@Synchronized` |
+| JDBC `WorkerDbRuntimes.lock` | 파일별 런타임 표·refcount 만. spawn 은 락 밖 (서로 다른 파일은 동시에 열림), 마지막 release 의 close 는 락 안 (같은 파일 재오픈이 소유 락과 부딪히지 않게) |
+| `FastDateParser.caches` | `AtomicReferenceArray` CAS |
+
+close 플래그는 전부 `AtomicBoolean.compareAndSet` (SqliteWorker/WorkerDbPort/SqliteConnection/SqlitePreparedStatement/SqliteDataSource/SqliteWal/RuntimeHandle) — 두 번 닫혀도 정리는 한 번.
+
+### 수명: `RuntimeHandle` 이 유일한 주인
+- `SqliteDataSource`·`SqliteWal`·JDBC(`WorkerDbRuntimes`) 모두 `openRuntimeHandle` 로 열고 `RuntimeHandle.close()` 로 닫는다 —
+  런타임(WASI → spawn 실행기 종료) → 단독 소유 락 → 임시 저장소(디스크 `:memory:` 디렉터리 / `TempStore.JVM_HEAP` 의 Jimfs).
+- 고친 누수: DataSource·SqliteWal 경로가 Jimfs 를 닫지 않았고, spawn 실행기를 내리지 않았다. 열기 도중 실패하면 런타임도 닫는다.
+- sealed `IRuntimeHandle` 다운캐스트 없앰 (core 안은 `openRuntimeHandle` 이 구체 타입을 준다).
+
+### 함수 등록·호출 경로 하나
+- `SqliteWorker.Session.createFunction/dropFunction` 하나를 `SqliteConnection`(람다)·`WorkerDbPort`(JDBC) 가 같이 쓴다.
+- `JvmVfsRuntime.open()` 컴패니언 제거 (생성자로), `submitTask` 의 안 쓰던 label 인자 제거, 중복 query/retry 로직 정리 (`RetryPolicy`).
+- main export 가 전부 `mainLock` 아래로 (malloc/free/scalar 도). 임시 C 문자열은 `withCString` 이 해제 (예전엔 일부 누수).
+
+### 타입 있는 상수
+- `OpenFlags`(internal value class), `FunctionFlags`(value class, `or` 결합), `FunctionKind`(enum SCALAR/AGGREGATE/WINDOW),
+  `CarrayType`(enum), `RetryPolicy`(object). 공개 Java 표면(`createFunction(name, nArgs, deterministic, fn)` 등)은 그대로 —
+  value class 인자는 내부/코틀린 경로에만 쓴다.
+
+### endive `Store`
+- 런타임마다 `Store` 하나(`JvmVfsRuntime.store`)에 WASI·thread-spawn·VFS·페이지 캐시·GC 브리지 호스트 함수와 공유 메모리를 등록하고,
+  main 과 모든 child 가 그 `toImportValues()` 한 벌로 인스턴스화된다. child 마다 parent 의 `imports().functions()` 를 다시 모으던 코드 제거.
+- Store 는 import 레지스트리일 뿐 인스턴스 풀링·스레드 안전은 없다 (javap 확인). 커넥션별 메모리 같은 변형은 이 Store 를 복사해 메모리만 바꾸는 식으로 붙인다.

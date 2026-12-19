@@ -833,10 +833,8 @@ class FastDateParser(// defining fields
             "D+|E+|F+|G+|H+|K+|M+|S+|W+|X+|Z+|a+|d+|h+|k+|m+|s+|w+|y+|z+|''|'[^']++(''[^']*+)*+'|[^'A-Za-z]++"
         )
 
-        // OK because we are creating an array with no entries
-        @Suppress("UNCHECKED_CAST")
-        private val caches: Array<ConcurrentMap<Locale, Strategy>?> =
-            arrayOfNulls<ConcurrentMap<Locale, Strategy>>(Calendar.FIELD_COUNT)
+        /** 필드별 Strategy 캐시 — 처음 쓰일 때 CAS 로 하나만 만든다 (모니터 대신). */
+        private val caches = java.util.concurrent.atomic.AtomicReferenceArray<ConcurrentMap<Locale, Strategy>>(Calendar.FIELD_COUNT)
 
         /**
          * Get a cache of Strategies for a particular field
@@ -845,12 +843,9 @@ class FastDateParser(// defining fields
          * @return a cache of Locale to Strategy
          */
         private fun getCache(field: Int): ConcurrentMap<Locale, Strategy> {
-            synchronized(caches) {
-                if (caches[field] == null) {
-                    caches[field] = ConcurrentHashMap<Locale, Strategy>(3)
-                }
-                return caches[field]!!
-            }
+            caches.get(field)?.let { return it }
+            caches.compareAndSet(field, null, ConcurrentHashMap<Locale, Strategy>(3))
+            return caches.get(field)
         }
 
         private val ABBREVIATED_YEAR_STRATEGY: Strategy = object : NumberStrategy(Calendar.YEAR) {

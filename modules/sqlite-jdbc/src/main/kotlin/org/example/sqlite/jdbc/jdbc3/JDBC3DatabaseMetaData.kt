@@ -1,5 +1,6 @@
 package org.example.sqlite.jdbc.jdbc3
 
+import kotlin.concurrent.withLock
 import org.example.sqlite.jdbc.SQLiteConnection
 import org.example.sqlite.jdbc.core.CoreDatabaseMetaData
 import org.example.sqlite.jdbc.core.CoreStatement
@@ -1948,79 +1949,80 @@ abstract class JDBC3DatabaseMetaData protected constructor(conn: SQLiteConnectio
     /**
      * @see DatabaseMetaData.getTables
      */
-    @Synchronized
     @Throws(SQLException::class)
     override fun getTables(
         c: String?, s: String?, tblNamePattern: String?, types: Array<String>?
     ): ResultSet {
-        var tblNamePattern = tblNamePattern
-        checkOpen()
+        metaLock.withLock {
+            var tblNamePattern = tblNamePattern
+            checkOpen()
 
-        tblNamePattern =
-            if (tblNamePattern == null || "" == tblNamePattern)
-                "%"
-            else
-                escape(tblNamePattern)
+            tblNamePattern =
+                if (tblNamePattern == null || "" == tblNamePattern)
+                    "%"
+                else
+                    escape(tblNamePattern)
 
-        val sql = StringBuilder()
-        sql.append("SELECT").append("\n")
-        sql.append("  NULL AS TABLE_CAT,").append("\n")
-        sql.append("  NULL AS TABLE_SCHEM,").append("\n")
-        sql.append("  NAME AS TABLE_NAME,").append("\n")
-        sql.append("  TYPE AS TABLE_TYPE,").append("\n")
-        sql.append("  NULL AS REMARKS,").append("\n")
-        sql.append("  NULL AS TYPE_CAT,").append("\n")
-        sql.append("  NULL AS TYPE_SCHEM,").append("\n")
-        sql.append("  NULL AS TYPE_NAME,").append("\n")
-        sql.append("  NULL AS SELF_REFERENCING_COL_NAME,").append("\n")
-        sql.append("  NULL AS REF_GENERATION").append("\n")
-        sql.append("FROM").append("\n")
-        sql.append("  (").append("\n")
-        sql.append("    SELECT\n")
-        sql.append("      'sqlite_schema' AS NAME,\n")
-        sql.append("      'SYSTEM TABLE' AS TYPE")
-        sql.append("    UNION ALL").append("\n")
-        sql.append("    SELECT").append("\n")
-        sql.append("      NAME,").append("\n")
-        sql.append("      UPPER(TYPE) AS TYPE").append("\n")
-        sql.append("    FROM").append("\n")
-        sql.append("      sqlite_schema").append("\n")
-        sql.append("    WHERE").append("\n")
-        sql.append("      NAME NOT LIKE 'sqlite\\_%' ESCAPE '\\'").append("\n")
-        sql.append("      AND UPPER(TYPE) IN ('TABLE', 'VIEW')").append("\n")
-        sql.append("    UNION ALL").append("\n")
-        sql.append("    SELECT").append("\n")
-        sql.append("      NAME,").append("\n")
-        sql.append("      'GLOBAL TEMPORARY' AS TYPE").append("\n")
-        sql.append("    FROM").append("\n")
-        sql.append("      sqlite_temp_master").append("\n")
-        sql.append("    UNION ALL").append("\n")
-        sql.append("    SELECT").append("\n")
-        sql.append("      NAME,").append("\n")
-        sql.append("      'SYSTEM TABLE' AS TYPE").append("\n")
-        sql.append("    FROM").append("\n")
-        sql.append("      sqlite_schema").append("\n")
-        sql.append("    WHERE").append("\n")
-        sql.append("      NAME LIKE 'sqlite\\_%' ESCAPE '\\'").append("\n")
-        sql.append("  )").append("\n")
-        sql.append(" WHERE TABLE_NAME LIKE '")
-        sql.append(tblNamePattern)
-        sql.append("' ESCAPE '")
-        sql.append(getSearchStringEscape())
-        sql.append("'")
+            val sql = StringBuilder()
+            sql.append("SELECT").append("\n")
+            sql.append("  NULL AS TABLE_CAT,").append("\n")
+            sql.append("  NULL AS TABLE_SCHEM,").append("\n")
+            sql.append("  NAME AS TABLE_NAME,").append("\n")
+            sql.append("  TYPE AS TABLE_TYPE,").append("\n")
+            sql.append("  NULL AS REMARKS,").append("\n")
+            sql.append("  NULL AS TYPE_CAT,").append("\n")
+            sql.append("  NULL AS TYPE_SCHEM,").append("\n")
+            sql.append("  NULL AS TYPE_NAME,").append("\n")
+            sql.append("  NULL AS SELF_REFERENCING_COL_NAME,").append("\n")
+            sql.append("  NULL AS REF_GENERATION").append("\n")
+            sql.append("FROM").append("\n")
+            sql.append("  (").append("\n")
+            sql.append("    SELECT\n")
+            sql.append("      'sqlite_schema' AS NAME,\n")
+            sql.append("      'SYSTEM TABLE' AS TYPE")
+            sql.append("    UNION ALL").append("\n")
+            sql.append("    SELECT").append("\n")
+            sql.append("      NAME,").append("\n")
+            sql.append("      UPPER(TYPE) AS TYPE").append("\n")
+            sql.append("    FROM").append("\n")
+            sql.append("      sqlite_schema").append("\n")
+            sql.append("    WHERE").append("\n")
+            sql.append("      NAME NOT LIKE 'sqlite\\_%' ESCAPE '\\'").append("\n")
+            sql.append("      AND UPPER(TYPE) IN ('TABLE', 'VIEW')").append("\n")
+            sql.append("    UNION ALL").append("\n")
+            sql.append("    SELECT").append("\n")
+            sql.append("      NAME,").append("\n")
+            sql.append("      'GLOBAL TEMPORARY' AS TYPE").append("\n")
+            sql.append("    FROM").append("\n")
+            sql.append("      sqlite_temp_master").append("\n")
+            sql.append("    UNION ALL").append("\n")
+            sql.append("    SELECT").append("\n")
+            sql.append("      NAME,").append("\n")
+            sql.append("      'SYSTEM TABLE' AS TYPE").append("\n")
+            sql.append("    FROM").append("\n")
+            sql.append("      sqlite_schema").append("\n")
+            sql.append("    WHERE").append("\n")
+            sql.append("      NAME LIKE 'sqlite\\_%' ESCAPE '\\'").append("\n")
+            sql.append("  )").append("\n")
+            sql.append(" WHERE TABLE_NAME LIKE '")
+            sql.append(tblNamePattern)
+            sql.append("' ESCAPE '")
+            sql.append(getSearchStringEscape())
+            sql.append("'")
 
-        if (types != null && types.size != 0) {
-            sql.append(" AND TABLE_TYPE IN (")
-            sql.append(
-                Arrays.stream<String>(types)
-                    .map<String> { t: String? -> "'" + t!!.uppercase(Locale.getDefault()) + "'" }
-                    .collect(Collectors.joining(",")))
-            sql.append(")")
+            if (types != null && types.size != 0) {
+                sql.append(" AND TABLE_TYPE IN (")
+                sql.append(
+                    Arrays.stream<String>(types)
+                        .map<String> { t: String? -> "'" + t!!.uppercase(Locale.getDefault()) + "'" }
+                        .collect(Collectors.joining(",")))
+                sql.append(")")
+            }
+
+            sql.append(" ORDER BY TABLE_TYPE, TABLE_NAME;")
+
+            return (db.createStatement() as CoreStatement).executeQuery(sql.toString(), true)!!
         }
-
-        sql.append(" ORDER BY TABLE_TYPE, TABLE_NAME;")
-
-        return (db.createStatement() as CoreStatement).executeQuery(sql.toString(), true)!!
     }
 
     /**

@@ -3,6 +3,7 @@ package org.example.sqlite.core
 import run.endive.runtime.Memory
 import com.example.wasm.JvmVfsModule_ModuleExports
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -26,12 +27,18 @@ internal class SqliteWorker private constructor(
     /** 워커 소유 sqlite3* — [JvmVfsRuntime.interruptDb] 의 대상 (락 없이 접근 가능 — 실행 중 취소용). */
     val dbPtr: Int get() = session.db
 
+    /**
+     * per-child 직렬화 — child 의 `__stack_pointer` 는 하나라 동시 진입 금지. 재진입 가능해야 한다: UDF/훅 콜백이
+     * step 안에서 같은 커넥션으로 SQL 을 다시 실행할 수 있다.
+     */
     private val lock = ReentrantLock()
-    @Volatile private var closed = false
+    private val closed = AtomicBoolean(false)
+
+    val isClosed: Boolean get() = closed.get()
 
     /** [fn] 을 이 워커의 [Session] 에 대해 **이 스레드에서** 실행 (per-child 직렬화). */
     fun <T> run(fn: (Session) -> T): T = lock.withLock {
-        check(!closed) { "worker closed" }
+        check(!closed.get()) { "worker closed" }
         fn(session)
     }
 
@@ -48,8 +55,7 @@ internal class SqliteWorker private constructor(
             "워커 종료 대기 초과 — 실행 중 문장은 cancel(interruptDb)로 중단 가능; workerErrors=${rt.workerErrors}"
         }
         try {
-            if (closed) return
-            closed = true
+            if (!closed.compareAndSet(false, true)) return
             session.close()
             rt.closeChild(child)
         } finally {
@@ -61,22 +67,11 @@ internal class SqliteWorker private constructor(
         private const val SQL_BUF = 4096
         private const val STMT_CACHE = 64
 
-        /** BUSY(5)/PROTOCOL(15) 재시도 정책 — 총 ~1s (200 × 5ms) 소진 시 rc 보존 예외. */
-        private const val BUSY_MAX_RETRIES = 200
-        private const val BUSY_RETRY_SLEEP_MS = 5L
-
-        /** SQLITE_OPEN_READWRITE(2) or SQLITE_OPEN_CREATE(4) — sqlite3_open 과 동등한 기본. */
-        const val OPEN_DEFAULT = 6
-
-        /** SQLITE_OPEN_READONLY. */
-        const val OPEN_READONLY = 1
-
         /**
-         * 워커 1개 spawn + open/WAL/warmup — **전부 caller 스레드에서 동기로** (래치/워치독 불필요,
-         * 실패는 원인 예외 그대로 — rc 보존 [SqliteNativeException] 포함).
-         * 호출측은 **spawn 직렬화**를 보장할 것 (§9 — 동시 open/WAL/grow 초기화 경합 금지).
+         * 워커 1개 spawn + open/WAL/warmup — **전부 caller 스레드에서 동기로** (실패는 원인 예외 그대로 —
+         * rc 보존 [SqliteNativeException] 포함). 직렬화는 유일한 호출자 [JvmVfsRuntime.newWorker] 가 맡는다.
          */
-        fun spawn(rt: JvmVfsRuntime, guestPath: String, openFlags: Int = OPEN_DEFAULT): SqliteWorker {
+        internal fun spawn(rt: JvmVfsRuntime, guestPath: String, openFlags: OpenFlags): SqliteWorker {
             val child = rt.spawnPthread()
             try {
                 val s = Session(child.exports, rt.mem, guestPath, openFlags)
@@ -113,11 +108,8 @@ internal class SqliteWorker private constructor(
         val x: JvmVfsModule_ModuleExports,
         val mem: Memory,
         guestPath: String,
-        openFlags: Int = OPEN_DEFAULT,
+        openFlags: OpenFlags = OpenFlags.DEFAULT,
     ) {
-        /** String ↔ C 문자열 (endive 페이지 직접 접근, §18). */
-        val str = LinearStrings(mem)
-
         private val pp = x.malloc(4)        // stmt/db 포인터 out-슬롯
         private var buf = x.malloc(SQL_BUF) // sql cstr — 부족 시 2배 성장 (DBMetaData 류 5KB+ SQL)
         private var bufCap = SQL_BUF
@@ -126,7 +118,7 @@ internal class SqliteWorker private constructor(
         val db: Int
 
         init {
-            val rc = x.sqlite3OpenV2(sqlPtr(guestPath), pp, openFlags, 0)
+            val rc = x.sqlite3OpenV2(sqlPtr(guestPath), pp, openFlags.bits, 0)
             db = mem.readInt(pp)
             if (rc != 0) throw SqliteNativeException(rc, "sqlite3_open($guestPath) rc=$rc")
         }
@@ -139,7 +131,7 @@ internal class SqliteWorker private constructor(
                 bufCap = maxOf(b.size + 1, bufCap * 2)
                 buf = x.malloc(bufCap)
             }
-            str.write(buf, b, nulTerminate = true)
+            mem.putBytes(buf, b, nulTerminate = true)
             return buf
         }
 
@@ -199,12 +191,12 @@ internal class SqliteWorker private constructor(
             is String -> {
                 val b = v.toByteArray(Charsets.UTF_8)
                 val p = scratch(b.size)
-                str.write(p, b)
+                mem.putBytes(p, b)
                 x.sqlite3BindText(st, i, p, b.size, SQLITE_TRANSIENT)
             }
             is ByteArray -> {
                 val p = scratch(v.size)
-                str.write(p, v)
+                mem.putBytes(p, v)
                 x.sqlite3BindBlob(st, i, p, v.size, SQLITE_TRANSIENT)
             }
             else -> throw IllegalArgumentException("바인딩 불가 타입: ${v?.let { it::class.simpleName }} (인덱스 $i)")
@@ -225,13 +217,8 @@ internal class SqliteWorker private constructor(
          * 같은 SQL 의 비바인딩 재사용에 값이 새지 않게 한다.
          */
         fun query(sql: String, params: List<Any?> = emptyList()): SqlResult {
-            val st = stmts[sql] ?: run {
-                val prc = x.sqlite3PrepareV2(db, sqlPtr(sql), -1, pp, 0)
-                val fresh = mem.readInt(pp)
-                if (prc != SQLITE_OK || fresh == 0) return SqlResult(prc, 0L, errmsg(prc))
-                stmts[sql] = fresh
-                fresh
-            }
+            val st = prepareCached(sql)
+            if (st < 0) return SqlResult(-st, 0L, errmsg(-st))
             return try {
                 bindAll(st, params)
                 stepCapture(st)
@@ -243,7 +230,7 @@ internal class SqliteWorker private constructor(
 
         /** step 1회 + 첫 행 첫 컬럼 캡처 — [query]/[runUser] 공용 (행 없으면 0L/""). */
         private fun stepCapture(st: Int): SqlResult = when (val src = x.sqlite3Step(st)) {
-            SQLITE_ROW -> SqlResult(0, x.sqlite3ColumnInt64(st, 0), str.cstr(x.sqlite3ColumnText(st, 0)).orEmpty())
+            SQLITE_ROW -> SqlResult(0, x.sqlite3ColumnInt64(st, 0), mem.cstr(x.sqlite3ColumnText(st, 0)).orEmpty())
             SQLITE_DONE -> SqlResult(0, 0L, "")
             else -> SqlResult(src, 0L, errmsg(src))
         }
@@ -254,16 +241,16 @@ internal class SqliteWorker private constructor(
          * 프로그래밍 오류가 아니라 런타임 경합 고갈이므로 IllegalStateException 이 아니다).
          */
         private inline fun <T : Any> retryBusy(what: String, attempt: () -> T?): T {
-            repeat(BUSY_MAX_RETRIES) {
+            repeat(RetryPolicy.MAX_TRIES) {
                 attempt()?.let { return it }
-                Thread.sleep(BUSY_RETRY_SLEEP_MS)
+                Thread.sleep(RetryPolicy.SLEEP_MS)
             }
             throw SqliteNativeException(SQLITE_BUSY, "BUSY/PROTOCOL 지속: $what")
         }
 
         /** rc!=0 일 때 진단 메시지 (정상 경로 비용 0). */
         fun errmsg(rc: Int): String =
-            if (rc == 0) "" else runCatching { str.cstr(x.sqlite3Errmsg(db)).orEmpty() }.getOrDefault("?")
+            if (rc == 0) "" else runCatching { mem.cstr(x.sqlite3Errmsg(db)).orEmpty() }.getOrDefault("?")
 
         /**
          * 일시적 rc 는 재시도: BUSY(5) = 락 경합, PROTOCOL(15) = WAL 락 프로토콜 내부 재시도(~100회) 고갈 —
@@ -288,7 +275,7 @@ internal class SqliteWorker private constructor(
          */
         private fun decodeRows(st: Int): List<SqliteRow>? {
             val n = x.sqlite3ColumnCount(st)
-            val cols = List(n) { str.cstr(x.sqlite3ColumnName(st, it)).orEmpty() }
+            val cols = List(n) { mem.cstr(x.sqlite3ColumnName(st, it)).orEmpty() }
             val rows = ArrayList<SqliteRow>()
             while (true) {
                 when (val src = x.sqlite3Step(st)) {
@@ -297,8 +284,8 @@ internal class SqliteWorker private constructor(
                             TYPE_INTEGER -> x.sqlite3ColumnInt64(st, i)
                             TYPE_FLOAT -> x.sqlite3ColumnDouble(st, i)
                             // column_bytes 는 column_text/blob **뒤에** 호출 (sqlite 규약 — 변환 후 길이)
-                            TYPE_TEXT -> str.packed(x.jvmColumnText(st, i)).orEmpty()
-                            TYPE_BLOB -> str.bytes(x.sqlite3ColumnBlob(st, i), x.sqlite3ColumnBytes(st, i))
+                            TYPE_TEXT -> mem.packedText(x.jvmColumnText(st, i)).orEmpty()
+                            TYPE_BLOB -> mem.bytesAt(x.sqlite3ColumnBlob(st, i), x.sqlite3ColumnBytes(st, i))
                             else -> null   // TYPE_NULL
                         }
                     })
@@ -312,14 +299,27 @@ internal class SqliteWorker private constructor(
         /** 이 child 위의 WasmGC 브리지 (지연 생성) — [queryRowsGc]/[forEachRow] 용. */
         val gc: GcBridge by lazy { GcBridge(x) }
 
-        private fun cachedStmt(sql: String): Int? {
+        /**
+         * LRU 캐시 stmt — 캐시에 없으면 prepare 해서 넣는다. 성공이면 stmt(> 0), 실패면 **음수 rc**
+         * (빈 SQL 처럼 stmt 가 0 인 성공도 -SQLITE_OK 가 아니라 -1(SQLITE_ERROR)로 본다).
+         */
+        private fun prepareCached(sql: String): Int {
             stmts[sql]?.let { return it }
             val prc = x.sqlite3PrepareV2(db, sqlPtr(sql), -1, pp, 0)
             val fresh = mem.readInt(pp)
-            if (prc == SQLITE_BUSY || prc == SQLITE_PROTOCOL) return null
-            check(prc == SQLITE_OK && fresh != 0) { "prepare rc=$prc (${errmsg(prc)}): $sql" }
+            if (prc != SQLITE_OK) return -prc
+            if (fresh == 0) return -1
             stmts[sql] = fresh
             return fresh
+        }
+
+        /** [prepareCached] 의 예외 버전 — BUSY/PROTOCOL 은 null (호출측 [retryBusy] 가 재시도). */
+        private fun cachedStmt(sql: String): Int? {
+            val st = prepareCached(sql)
+            if (st > 0) return st
+            val prc = -st
+            if (prc == SQLITE_BUSY || prc == SQLITE_PROTOCOL) return null
+            error("prepare rc=$prc (${errmsg(prc)}): $sql")
         }
 
         /**
@@ -364,18 +364,11 @@ internal class SqliteWorker private constructor(
         }
 
         private fun columnNames(st: Int): List<String> =
-            List(x.sqlite3ColumnCount(st)) { str.cstr(x.sqlite3ColumnName(st, it)).orEmpty() }
+            List(x.sqlite3ColumnCount(st)) { mem.cstr(x.sqlite3ColumnName(st, it)).orEmpty() }
 
         /** 다중 행/열 SELECT — LRU 캐시 stmt + 바인딩 + 전 행 materialize. 오류는 예외 (rc 채널 없음). */
         fun queryRows(sql: String, params: List<Any?> = emptyList()): List<SqliteRow> = retryBusy(sql) {
-            val st = stmts[sql] ?: run {
-                val prc = x.sqlite3PrepareV2(db, sqlPtr(sql), -1, pp, 0)
-                val fresh = mem.readInt(pp)
-                if (prc == SQLITE_BUSY || prc == SQLITE_PROTOCOL) return@retryBusy null
-                check(prc == SQLITE_OK && fresh != 0) { "prepare rc=$prc (${errmsg(prc)}): $sql" }
-                stmts[sql] = fresh
-                fresh
-            }
+            val st = cachedStmt(sql) ?: return@retryBusy null
             try {
                 bindAll(st, params)
                 decodeRows(st)
@@ -397,6 +390,26 @@ internal class SqliteWorker private constructor(
                 }
             }
         }
+
+        /**
+         * SQL 함수 등록 — [SqliteConnection] 람다 함수와 JDBC `Function` 이 같이 쓰는 단 한 벌 (§19/§20).
+         * [udf] 는 이 child 의 WasmGC 브리지 테이블에 들어가고 그 핸들이 user_data 가 된다. 슬롯은 sqlite 가 xDestroy 로
+         * 비운다 (교체·[dropFunction]·close·등록 실패 — 실패 때도 xDestroy 가 불리므로 여기서 따로 해제하지 않는다).
+         */
+        fun createFunction(name: String, nArgs: Int, flags: FunctionFlags, udf: JvmCallbacks.Udf, kind: FunctionKind, p: JvmVfsRuntime.CallbackPtrs): Int {
+            val h = gc.fnPut(udf)
+            val f = flags.bits
+            return when (kind) {
+                FunctionKind.SCALAR -> x.sqlite3CreateFunctionV2(db, sqlPtr(name), nArgs, f, h, p.xFunc, 0, 0, p.xDestroy)
+                FunctionKind.AGGREGATE -> x.sqlite3CreateFunctionV2(db, sqlPtr(name), nArgs, f, h, 0, p.xStep, p.xFinal, p.xDestroy)
+                FunctionKind.WINDOW -> x.sqlite3CreateWindowFunction(
+                    db, sqlPtr(name), nArgs, f, h, p.xStep, p.xFinal, p.xValue, p.xInverse, p.xDestroy)
+            }
+        }
+
+        /** 같은 이름·인자 수를 NULL 로 재등록 → sqlite 가 이전 등록의 xDestroy 호출 → 브리지 슬롯 해제. */
+        fun dropFunction(name: String, nArgs: Int, flags: FunctionFlags = FunctionFlags.UTF8): Int =
+            x.sqlite3CreateFunctionV2(db, sqlPtr(name), nArgs, flags.bits, 0, 0, 0, 0, 0)
 
         /** 사용자 stmt prepare (캐시 밖, registry 등록). @return (stmt, ?-파라미터 개수) */
         fun prepareUser(sql: String): Pair<Int, Int> {

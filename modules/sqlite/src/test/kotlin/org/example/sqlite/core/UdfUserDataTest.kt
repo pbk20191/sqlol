@@ -12,7 +12,7 @@ import java.util.concurrent.TimeUnit
  */
 class UdfUserDataTest {
 
-    private fun liveFns(con: SqliteConnection): Int = con.submitTask("liveFns") { it.gc.liveFunctions() }
+    private fun liveFns(con: SqliteConnection): Int = con.submitTask { it.gc.liveFunctions() }
 
     @Test
     fun `등록·교체·삭제 - 브리지 슬롯이 xDestroy 로 정확히 회수된다`() {

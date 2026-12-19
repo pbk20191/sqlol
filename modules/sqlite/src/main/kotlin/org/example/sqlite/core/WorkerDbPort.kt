@@ -3,8 +3,7 @@ package org.example.sqlite.core
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
-import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.withLock
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * xerial(sqlite4j) `DB` 절단면용 **공개 포트** — JDBC 어댑터(modules/sqlite-jdbc 의 `WorkerDB`)가
@@ -12,7 +11,7 @@ import kotlin.concurrent.withLock
  *
  * 의도적으로 **연산 단위가 잘다** (step 1회/column 1개 = 태스크 1건): JDBC 는 한 커넥션에 열린
  * ResultSet 여러 개가 교차로 step 할 수 있어, 코어스닝은 여기가 아니라 상위(ResultSet) 최적화로
- * 들어가야 한다. 큐가 연산을 직렬화하므로 JDBC 쪽 동시 호출도 안전하다.
+ * 들어가야 한다. 워커의 per-child 락이 연산을 직렬화하므로 JDBC 쪽 동시 호출도 안전하다.
  *
  * 런타임 공유: 같은 파일은 [WorkerDbRuntimes] 가 런타임 1개를 refcount 로 공유 (DbOwnerLock 의
  * "파일당 런타임 1개" 불변식과 양립). `:memory:` 는 글로벌 런타임 1개 위에 워커별 사유 DB
@@ -26,35 +25,18 @@ class WorkerDbPort private constructor(
     private val release: Runnable,
 ) : AutoCloseable {
 
-    @Volatile private var closed = false
+    private val closed = AtomicBoolean(false)
 
     companion object {
-        /** PROTOCOL(15) 흡수 재시도 정책 — 총 ~1s (200 × 5ms). */
-        private const val PROTOCOL_MAX_RETRIES = 200
-        private const val PROTOCOL_RETRY_SLEEP_MS = 5L
-
-        /** sqlite3_carray_bind 의 mFlags (SQLITE_CARRAY_*). */
-        private const val CARRAY_INT64 = 1
-        private const val CARRAY_DOUBLE = 2
-        private const val CARRAY_TEXT = 3
-
-        internal fun spawn(
-            rt: JvmVfsRuntime,
-            guestPath: String,
-            spawnLock: ReentrantLock,
-            readOnly: Boolean,
-            hostTmp: Path,
-            release: Runnable,
-        ): WorkerDbPort {
-            val flags = if (readOnly) SqliteWorker.OPEN_READONLY else SqliteWorker.OPEN_DEFAULT
-            val worker = spawnLock.withLock { SqliteWorker.spawn(rt, guestPath, flags) }   // §9 직렬화
+        internal fun spawn(rt: JvmVfsRuntime, guestPath: String, readOnly: Boolean, hostTmp: Path, release: Runnable): WorkerDbPort {
+            val worker = rt.newWorker(guestPath, if (readOnly) OpenFlags.READONLY else OpenFlags.DEFAULT)
             return WorkerDbPort(rt, worker, hostTmp, release)
         }
     }
 
     /** caller 스레드 직접 실행 (per-child 락 직렬화 — §9.2). */
     private fun <T> submit(fn: (SqliteWorker.Session) -> T): T {
-        check(!closed) { "port closed" }
+        check(!closed.get()) { "port closed" }
         return worker.run(fn)
     }
 
@@ -70,9 +52,9 @@ class WorkerDbPort private constructor(
     }
 
     /** 마지막 오류 메시지 (sqlite3_errmsg). */
-    fun errmsg(): String = submit { s -> s.str.cstr(s.x.sqlite3Errmsg(s.db)).orEmpty() }
+    fun errmsg(): String = submit { s -> s.mem.cstr(s.x.sqlite3Errmsg(s.db)).orEmpty() }
 
-    /** 실행 중 문장 즉시 중단 — 워커 큐를 **거치지 않고** main 인스턴스 경유 (블록된 워커도 풀림). */
+    /** 실행 중 문장 즉시 중단 — 워커의 per-child 락을 **거치지 않고** main 인스턴스 경유 (실행 중인 step 도 풀림). */
     fun interrupt() {
         rt.interruptDb(worker.dbPtr)
     }
@@ -83,7 +65,7 @@ class WorkerDbPort private constructor(
 
     fun totalChanges(): Long = submit { s -> s.x.sqlite3TotalChanges64(s.db) }
 
-    fun libversion(): String = submit { s -> s.str.cstr(s.x.sqlite3Libversion()).orEmpty() }
+    fun libversion(): String = submit { s -> s.mem.cstr(s.x.sqlite3Libversion()).orEmpty() }
 
     fun limit(id: Int, value: Int): Int = submit { s -> s.x.sqlite3Limit(s.db, id, value) }
 
@@ -102,7 +84,7 @@ class WorkerDbPort private constructor(
      * 재시도 소진 시에도 15 를 새지 않고 BUSY 로 반환 — xerial 이 아는 "경합 지속" 코드.
      */
     fun step(st: Int): Int {
-        repeat(PROTOCOL_MAX_RETRIES) {
+        repeat(RetryPolicy.MAX_TRIES) {
             val rc = submit { s ->
                 when (val rc = s.x.sqlite3Step(st)) {
                     SQLITE_ROW, SQLITE_DONE, SQLITE_BUSY, SQLITE_PROTOCOL -> rc
@@ -110,7 +92,7 @@ class WorkerDbPort private constructor(
                 }
             }
             if (rc != SQLITE_PROTOCOL) return rc
-            Thread.sleep(PROTOCOL_RETRY_SLEEP_MS)
+            Thread.sleep(RetryPolicy.SLEEP_MS)
         }
         return SQLITE_BUSY
     }
@@ -138,7 +120,7 @@ class WorkerDbPort private constructor(
 
     /** NULL 값이면 null (xerial NativeDB 시맨틱). 길이는 column_text **후** column_bytes (sqlite 규약). */
     fun columnText(st: Int, col: Int): String? = submit { s ->
-        s.str.packed(s.x.jvmColumnText(st, col))   // text+bytes 를 export 1회로 (helpers.c, §18)
+        s.mem.packedText(s.x.jvmColumnText(st, col))   // text+bytes 를 export 1회로 (helpers.c, §18)
     }
 
     fun columnBlob(st: Int, col: Int): ByteArray? = submit { s ->
@@ -146,7 +128,7 @@ class WorkerDbPort private constructor(
         // 빈 blob 은 ptr 0 + type BLOB — null(=NULL 값)과 구분
         if (p == 0) {
             if (s.x.sqlite3ColumnType(st, col) == TYPE_NULL) null else ByteArray(0)
-        } else s.str.bytes(p, s.x.sqlite3ColumnBytes(st, col))
+        } else s.mem.bytesAt(p, s.x.sqlite3ColumnBytes(st, col))
     }
 
     fun columnLong(st: Int, col: Int): Long = submit { s -> s.x.sqlite3ColumnInt64(st, col) }
@@ -186,7 +168,7 @@ class WorkerDbPort private constructor(
             .order(java.nio.ByteOrder.LITTLE_ENDIAN)
             .apply { asLongBuffer().put(values) }.array()
         withGuestBuf(s, bytes) { buf ->
-            s.x.sqlite3CarrayBind(st, pos, buf, values.size, CARRAY_INT64, SQLITE_TRANSIENT)
+            s.x.sqlite3CarrayBind(st, pos, buf, values.size, CarrayType.INT64.code, SQLITE_TRANSIENT)
         }
     }
 
@@ -195,7 +177,7 @@ class WorkerDbPort private constructor(
             .order(java.nio.ByteOrder.LITTLE_ENDIAN)
             .apply { asDoubleBuffer().put(values) }.array()
         withGuestBuf(s, bytes) { buf ->
-            s.x.sqlite3CarrayBind(st, pos, buf, values.size, CARRAY_DOUBLE, SQLITE_TRANSIENT)
+            s.x.sqlite3CarrayBind(st, pos, buf, values.size, CarrayType.DOUBLE.code, SQLITE_TRANSIENT)
         }
     }
 
@@ -228,7 +210,7 @@ class WorkerDbPort private constructor(
                 strOff += e.size + 1
             }
             if (values.isNotEmpty()) s.mem.write(buf, ptrs.array())
-            s.x.sqlite3CarrayBind(st, pos, buf, values.size, CARRAY_TEXT, SQLITE_TRANSIENT)
+            s.x.sqlite3CarrayBind(st, pos, buf, values.size, CarrayType.TEXT.code, SQLITE_TRANSIENT)
         } finally {
             s.x.free(buf)
         }
@@ -252,32 +234,16 @@ class WorkerDbPort private constructor(
     /** 콜백 레지스트리 — WorkerDB 가 어댑터를 등록하고 키를 user_data 로 넘긴다. */
     val callbacks: JvmCallbacks get() = rt.callbacks
 
-    object FnKind { const val SCALAR = 0; const val AGGREGATE = 1; const val WINDOW = 2 }
-
     /**
-     * create_function_v2/window — [udf] 는 이 커넥션 child 의 WasmGC 브리지 테이블에 들어가고 그 핸들이 user_data 가
-     * 된다 (§19, 런타임 레지스트리·키 없음). eTextRep 에 DETERMINISTIC 등 플래그 포함.
-     * 슬롯은 sqlite 가 xDestroy 로 비운다 (교체·[destroyFunction]·close·등록 실패 모두).
+     * SQL 함수 등록 — [udf] 는 이 커넥션 child 의 WasmGC 브리지 테이블에 들어가고 그 핸들이 user_data 가 된다 (§19).
+     * [flags] 에 eTextRep 와 DETERMINISTIC 등. 슬롯은 sqlite 가 xDestroy 로 비운다 (교체·[destroyFunction]·close·등록 실패).
      */
-    fun createFunction(name: String, nArgs: Int, eTextRep: Int, udf: JvmCallbacks.Udf, kind: Int): Int =
-        submit { s ->
-            val p = rt.cbPtrs
-            val key = s.gc.fnPut(udf)
-            when (kind) {
-                FnKind.SCALAR -> s.x.sqlite3CreateFunctionV2(
-                    s.db, s.sqlPtr(name), nArgs, eTextRep, key, p.xFunc, 0, 0, p.xDestroy)
-                FnKind.AGGREGATE -> s.x.sqlite3CreateWindowFunction(
-                    s.db, s.sqlPtr(name), nArgs, eTextRep, key, p.xStep, p.xFinal, 0, 0, p.xDestroy)
-                else -> s.x.sqlite3CreateWindowFunction(
-                    s.db, s.sqlPtr(name), nArgs, eTextRep, key, p.xStep, p.xFinal, p.xValue, p.xInverse, p.xDestroy)
-            }
-        }
+    fun createFunction(name: String, nArgs: Int, flags: FunctionFlags, udf: JvmCallbacks.Udf, kind: FunctionKind): Int =
+        submit { s -> s.createFunction(name, nArgs, flags, udf, kind, rt.cbPtrs) }
 
-    /** 같은 이름을 NULL 로 재등록 → sqlite 가 xDestroy(user_data) 호출 → 브리지 슬롯 해제. */
-    fun destroyFunction(name: String, nArgs: Int, eTextRep: Int): Int =
-        submit { s ->
-            s.x.sqlite3CreateFunctionV2(s.db, s.sqlPtr(name), nArgs, eTextRep, 0, 0, 0, 0, 0)
-        }
+    /** 같은 이름·인자 수를 NULL 로 재등록 → sqlite 가 xDestroy(user_data) 호출 → 브리지 슬롯 해제. */
+    fun destroyFunction(name: String, nArgs: Int, flags: FunctionFlags): Int =
+        submit { s -> s.dropFunction(name, nArgs, flags) }
 
     fun createCollation(name: String, eTextRep: Int, key: Int): Int =
         submit { s ->
@@ -318,7 +284,7 @@ class WorkerDbPort private constructor(
     // ---- backup / restore / serialize (직접 API — 콜백 불필요) ----
     // 파일 중계: 게스트는 런타임 preopen 밖을 못 보므로, guest "/tmp"(=[hostTmp])에 쓰고 호스트가
     // 최종 목적지로 복사한다 (sqlite4j 가 ZeroFs↔호스트로 하던 것과 동형). 주의: 한 태스크라
-    // 30s watchdog 안에 끝나야 함 — 대형 DB 백업은 추후 분할 step 으로.
+    // 백업은 한 번의 워커 호출 안에서 끝까지 돈다 (pagesPerStep 단위 step + sleep) — 그동안 이 커넥션은 다른 호출을 받지 않는다.
 
     /** backup/restore 진행 관찰자 (xerial ProgressObserver 대응 — Java SAM 호환). */
     fun interface BackupObserver {
@@ -385,10 +351,9 @@ class WorkerDbPort private constructor(
         val pp = s.x.malloc(8)
         val mainPtr = s.x.malloc(8)   // "main\0" — sqlPtr 버퍼는 schemaName 이 점유
         try {
-            s.mem.write(mainPtr, "main".toByteArray())
-            s.mem.writeByte(mainPtr + 4, 0)
-            val openFlags = if (toDest) SqliteWorker.OPEN_DEFAULT else SqliteWorker.OPEN_READONLY
-            var rc = s.x.sqlite3OpenV2(s.sqlPtr(guestPath), pp, openFlags, 0)
+            s.mem.putBytes(mainPtr, "main".toByteArray(), nulTerminate = true)
+            val openFlags = if (toDest) OpenFlags.DEFAULT else OpenFlags.READONLY
+            var rc = s.x.sqlite3OpenV2(s.sqlPtr(guestPath), pp, openFlags.bits, 0)
             val fileDb = s.mem.readInt(pp)
             if (rc != 0) {
                 s.x.sqlite3CloseV2(fileDb)
@@ -469,12 +434,11 @@ class WorkerDbPort private constructor(
     }
 
     private fun cstrOrNull(s: SqliteWorker.Session, p: Int): String? =
-        if (p == 0) null else s.str.cstr(p)
+        s.mem.cstr(p)
 
     /** 워커 종료(in-flight 는 락 대기) 후 런타임 ref 반납. 멱등. */
     override fun close() {
-        if (closed) return
-        closed = true
+        if (!closed.compareAndSet(false, true)) return   // release 는 정확히 한 번
         try {
             worker.stop()
         } finally {

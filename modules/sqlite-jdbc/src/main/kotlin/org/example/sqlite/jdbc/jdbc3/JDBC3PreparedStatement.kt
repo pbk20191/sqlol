@@ -1,5 +1,6 @@
 package org.example.sqlite.jdbc.jdbc3
 
+import kotlin.concurrent.withLock
 import org.example.sqlite.jdbc.SQLiteArray
 import org.example.sqlite.jdbc.SQLiteConnection
 import org.example.sqlite.jdbc.core.CorePreparedStatement
@@ -45,7 +46,7 @@ abstract class JDBC3PreparedStatement protected constructor(conn: SQLiteConnecti
         return this.withConnectionTimeout {
             var success = false
             try {
-                synchronized(conn) {
+                conn.connLock.withLock {
                     resultsWaiting =
                         conn.database.execute(this@JDBC3PreparedStatement, batch)
                     updateGeneratedKeys()
@@ -131,7 +132,7 @@ abstract class JDBC3PreparedStatement protected constructor(conn: SQLiteConnecti
         }
 
         return this.withConnectionTimeout {
-            synchronized(conn) {
+            conn.connLock.withLock {
                 val rc: Long =
                     conn.database
                         .executeUpdate(this@JDBC3PreparedStatement, batch)

@@ -3,6 +3,7 @@ package org.example.sqlite.core
 import java.nio.file.Path
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 다중 커넥션 WAL — **고정 풀형** single-writer + bounded-reader. (온디맨드 커넥션은 [SqliteDataSource])
@@ -12,13 +13,12 @@ import java.util.concurrent.TimeUnit
  *  - **writer 워커 1**: per-child 락이 곧 writer 직렬화 (WAL 의 "동시 writer 1명").
  *  - **reader 워커 N + 풀(LinkedBlockingQueue)**: caller 가 유휴 reader 를 빌려 직접 실행 후 반납 —
  *    워크스틸링 동치. **read 는 write 와 겹쳐도 안전** (WAL 스냅샷 읽기, §9.1).
- *  - 견고화 규율: 파일 선-생성 / 순차 spawn (§9) / BUSY·PROTOCOL 재시도 (Session 코어).
+ *  - 견고화 규율: 파일 선-생성 / 런타임 spawn 락으로 순차 spawn (§9) / BUSY·PROTOCOL 재시도 ([RetryPolicy]).
  *
  * 전제: JEP 491(JDK 24+) JVM — caller 가 가상 스레드여도 락/park 에서 pinning 없음.
  */
 class SqliteWal private constructor(
-    internal val rt: JvmVfsRuntime,
-    private val ownerLock: DbOwnerLock,
+    private val handle: SqliteDataSource.RuntimeHandle,
     private val writer: SqliteWorker,
     private val readers: List<SqliteWorker>,
     private val readerPool: LinkedBlockingQueue<SqliteWorker>,
@@ -62,14 +62,17 @@ class SqliteWal private constructor(
         return borrowReader { w -> w.run { s -> s.queryRows(sql, p) } }
     }
 
+    internal val rt: JvmVfsRuntime get() = handle.rt
+    private val closed = AtomicBoolean(false)
+
+    /** 워커 종료(in-flight 호출은 per-child 락으로 자연 대기) → 런타임·소유 락·임시 저장소 반납. 멱등. */
     override fun close() {
+        if (!closed.compareAndSet(false, true)) return
         try {
-            // 풀에서 전부 회수(= in-flight 반납 대기) 후 종료 — STOP 센티널 불필요
             writer.stop()
             readers.forEach { it.stop() }
-            rt.close()
         } finally {
-            ownerLock.close()   // 정리 실패 시에도 소유권은 반납 (잔류 락 방지)
+            handle.close()   // 정리 실패 시에도 소유권은 반납 (잔류 락 방지)
         }
     }
 
@@ -78,18 +81,19 @@ class SqliteWal private constructor(
          * [hostDir]/[fileName] 파일 DB 를 writer 1 + reader [readers] 워커로 연다.
          * 스키마(CREATE TABLE 등)는 생성 후 [exec] 로 만든다.
          */
-        @OptIn(InternalRuntimeApi::class)
         fun open(hostDir: Path, fileName: String, readers: Int = 3): SqliteWal {
-            when (val h = SqliteDataSource.openRuntime(hostDir, fileName)) {
-                is SqliteDataSource.RuntimeHandle -> {
-                    // 순차 spawn (§9: 동시 open/WAL/memory.grow 는 공유메모리 경합 → 하나씩)
-                    val writer = SqliteWorker.spawn(h.rt, h.guestPath)
-                    val readerWorkers = (1..readers).map { SqliteWorker.spawn(h.rt, h.guestPath) }
-                    val pool = LinkedBlockingQueue<SqliteWorker>(readerWorkers)
-                    return SqliteWal(h.rt, h.ownerLock!!, writer, readerWorkers, pool)
-                }
-
+            val h = SqliteDataSource.openRuntimeHandle(hostDir, fileName)
+            val spawned = ArrayList<SqliteWorker>(readers + 1)
+            try {
+                // newWorker 가 런타임의 spawn 락으로 하나씩 만든다 (§9: 동시 open/WAL/memory.grow 경합 방지)
+                repeat(readers + 1) { spawned += h.rt.newWorker(h.guestPath) }
+            } catch (t: Throwable) {
+                spawned.forEach { runCatching { it.stop() } }
+                h.close()
+                throw t
             }
+            val readerWorkers = spawned.drop(1)
+            return SqliteWal(h, spawned[0], readerWorkers, LinkedBlockingQueue(readerWorkers))
         }
     }
 }

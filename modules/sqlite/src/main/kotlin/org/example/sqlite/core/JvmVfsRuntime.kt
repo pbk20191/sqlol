@@ -5,6 +5,7 @@ import run.endive.runtime.ByteArrayMemory
 import run.endive.runtime.HostFunction
 import run.endive.runtime.ImportMemory
 import run.endive.runtime.ImportValues
+import run.endive.runtime.Store
 import run.endive.runtime.Instance
 import run.endive.runtime.Memory
 import run.endive.runtime.WasmFunctionHandle
@@ -18,19 +19,16 @@ import run.endive.wasi.WasiPreview1
 import com.example.wasm.JvmVfsModule
 import com.example.wasm.JvmVfsModule_ModuleExports
 import java.nio.file.Path
-import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
-import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.locks.ReentrantReadWriteLock
-import java.util.function.Consumer
-import java.util.function.LongConsumer
 import kotlin.concurrent.read
-import kotlin.concurrent.thread
 import kotlin.concurrent.withLock
 import kotlin.concurrent.write
 
@@ -61,11 +59,20 @@ class JvmVfsRuntime @JvmOverloads constructor(
      */
     val mem: Memory = ByteArrayMemory(MemoryLimits(INITIAL_PAGES, MAX_PAGES, true))
 
-    /** String ↔ C 문자열 — 모든 인스턴스가 같은 공유 메모리 [mem] 을 쓰므로 런타임에 1개 (§18). */
-    val strs = LinearStrings(mem)
-
     /** VFS 파일명 intern 표 (os_jvm.c `vfs.name_id`) — 락/shm 호출은 이름 대신 id 로 들어온다. */
     private val fileNames = FileNameTable()
+
+    /**
+     * main 인스턴스 export 의 유일한 입구 — 인스턴스는 `__stack_pointer` 가 하나라 동시 진입 시 스택이 충돌한다.
+     * main 을 만지는 모든 공개 경로(malloc/free/셋업 C API/spawn/interrupt/진단)가 이 락을 지난다.
+     */
+    private val mainLock = ReentrantLock()
+
+    /**
+     * 워커 spawn 직렬화 (§9: 동시 open/WAL 초기화/memory.grow 경합 금지) — 런타임의 **유일한** spawn 경로
+     * [newWorker] 안에만 있다 (호출측 DataSource/WAL 풀/JDBC 는 락을 따로 두지 않는다).
+     */
+    private val spawnLock = ReentrantLock()
 
     internal val locks = JvmVfsLocks()
     internal val arena = ShmArena(mem)
@@ -73,7 +80,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
 
     /** 하이브리드 디스패처가 진짜 spawn 으로 위임한 횟수 (child 내부 pthread_create — 예: sorter 보조 스레드). */
     val delegatedSpawns = AtomicInteger()
-    val wasiLock = ReentrantReadWriteLock()
+    private val wasiLock = ReentrantReadWriteLock()
 
     /**
      * WASI 파일 함수가 던진 Java 예외 수 / 마지막 예외 (진단용). 예외를 wasm 으로 흘리면 그 호출이
@@ -131,13 +138,21 @@ class JvmVfsRuntime @JvmOverloads constructor(
         error("thread-spawn import 못 찾음")
     }
 
-    private val spawnHandle = SpawnWorkerHandle(delegatedSpawns, spawnFuncIdx) { t, e ->
+    private val spawnHandle = SpawnWorkerHandle(delegatedSpawns, spawnFuncIdx, { importValues }) { t, e ->
         workerErrors.add(e)
     }
 
+    /**
+     * 이 런타임의 import 레지스트리 — WASI(RW-락)·thread-spawn·VFS·페이지 캐시·GC 브리지 호스트 함수와
+     * 공유 메모리. main 과 모든 child 가 **같은 한 벌**로 인스턴스화된다 (child 마다 parent 의
+     * `imports()` 를 다시 모으지 않는다). 커넥션별 메모리 같은 변형은 이 Store 를 복사해 바꾼다.
+     */
+    internal val store: Store = Store().addImportValues(buildImports())
+    private val importValues: ImportValues = store.toImportValues()
+
     val main: Instance = Instance.builder(module)
         .withMachineFactory(JvmVfsModule::create)
-        .withImportValues(buildImports())
+        .withImportValues(importValues)
         .withStart(false).withInitialize(true).build()
 
     val exports = JvmVfsModule_ModuleExports(main)
@@ -169,7 +184,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
         val xBusy: Int, val xProgress: Int, val xCommit: Int, val xRollback: Int, val xUpdate: Int,
     )
 
-    val cbPtrs: CallbackPtrs by lazy {
+    val cbPtrs: CallbackPtrs = run {
         CallbackPtrs(
             exports.xFuncPtr(), exports.xStepPtr(), exports.xFinalPtr(), exports.xValuePtr(),
             exports.xInversePtr(), exports.xDestroyPtr(), exports.xComparePtr(),
@@ -182,7 +197,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
     private fun buildImports(): ImportValues {
         // 모든 인스턴스의 i.memory() 는 같은 공유 [mem] — [strs] 로 직접 읽는다 (§18)
         @Suppress("UNUSED_PARAMETER")
-        fun cstr(i: Instance?, p: Long) = strs.cstr(p.toInt()).orEmpty()
+        fun cstr(i: Instance?, p: Long) = mem.cstr(p.toInt()).orEmpty()
         fun hf(name: String, np: Int, body: (Instance, LongArray) -> Long) =
             HostFunction("vfs", name, List(np) { ValType.I32 }, listOf(ValType.I32)) { i, a ->
                 longArrayOf(body(i, a))
@@ -305,7 +320,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
             HostFunction("env", "xUpdate", listOf(i32, i32, i32, i32, i64), emptyList<ValType>()) { i, a ->
                 val m = i.memory()
                 cb.update(a[0].toInt())
-                    .update(a[1].toInt(), strs.cstr(a[2].toInt()).orEmpty(), strs.cstr(a[3].toInt()).orEmpty(), a[4])
+                    .update(a[1].toInt(), mem.cstr(a[2].toInt()).orEmpty(), mem.cstr(a[3].toInt()).orEmpty(), a[4])
                 null
             },
         )
@@ -352,12 +367,6 @@ class JvmVfsRuntime @JvmOverloads constructor(
      *
      * @return pthread 핸들 — [joinPthread] 로 종료 대기 (body 리턴 시 libc thread-exit).
      */
-    /**
-     * main 인스턴스 export 동시 호출 방지 — 인스턴스는 `__stack_pointer` 가 하나라 동시 진입 시 스택이
-     * 충돌한다. 셋업(openRuntime)은 단일 스레드라 무관하고, 부하 중 main 을 만지는 경로(spawn/interrupt)만
-     * 이 락으로 직렬화한다 (§9.2 — pthread_join 은 모델에서 소멸).
-     */
-    private val mainLock = java.util.concurrent.locks.ReentrantLock()
 
     /**
      * **park-carrier 워커** — 잠든 wasm pthread 가 정체성(스택/TLS/tid)을 보유하고, 실제 export
@@ -373,8 +382,8 @@ class JvmVfsRuntime @JvmOverloads constructor(
      */
     class ChildModule internal constructor(
         val exports: JvmVfsModule_ModuleExports,
-        internal val shutdown: java.util.concurrent.CompletableFuture<Unit>,
-        internal val lifetime: java.util.concurrent.CompletableFuture<Void>,
+        internal val shutdown: CompletableFuture<Unit>,
+        internal val lifetime: CompletableFuture<Void>,
     )
 
     /**
@@ -397,7 +406,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
         }
         // route A 동기 완료 → exports 즉시 가용 (단 사용은 started 완료 후에만 — eager 호출 금지)
         val childExports = checkNotNull(req.exports) { "route A 미수행 (fn=0 spawn 인데 Phase1 미호출)" }
-        req.started.get(30, java.util.concurrent.TimeUnit.SECONDS)   // route B 실패도 여기로 전파
+        req.started.get(30, TimeUnit.SECONDS)   // route B 실패도 여기로 전파
         return ChildModule(childExports, req.shutdown, checkNotNull(req.lifetime))
     }
 
@@ -409,7 +418,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
      */
     fun closeChild(c: ChildModule) {
         c.shutdown.complete(Unit)
-        c.lifetime.get(10, java.util.concurrent.TimeUnit.SECONDS)
+        c.lifetime.get(10, TimeUnit.SECONDS)
     }
 
     /**
@@ -420,44 +429,71 @@ class JvmVfsRuntime @JvmOverloads constructor(
         exports.sqlite3Interrupt(dbPtr)
     }
 
-    fun malloc(n: Int): Int = exports.malloc(n)
-    fun free(ptr: Int) { if (ptr != 0) exports.free(ptr) }
+    fun malloc(n: Int): Int = mainLock.withLock { exports.malloc(n) }
+    fun free(ptr: Int) { if (ptr != 0) mainLock.withLock { exports.free(ptr) } }
 
+    /** NUL 종단 C 문자열을 main 힙에 복사 — 호출측이 [free]. */
     fun cString(s: String): Int {
         val b = s.toByteArray(Charsets.UTF_8)
         val p = malloc(b.size + 1)
-        mem.write(p, b); mem.writeByte(p + b.size, 0)
+        mem.putBytes(p, b, nulTerminate = true)
         return p
     }
 
-    // ---- 메인 인스턴스에서 직접 쓰는 간이 C API (셋업/검증용) ----
-    fun openDb(path: String): Int {
-        val pp = malloc(4)
-        val rc = exports.sqlite3Open(cString(path), pp)
-        val db = mem.readInt(pp)
-        free(pp)
-        if (rc != 0) throw SqliteNativeException(rc, "sqlite3_open($path) rc=$rc")
-        return db
+    private inline fun <T> withCString(s: String, f: (Int) -> T): T {
+        val p = cString(s)
+        try { return f(p) } finally { free(p) }
     }
 
-    fun exec(db: Int, sql: String): Int = exports.sqlite3Exec(db, cString(sql), 0, 0, 0)
-    fun closeDb(db: Int) { exports.sqlite3CloseV2(db) }
-
-    private fun <T> scalar(db: Int, sql: String, read: (Int) -> T, empty: T): T {
+    // ---- 메인 인스턴스에서 직접 쓰는 간이 C API (셋업/검증용) — 전부 mainLock 하 ----
+    fun openDb(path: String): Int = mainLock.withLock {
         val pp = malloc(4)
-        exports.sqlite3PrepareV2(db, cString(sql), -1, pp, 0)
-        val st = mem.readInt(pp)
-        val v = if (exports.sqlite3Step(st) == 100) read(st) else empty
-        exports.sqlite3Finalize(st); free(pp)
-        return v
+        try {
+            val rc = withCString(path) { exports.sqlite3Open(it, pp) }
+            val db = mem.readInt(pp)
+            if (rc != 0) throw SqliteNativeException(rc, "sqlite3_open($path) rc=$rc")
+            db
+        } finally {
+            free(pp)
+        }
+    }
+
+    fun exec(db: Int, sql: String): Int = mainLock.withLock { withCString(sql) { exports.sqlite3Exec(db, it, 0, 0, 0) } }
+    fun closeDb(db: Int): Unit = mainLock.withLock { exports.sqlite3CloseV2(db) }
+
+    private fun <T> scalar(db: Int, sql: String, read: (Int) -> T, empty: T): T = mainLock.withLock {
+        val pp = malloc(4)
+        try {
+            withCString(sql) { exports.sqlite3PrepareV2(db, it, -1, pp, 0) }
+            val st = mem.readInt(pp)
+            try {
+                if (exports.sqlite3Step(st) == 100) read(st) else empty
+            } finally {
+                exports.sqlite3Finalize(st)
+            }
+        } finally {
+            free(pp)
+        }
     }
 
     fun scalarLong(db: Int, sql: String): Long = scalar(db, sql, { exports.sqlite3ColumnInt64(it, 0) }, 0L)
     fun scalarText(db: Int, sql: String): String =
-        scalar(db, sql, { strs.cstr(exports.sqlite3ColumnText(it, 0)).orEmpty() }, "")
+        scalar(db, sql, { mem.cstr(exports.sqlite3ColumnText(it, 0)).orEmpty() }, "")
 
+    /**
+     * 워커 1개 생성 — 런타임의 유일한 spawn 경로 ([spawnLock] 직렬화). open + WAL/synchronous/busy_timeout + warmup.
+     * DataSource·WAL 풀·JDBC 포트 모두 여기로 온다.
+     */
+    internal fun newWorker(guestPath: String, flags: OpenFlags = OpenFlags.DEFAULT): SqliteWorker =
+        spawnLock.withLock { SqliteWorker.spawn(this, guestPath, flags) }
+
+    /** WASI(in-flight I/O 와 배타) + sorter/워커 VT executor 종료. 워커는 호출측이 먼저 닫는다 ([RuntimeHandle]). */
     override fun close() {
-        wasiLock.write { wasi.close() }   // in-flight I/O 전부와 배타
+        try {
+            wasiLock.write { wasi.close() }
+        } finally {
+            spawnHandle.shutdown()
+        }
     }
 
     companion object {
@@ -466,46 +502,32 @@ class JvmVfsRuntime @JvmOverloads constructor(
         private const val ARENA_BYTES = 8 * 1024 * 1024
         /** memsys5 최소 할당 단위 — 작은 할당은 lookaside 가 받으므로 64B 면 제어 바이트 오버헤드 ~1.5%. */
         private const val FIXED_HEAP_MIN_ALLOC = 64
-
-        /** 생성자 별칭 (기존 호출부 호환). */
-        fun open(preopens: Map<String, Path> = emptyMap()) = JvmVfsRuntime(preopens)
     }
 }
 
 /**
- * 하이브리드 thread-spawn 디스패처 — main 의 `wasi.thread-spawn` import 와 child 테이블 slot 0 ref 가
- * 모두 여기를 가리킨다 (테이블은 LLD min=max 고정이라 grow 불가 → null-trap 예약석 slot 0 재활용).
+ * 하이브리드 thread-spawn 디스패처 — main 의 `wasi.thread-spawn` import 와 child 테이블 slot 0 ref 가 모두 여기를 가리킨다
+ * (테이블은 LLD min=max 고정이라 grow 불가 → null-trap 예약석 slot 0 재활용).
  *
- * **본체 전달 = ScopedValue 2단** (과거 workerBodies 맵 + 증가 키 + 값 공간 분리 논증의 대체):
- *  1) [JvmVfsRuntime.spawnPthread] 가 [PENDING_BODY] 를 바인딩한 채 `pthread_create` 호출 —
- *     route A(libc 발 thread-spawn)는 그 export 호출 **안에서 같은 스레드에 동기로** 일어나므로
- *     바인딩이 정확히 route A 에게만 보인다. start_arg 는 [ARG_SENTINEL] 상수 (키 불필요).
- *  2) route A 가 body 를 runnable 에 평범한 클로저로 캡처 → 새 VT 에서 [WORKER_BODY] 로 **one-shot**
- *     (AtomicReference) 바인딩 → route B(`wasi_thread_start` 의 call_indirect(slot 0))가
- *     getAndSet(null) 로 소비. one-shot 인 이유: sorter 의 pthread_create 는 본체 실행 중
- *     = WORKER_BODY 스코프 **안**에서 이 디스패처로 들어오므로, "바인딩됨" 만으론 route B 와
- *     구분이 안 된다 — "이 VT 의 첫 진입만 본체"가 정확한 시맨틱이다.
- *
- * "JVM 발 위조 spawn vs guest 발 진짜 spawn(sorter 등)"은 **start_args 의 start_func 필드**로 구분 —
- * fn==0 을 위조하는 건 spawnPthread 뿐이고, 정상 guest 코드는 null 함수 포인터(slot 0 = LLD null-trap
- * 예약석)로 pthread_create 할 수 없다 (값 공간 분리, 휴리스틱 아님).
+ * 세 갈래 (§9, §9.2):
+ *  - **route A** — [JvmVfsRuntime.spawnPthread] 가 [childCallbackScope] 에 [Phase1] 을 바인딩한 채 `pthread_create(fn=0)` 를
+ *    부르면, libc 의 thread-spawn 이 그 호출 **안에서 같은 스레드로** 여기 들어온다. child 인스턴스를 즉시 만들고 워커 VT 를
+ *    띄운 뒤 exports 를 [Phase1] 에 돌려준다. (fn=0 은 위조 spawn 만 쓴다 — 정상 guest 는 null 함수 포인터로 생성할 수 없다.)
+ *  - **route B** — 워커 VT 의 `wasi_thread_start` 가 slot 0 을 call_indirect 하면 [Phase2]: detach 후 [Phase2.shutdown] 이
+ *    완성될 때까지 잠든다 (= 스택/TLS/tid 를 가진 정체성 캐리어; 실제 호출은 caller 스레드가 exports 로 직접).
+ *  - **guest 발 진짜 spawn** (sorter 보조 스레드 등) — 스코프 미바인딩. lazy 로 child 를 만들어 VT 에서 실행.
  */
 class SpawnWorkerHandle(
     val delegatedSpawns: AtomicInteger,
     val spawnFuncIdx: Int,
-    workerErrors: Thread.UncaughtExceptionHandler?,
+    /** child 인스턴스의 import — 런타임 [JvmVfsRuntime.store] 의 한 벌 (첫 spawn 때 읽으므로 지연 공급). */
+    private val imports: () -> ImportValues,
+    private val workerErrors: Thread.UncaughtExceptionHandler,
 ) : WasmFunctionHandle {
 
     /** wasi_thread_start 에 넘길 tid — 고유 양수면 충분 (tls+40 에 저장됨). */
     private val threadCounter = AtomicInteger(1)
 
-    /**
-     * spawn 상태기계 — [JvmVfsRuntime.spawnPthread] 발 위조 spawn 만 이 스코프를 가진다.
-     *  - [Phase1]: route A (caller 스레드, pthread_create 안) — child **eager 생성** 후 exports 회신.
-     *  - [Phase2]: route B (워커 VT, call_indirect slot 0) — detach + park 루프 (정체성 캐리어).
-     * sorter 등 guest 발 진짜 spawn 은 스코프 미바인딩 (Phase2 VT 는 park 중이라 spawn 못 하고,
-     * caller 스레드의 실행 중 sqlite 가 부르는 경우는 바인딩이 없다) — 상태기계가 구분을 끝낸다.
-     */
     /**
      * spawn 핸드셰이크 캐리어 (제안: 사용자 — future 기반):
      *  - [Phase1]: route A 가 [exports]/[lifetime] 을 채우는 요청-응답 객체 (route A 는 caller 와
@@ -518,19 +540,18 @@ class SpawnWorkerHandle(
 
     class Phase1 : SpawnPhase {
         @Volatile var exports: JvmVfsModule_ModuleExports? = null
-        @Volatile var lifetime: java.util.concurrent.CompletableFuture<Void>? = null
-        val started = java.util.concurrent.CompletableFuture<Unit>()
-        val shutdown = java.util.concurrent.CompletableFuture<Unit>()
+        @Volatile var lifetime: CompletableFuture<Void>? = null
+        val started = CompletableFuture<Unit>()
+        val shutdown = CompletableFuture<Unit>()
     }
 
     class Phase2(
-        val started: java.util.concurrent.CompletableFuture<Unit>,
-        val shutdown: java.util.concurrent.CompletableFuture<Unit>,
+        val started: CompletableFuture<Unit>,
+        val shutdown: CompletableFuture<Unit>,
     ) : SpawnPhase
 
     companion object {
         internal val childCallbackScope: ScopedValue<SpawnPhase> = ScopedValue.newInstance()
-        private val threadCallback = ScopedValue.newInstance<LongConsumer>()
 
         /** 위조 spawn 의 start_arg 상수 — start_args@12 레이아웃 자가 검증용 (키 역할 아님). */
         internal const val ARG_SENTINEL = 0x5EA1
@@ -540,25 +561,17 @@ class SpawnWorkerHandle(
         .uncaughtExceptionHandler(workerErrors).inheritInheritableThreadLocals(false)
         .factory()
 
-//    private val proxiedFactory = ThreadFactory {
-//        factory.newThread(it)
-//    }
-
-
     private val executor = Executors.newThreadPerTaskExecutor(factory)
+
+    /** 런타임 종료 시 — 새 spawn 을 받지 않는다 (워커 VT 는 [JvmVfsRuntime.closeChild] 로 이미 끝났고 sorter VT 는 단명). */
+    fun shutdown() = executor.shutdown()
 
     /** child 인스턴스 생성 + 트램펄린 패치 — route A(eager)와 진짜 spawn(lazy) 공용. */
     private fun buildChild(instance: Instance): Instance {
-        // 통합 핸들이라 parent 의 ("wasi","thread-spawn") import 가 이미 이 디스패처 —
-        // 이름 매칭으로 child 에도 그대로 바인딩된다. (imports().functions() 는 **추가 순서**
-        // 배열 — 모듈 import 인덱스 spawnFuncIdx 로 인덱싱/교체 금지: 다른 함수를 건드린다)
-        val wimports = ImportValues.builder()
-            .addFunction(*instance.imports().functions())
-            .addMemory(ImportMemory("env", "memory", instance.memory()))
-            .build()
+        // 런타임 Store 의 ("wasi","thread-spawn") 가 이미 이 디스패처라 child 도 같은 import 한 벌을 쓴다.
         val w = Instance.builder(instance.module())
             .withMachineFactory(JvmVfsModule::create)
-            .withImportValues(wimports)
+            .withImportValues(imports())
             .withStart(false).withInitialize(true)
             .build()
         // 부트스트랩 트램펄린: child 테이블 slot 0(LLD null-trap 예약석) → 이 디스패처.
@@ -603,7 +616,7 @@ class SpawnWorkerHandle(
                     val childExports = JvmVfsModule_ModuleExports(w)
                     val carrier = ScopedValue.where(childCallbackScope, Phase2(phase.started, phase.shutdown))
                     // VT 수명 전체를 future 로 — 완료 = guest exit 까지 끝, 예외 = 워커 VT 사망의 전파 채널
-                    val lifetime = java.util.concurrent.CompletableFuture.runAsync({
+                    val lifetime = CompletableFuture.runAsync({
                         carrier.run {
                             ThreadLocalRandom.current()
                             // 스택/TLS/tid 는 wasi_thread_start 가 startArg 로부터 세팅 (_initialize 안 함)
@@ -619,7 +632,8 @@ class SpawnWorkerHandle(
                     phase.exports = childExports
                     longArrayOf(tid.toLong())
                 } catch (t: Throwable) {
-                    Thread.currentThread().uncaughtExceptionHandler?.uncaughtException(Thread.currentThread(), t)
+                    // 런타임 workerErrors 로 (spawnPthread 의 실패 메시지가 그걸 보여준다)
+                    workerErrors.uncaughtException(Thread.currentThread(), t)
                     longArrayOf(-1)
                 }
             }
@@ -642,11 +656,12 @@ private const val WASI_EIO = 29L
 
 /** 파일명 ↔ 작은 정수 id (1부터). 이름 수가 유한한 파일(메인 DB/WAL)만 등록된다 — 읽기는 락 없이 배열 조회. */
 internal class FileNameTable {
-    private val ids = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val ids = ConcurrentHashMap<String, Int>()
     @Volatile private var names: Array<String?> = arrayOfNulls(16)
     private var next = 1
+    private val lock = ReentrantLock()
 
-    fun intern(name: String): Int = ids[name] ?: synchronized(this) {
+    fun intern(name: String): Int = ids[name] ?: lock.withLock {
         ids[name] ?: next++.also { id ->
             if (id >= names.size) names = names.copyOf(names.size * 2)
             names[id] = name

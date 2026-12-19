@@ -21,9 +21,9 @@ class SqliteWorkerClosureTest {
     @OptIn(InternalRuntimeApi::class)
     private fun <T> withWorker(block: (JvmVfsRuntime, SqliteWorker) -> T): T {
         val dir = Files.createTempDirectory("sqlitewk")
-        val h = SqliteDataSource.openRuntime(dir, "closure.db") as SqliteDataSource.RuntimeHandle
+        val h = SqliteDataSource.openRuntimeHandle(dir, "closure.db")
         try {
-            val w = SqliteWorker.spawn(h.rt, h.guestPath)
+            val w = h.rt.newWorker(h.guestPath)
             try {
                 val r = block(h.rt, w)
                 // 위조 spawn(start_func==0) 판별 회귀 — spawnPthread 만 쓰는 경로에선 위임 0 이어야 한다.
@@ -32,10 +32,9 @@ class SqliteWorkerClosureTest {
                 return r
             } finally {
                 w.stop()
-                h.rt.close()
             }
         } finally {
-            h.ownerLock!!.close()
+            h.close()
         }
     }
 

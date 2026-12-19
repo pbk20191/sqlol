@@ -1,7 +1,10 @@
 package org.example.sqlite.jdbc.core
 
+import kotlin.concurrent.withLock
 import org.example.sqlite.jdbc.Function
 import org.example.sqlite.core.CallbackEnv
+import org.example.sqlite.core.FunctionFlags
+import org.example.sqlite.core.FunctionKind
 import org.example.sqlite.core.JvmCallbacks
 import org.example.sqlite.core.JvmCallbacks.Udf
 import org.example.sqlite.core.SqliteNativeException
@@ -21,7 +24,7 @@ import kotlin.concurrent.Volatile
  * xerial [DB] 절단면을 modules/sqlite 의 워커 아키텍처(wasm pthread + WAL) 위에 구현.
  * 
  * 
- * 모든 연산은 [WorkerDbPort](워커 1개 = sqlite 커넥션 1개)로 마샬링된다 — 큐가 직렬화하므로
+ * 모든 연산은 [WorkerDbPort](워커 1개 = sqlite 커넥션 1개)로 간다 — 워커의 per-child 락이 직렬화하므로
  * 한 JDBC 커넥션 위의 동시 호출/다중 커서 인터리빙이 안전하다. 같은 파일을 여는 JDBC 커넥션들은
  * 런타임을 공유해 다중 커넥션 WAL 동시성(reader 동시 + writer 직렬)을 그대로 얻는다.
  * 
@@ -69,61 +72,63 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
         return p
     }
 
-    @Synchronized
     @Throws(SQLException::class)
     override fun _open(filename: String, openFlags: Int) {
-        if (port != null) throw SQLException("already open: " + filename)
-        val readOnly = (openFlags and OPEN_READONLY) != 0
-        if (!memory) {
-            val p = Path.of(filename)
-            if (!Files.exists(p)) {
-                if ((openFlags and OPEN_CREATE) == 0) {
-                    throw SQLException("Database file doesn't exists: " + filename)
-                }
-                val parent = p.toAbsolutePath().getParent()
-                try {
-                    if (parent != null) Files.createDirectories(parent)
-                } catch (e: Exception) {
-                    throw SQLException("Failed to create db file: " + filename, e)
+        lock.withLock {
+            if (port != null) throw SQLException("already open: " + filename)
+            val readOnly = (openFlags and OPEN_READONLY) != 0
+            if (!memory) {
+                val p = Path.of(filename)
+                if (!Files.exists(p)) {
+                    if ((openFlags and OPEN_CREATE) == 0) {
+                        throw SQLException("Database file doesn't exists: " + filename)
+                    }
+                    val parent = p.toAbsolutePath().getParent()
+                    try {
+                        if (parent != null) Files.createDirectories(parent)
+                    } catch (e: Exception) {
+                        throw SQLException("Failed to create db file: " + filename, e)
+                    }
                 }
             }
+            port =
+                call {
+                    if (memory)
+                        WorkerDbRuntimes.openMemory(readOnly)
+                    else
+                        WorkerDbRuntimes.openFile(Path.of(filename), readOnly)
+                }
         }
-        port =
-            call {
-                if (memory)
-                    WorkerDbRuntimes.openMemory(readOnly)
-                else
-                    WorkerDbRuntimes.openFile(Path.of(filename), readOnly)
-            }
     }
 
-    @Synchronized
     @Throws(SQLException::class)
     override fun _close() {
-        val p = port
-        if (p != null) {
-            port = null
-            val keys = intArrayOf(busyKey, progressKey, commitKey, rollbackKey, updateKey)
-            updateKey = 0
-            rollbackKey = updateKey
-            commitKey = rollbackKey
-            progressKey = commitKey
-            busyKey = progressKey
-            // close 유발 롤백(열린 tx)은 리스너에 전달하지 않는다 — 업스트림 WasmDB._close 시맨틱 미러
-            // (훅 자체는 fire 하지만 빈 집합 순회 = no-op)
-            updateListeners.clear()
-            commitListeners.clear()
-            try {
-                // 먼저 guest close — sqlite3_close 가 열린 트랜잭션을 롤백하며 xRollback 등 훅을
-                // **정당하게** 호출할 수 있으므로, 레지스트리 키는 그때까지 살아 있어야 한다.
-                // (구 큐 모델에선 이 순서 버그가 워커 VT 의 uncaughtHandler 로 조용히 삼켜졌었다 — §9.2)
-                call {
-                    p.close()
-                }
-            } finally {
-                // 키 해제 + 0 (WasmDBHelper 가시성 계약)
-                for (k in keys) {
-                    if (k != 0) p.callbacks.free(k)
+        lock.withLock {
+            val p = port
+            if (p != null) {
+                port = null
+                val keys = intArrayOf(busyKey, progressKey, commitKey, rollbackKey, updateKey)
+                updateKey = 0
+                rollbackKey = updateKey
+                commitKey = rollbackKey
+                progressKey = commitKey
+                busyKey = progressKey
+                // close 유발 롤백(열린 tx)은 리스너에 전달하지 않는다 — 업스트림 WasmDB._close 시맨틱 미러
+                // (훅 자체는 fire 하지만 빈 집합 순회 = no-op)
+                updateListeners.clear()
+                commitListeners.clear()
+                try {
+                    // 먼저 guest close — sqlite3_close 가 열린 트랜잭션을 롤백하며 xRollback 등 훅을
+                    // **정당하게** 호출할 수 있으므로, 레지스트리 키는 그때까지 살아 있어야 한다.
+                    // (구 큐 모델에선 이 순서 버그가 워커 VT 의 uncaughtHandler 로 조용히 삼켜졌었다 — §9.2)
+                    call {
+                        p.close()
+                    }
+                } finally {
+                    // 키 해제 + 0 (WasmDBHelper 가시성 계약)
+                    for (k in keys) {
+                        if (k != 0) p.callbacks.free(k)
+                    }
                 }
             }
         }
@@ -132,7 +137,7 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
     // ---- 커넥션 수준 ----
     @Throws(SQLException::class)
     public override fun interrupt() {
-        // 워커 큐를 거치지 않는 유일한 연산 — 실행 중(블록된) 문장도 풀어야 하므로
+        // 워커의 per-child 락을 거치지 않는 유일한 연산 — 실행 중인 문장도 풀어야 하므로
         port().interrupt()
     }
 
@@ -141,24 +146,25 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
         call<Int>(WorkerDB.Op { port().busyTimeout(ms) })
     }
 
-    @Synchronized
     @Throws(SQLException::class)
     public override fun busy_handler(busyHandler: BusyHandler?) {
-        val p = port()
-        val old = busyKey
-        if (busyHandler == null) {
-            busyKey = 0
-            call { p.busyHandler(0) }
-        } else {
-            busyKey =
-                p.callbacks
-                    .register { nPrev: Int ->
-                        busyHandler.callback(nPrev)
-                    }
-            val key = busyKey
-            call { p.busyHandler(key) }
+        lock.withLock {
+            val p = port()
+            val old = busyKey
+            if (busyHandler == null) {
+                busyKey = 0
+                call { p.busyHandler(0) }
+            } else {
+                busyKey =
+                    p.callbacks
+                        .register { nPrev: Int ->
+                            busyHandler.callback(nPrev)
+                        }
+                val key = busyKey
+                call { p.busyHandler(key) }
+            }
+            if (old != 0) p.callbacks.free(old)
         }
-        if (old != 0) p.callbacks.free(old)
     }
 
     @Throws(SQLException::class)
@@ -505,78 +511,65 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
         return env().valueType(valuePtr(f, arg))
     }
 
-    @Synchronized
     @Throws(SQLException::class)
     public override fun create_function(name: String, f: Function, nArgs: Int, flags: Int): Int {
-        val p = port()
-        val kind =
-            if (f is Function.Window)
-                WorkerDbPort.FnKind.WINDOW
-            else
-                if (f is Function.Aggregate)
-                    WorkerDbPort.FnKind.AGGREGATE
-                else
-                    WorkerDbPort.FnKind.SCALAR
-        // UdfAdapter 는 이 커넥션 child 의 브리지 테이블에 들어가고 그 핸들이 user_data 가 된다 (core §19).
-        // 해제는 sqlite 의 xDestroy (교체·destroy_function·close·등록 실패) — 여기서 키를 관리하지 않는다.
-        val rc = call {
-            p.createFunction(
-                name,
-                nArgs,
-                UTF8 or flags,
-                UdfAdapter(f),
-                kind
-            )
+        lock.withLock {
+            val p = port()
+            val kind = when (f) {
+                is Function.Window -> FunctionKind.WINDOW
+                is Function.Aggregate -> FunctionKind.AGGREGATE
+                else -> FunctionKind.SCALAR
+            }
+            // UdfAdapter 는 이 커넥션 child 의 브리지 테이블에 들어가고 그 핸들이 user_data 가 된다 (core §19).
+            // 해제는 sqlite 의 xDestroy (교체·destroy_function·close·등록 실패) — 여기서 키를 관리하지 않는다.
+            val rc = call { p.createFunction(name, nArgs, FunctionFlags.UTF8 or FunctionFlags(flags), UdfAdapter(f), kind) }
+            if (rc == Codes.SQLITE_OK) {
+                functionArgs.put(name, nArgs)
+            }
+            return rc
         }
-        if (rc == Codes.SQLITE_OK) {
-            functionArgs.put(name, nArgs)
-        }
-        return rc
     }
 
-    @Synchronized
     @Throws(SQLException::class)
     public override fun destroy_function(name: String): Int {
-        val p = port()
-        val nArgs = functionArgs.remove(name) ?: 0
-        // 같은 name+nArgs 의 NULL 재등록 → sqlite 가 xDestroy(user_data) 호출 → 브리지 슬롯 해제
-        return call {
-            p.destroyFunction(
-                name,
-                nArgs,
-                UTF8
-            )
+        lock.withLock {
+            val p = port()
+            val nArgs = functionArgs.remove(name) ?: 0
+            // 같은 name+nArgs 의 NULL 재등록 → sqlite 가 xDestroy(user_data) 호출 → 브리지 슬롯 해제
+            return call { p.destroyFunction(name, nArgs, FunctionFlags.UTF8) }
         }
     }
 
-    @Synchronized
     @Throws(SQLException::class)
     public override fun create_collation(name: String, c: Collation): Int {
-        val p = port()
-        val key =
-            p.callbacks
-                .register { a: ByteArray, b: ByteArray ->
-                    c.xCompare(
-                        String(a, StandardCharsets.UTF_8),
-                        String(b, StandardCharsets.UTF_8)
-                    )
-                }
-        val rc = call { p.createCollation(name, UTF8, key) }
-        if (rc == Codes.SQLITE_OK) {
-            collationKeys.put(name, key)
-        } else {
-            p.callbacks.free(key)
+        lock.withLock {
+            val p = port()
+            val key =
+                p.callbacks
+                    .register { a: ByteArray, b: ByteArray ->
+                        c.xCompare(
+                            String(a, StandardCharsets.UTF_8),
+                            String(b, StandardCharsets.UTF_8)
+                        )
+                    }
+            val rc = call { p.createCollation(name, UTF8, key) }
+            if (rc == Codes.SQLITE_OK) {
+                collationKeys.put(name, key)
+            } else {
+                p.callbacks.free(key)
+            }
+            return rc
         }
-        return rc
     }
 
-    @Synchronized
     @Throws(SQLException::class)
     public override fun destroy_collation(name: String): Int {
-        val p = port()
-        collationKeys.remove(name)
-        // NULL 재등록 → xDestroyCollation(oldKey) → 레지스트리 자동 해제
-        return call { p.destroyCollation(name, UTF8) }
+        lock.withLock {
+            val p = port()
+            collationKeys.remove(name)
+            // NULL 재등록 → xDestroyCollation(oldKey) → 레지스트리 자동 해제
+            return call { p.destroyCollation(name, UTF8) }
+        }
     }
 
     @Throws(SQLException::class)
@@ -676,100 +669,104 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
         }
     }
 
-    @Synchronized
     @Throws(SQLException::class)
     public override fun register_progress_handler(vmCalls: Int, progressHandler: ProgressHandler?) {
-        if (progressHandler == null) {   // ProgressHandler.setHandler(conn, n, null) = 해제
-            clear_progress_handler()
-            return
-        }
-        val p = port()
-        val old = progressKey
-        progressKey =
-            p.callbacks
-                .register(
-                    JvmCallbacks.Progress {
-                        progressHandler.progress()
-                    })
-        val key = progressKey
-        call {
-            p.progressHandler(vmCalls, key)
-
-        }
-        if (old != 0) p.callbacks.free(old)
-    }
-
-    @Synchronized
-    @Throws(SQLException::class)
-    public override fun clear_progress_handler() {
-        val p = port()
-        val old = progressKey
-        progressKey = 0
-        call {
-            p.progressHandler(0, 0)
-        }
-        if (old != 0) p.callbacks.free(old)
-    }
-
-    @Synchronized
-    @Throws(SQLException::class)
-    override fun set_commit_listener(enabled: Boolean) {
-        val p = port()
-        if (enabled) {
-            commitKey =
+        lock.withLock {
+            if (progressHandler == null) {   // ProgressHandler.setHandler(conn, n, null) = 해제
+                clear_progress_handler()
+                return
+            }
+            val p = port()
+            val old = progressKey
+            progressKey =
                 p.callbacks
                     .register(
-                        JvmCallbacks.Commit {
-                            onCommit(true)
-                            0
+                        JvmCallbacks.Progress {
+                            progressHandler.progress()
                         })
-            rollbackKey =
-                p.callbacks
-                    .register(JvmCallbacks.Rollback { onCommit(false) })
-            val ck = commitKey
-            val rk = rollbackKey
+            val key = progressKey
             call {
-                p.commitHooks(ck, rk)
+                p.progressHandler(vmCalls, key)
+
             }
-        } else {
-            val ck = commitKey
-            val rk = rollbackKey
-            commitKey = 0
-            rollbackKey = 0
-            call {
-                p.commitHooks(0, 0)
-            }
-            if (ck != 0) p.callbacks.free(ck)
-            if (rk != 0) p.callbacks.free(rk)
+            if (old != 0) p.callbacks.free(old)
         }
     }
 
-    @Synchronized
+    @Throws(SQLException::class)
+    public override fun clear_progress_handler() {
+        lock.withLock {
+            val p = port()
+            val old = progressKey
+            progressKey = 0
+            call {
+                p.progressHandler(0, 0)
+            }
+            if (old != 0) p.callbacks.free(old)
+        }
+    }
+
+    @Throws(SQLException::class)
+    override fun set_commit_listener(enabled: Boolean) {
+        lock.withLock {
+            val p = port()
+            if (enabled) {
+                commitKey =
+                    p.callbacks
+                        .register(
+                            JvmCallbacks.Commit {
+                                onCommit(true)
+                                0
+                            })
+                rollbackKey =
+                    p.callbacks
+                        .register(JvmCallbacks.Rollback { onCommit(false) })
+                val ck = commitKey
+                val rk = rollbackKey
+                call {
+                    p.commitHooks(ck, rk)
+                }
+            } else {
+                val ck = commitKey
+                val rk = rollbackKey
+                commitKey = 0
+                rollbackKey = 0
+                call {
+                    p.commitHooks(0, 0)
+                }
+                if (ck != 0) p.callbacks.free(ck)
+                if (rk != 0) p.callbacks.free(rk)
+            }
+        }
+    }
+
     @Throws(SQLException::class)
     override fun set_update_listener(enabled: Boolean) {
-        val p = port()
-        if (enabled) {
-            updateKey =
-                p.callbacks
-                    .register { op: Int, dbName: String?, table: String?, rowId: Long ->
-                        onUpdate(
-                            op,
-                            dbName!!,
-                            table!!,
-                            rowId
-                        )
-                    }
-            val key = updateKey
-            call {
-                p.updateHook(key)
+        lock.withLock {
+            val p = port()
+            if (enabled) {
+                updateKey =
+                    p.callbacks
+                        .register { op: Int, dbName: String?, table: String?, rowId: Long ->
+                            onUpdate(
+                                op,
+                                dbName!!,
+                                table!!,
+                                rowId
+                            )
+                        }
+                val key = updateKey
+                call {
+                    p.updateHook(key)
+                }
+            } else {
+                val key = updateKey
+                updateKey = 0
+                call {
+                    p.updateHook(0)
+                }
+                if (key != 0) p.callbacks.free(key)
             }
-        } else {
-            val key = updateKey
-            updateKey = 0
-            call {
-                p.updateHook(0)
-            }
-            if (key != 0) p.callbacks.free(key)
         }
     }
 
@@ -815,11 +812,11 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
         private const val OPEN_READONLY = 0x1
         private const val OPEN_CREATE = 0x4
 
-        // ---- 콜백 계열 (helpers.c env 테이블 + user_data 레지스트리 — BUILD.md §10 ①) ----
+        // ---- 콜백 계열 (helpers.c 트램펄린 + user_data = 브리지 핸들 — BUILD.md §19) ----
         //
-        // 실행 경로: 워커 스레드의 wasm step 안에서 env import → JvmVfsRuntime 호스트 함수 →
-        // JvmCallbacks 레지스트리(user_data 키) → 아래 어댑터. value_*/result_* 는 그 스레드 위의
-        // 재진입 export 호출이라 **큐를 타지 않는다** (자기 큐 제출 = 데드락).
+        // 실행 경로: 워커 스레드의 wasm step 안에서 gc_udf_call → host.udf → 아래 어댑터.
+        // value_*/result_* 는 그 스레드 위의 재진입 export 호출이라 워커 락을 다시 잡지 않는다
+        // (port 제출 = 다른 스레드 대기 → 데드락).
         /** SQLITE_UTF8 — 등록 인코딩 (xerial flags 와 OR).  */
         private const val UTF8 = 1
 

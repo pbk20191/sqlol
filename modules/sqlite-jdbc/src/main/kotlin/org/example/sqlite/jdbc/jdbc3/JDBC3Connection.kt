@@ -1,5 +1,6 @@
 package org.example.sqlite.jdbc.jdbc3
 
+import kotlin.concurrent.withLock
 import org.example.sqlite.jdbc.SQLiteConfig
 import org.example.sqlite.jdbc.SQLiteConnection
 import org.example.sqlite.jdbc.SQLiteOpenMode
@@ -110,7 +111,7 @@ abstract class JDBC3Connection protected constructor(db: DB) : SQLiteConnection(
      */
     @Throws(SQLException::class)
     override fun getTypeMap(): Map<String, Class<*>> {
-        synchronized(this) {
+        connLock.withLock {
             if (this.typeMap == null) {
                 this.typeMap = HashMap<String, Class<*>>()
             }
@@ -123,7 +124,7 @@ abstract class JDBC3Connection protected constructor(db: DB) : SQLiteConnection(
      */
     @Throws(SQLException::class)
     override fun setTypeMap(map: Map<String, Class<*>>) {
-        synchronized(this) {
+        connLock.withLock {
             this.typeMap = map
         }
     }

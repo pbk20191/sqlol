@@ -1,5 +1,6 @@
 package org.example.sqlite.jdbc.jdbc3
 
+import kotlin.concurrent.withLock
 import org.example.sqlite.jdbc.ExtendedCommand
 import org.example.sqlite.jdbc.ExtendedCommand.SQLExtension
 import org.example.sqlite.jdbc.SQLiteConnection
@@ -49,7 +50,7 @@ protected constructor(conn: SQLiteConnection) : CoreStatement(conn) {
             }
 
             this@JDBC3Statement.sql = sql
-            synchronized(conn) {
+            conn.connLock.withLock {
                 conn.database.prepare(this@JDBC3Statement)
                 val result: Boolean = exec()
                 updateGeneratedKeys()
@@ -154,7 +155,7 @@ protected constructor(conn: SQLiteConnection) : CoreStatement(conn) {
                     ext.execute(db)
                 } else {
                     try {
-                        kotlin.synchronized(db) {
+                        db.lock.withLock {
                             changes = db.total_changes()
                             // directly invokes the exec API to support multiple SQL statements
                             val statusCode: kotlin.Int = db._exec(sql)
@@ -281,7 +282,7 @@ protected constructor(conn: SQLiteConnection) : CoreStatement(conn) {
 
         val changes = LongArray(batchPos)
         val db = conn.database
-        synchronized(db) {
+        db.lock.withLock {
             try {
                 for (i in changes.indices) {
                     try {
