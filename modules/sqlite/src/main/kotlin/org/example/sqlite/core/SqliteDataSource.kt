@@ -398,6 +398,17 @@ class SqliteConnection internal constructor(
     fun createTableFunction(name: String, columns: List<String>, params: List<TableParam>, fn: SqlTableFunction) =
         createModule(name, TableFunctionModule(name, columns, params, fn), eponymousOnly = true)
 
+    /** 읽기 전용 컬렉션 테이블 (§30): `SELECT * FROM name` 이 스캔마다 [source] 를 다시 순회한다. */
+    fun <T> createCollectionTable(name: String, source: Iterable<T>, columns: List<TableColumn<T>>) =
+        createModule(name, IterableTableModule(source, columns), eponymousOnly = true)
+
+    /**
+     * 쓰기 가능한 컬렉션 테이블 (§30): rowid = [map] 의 키. INSERT/UPDATE 는 [toEntity] 로 원소를 만든다 (값 = 컬럼 순서).
+     * 트랜잭션을 지킨다 — ROLLBACK, ROLLBACK TO, 실패한 문장은 맵 변경도 되돌린다.
+     */
+    fun <T> createCollectionTable(name: String, map: MutableMap<Long, T>, columns: List<TableColumn<T>>, toEntity: (List<Any?>) -> T) =
+        createModule(name, MapTableModule(map, columns, toEntity), eponymousOnly = true)
+
     /** 모듈 제거. 이미 연결된 테이블은 커넥션이 놓을 때까지 남는다 (SQLite 시맨틱). */
     fun dropModule(name: String) {
         val rc = submitTask { s -> s.dropModule(name) }
