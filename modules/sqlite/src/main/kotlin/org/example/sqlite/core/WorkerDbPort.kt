@@ -56,7 +56,7 @@ class WorkerDbPort private constructor(
 
     /** 실행 중 문장 즉시 중단 — 워커의 per-child 락을 **거치지 않고** main 인스턴스 경유 (실행 중인 step 도 풀림). */
     fun interrupt() {
-        rt.interruptDb(worker.dbPtr)
+        worker.interrupt()
     }
 
     fun busyTimeout(ms: Int): Int = submit { s -> s.x.sqlite3BusyTimeout(s.db, ms) }
@@ -84,7 +84,8 @@ class WorkerDbPort private constructor(
      * 재시도 소진 시에도 15 를 새지 않고 BUSY 로 반환 — xerial 이 아는 "경합 지속" 코드.
      */
     fun step(st: Int): Int {
-        repeat(RetryPolicy.MAX_TRIES) {
+        val deadline = System.nanoTime() + RetryPolicy.WINDOW_MS * 1_000_000
+        while (System.nanoTime() <= deadline) {
             val rc = submit { s ->
                 when (val rc = s.x.sqlite3Step(st)) {
                     SQLITE_ROW, SQLITE_DONE, SQLITE_BUSY, SQLITE_PROTOCOL -> rc
@@ -368,17 +369,21 @@ class WorkerDbPort private constructor(
                 }
                 if (pBackup == 0) return s.x.sqlite3ExtendedErrcode(if (toDest) fileDb else s.db)
                 var nTimeout = 0
-                do {
-                    rc = s.x.sqlite3BackupStep(pBackup, pagesPerStep)
-                    if (observer != null && (rc == SQLITE_OK || rc == SQLITE_DONE)) {
-                        observer.progress(s.x.sqlite3BackupRemaining(pBackup), s.x.sqlite3BackupPagecount(pBackup))
-                    }
-                    if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) {
-                        if (nTimeout++ >= nTimeoutLimit) break
-                        Thread.sleep(sleepMillis.toLong())
-                    }
-                } while (rc == SQLITE_OK || rc == SQLITE_BUSY || rc == SQLITE_LOCKED)
-                s.x.sqlite3BackupFinish(pBackup)
+                try {
+                    do {
+                        rc = s.x.sqlite3BackupStep(pBackup, pagesPerStep)
+                        if (observer != null && (rc == SQLITE_OK || rc == SQLITE_DONE)) {
+                            observer.progress(s.x.sqlite3BackupRemaining(pBackup), s.x.sqlite3BackupPagecount(pBackup))
+                        }
+                        if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) {
+                            if (nTimeout++ >= nTimeoutLimit) break
+                            Thread.sleep(sleepMillis.toLong())
+                        }
+                    } while (rc == SQLITE_OK || rc == SQLITE_BUSY || rc == SQLITE_LOCKED)
+                } finally {
+                    // observer 예외·인터럽트로 빠져도 backup 핸들을 끝낸다 — 안 끝내면 restore 대상 db 가 락을 쥔 채 남는다
+                    s.x.sqlite3BackupFinish(pBackup)
+                }
                 val frc = s.x.sqlite3ExtendedErrcode(if (toDest) fileDb else s.db)
                 if (toDest && frc == 0) {
                     // 우리 워커는 소스를 WAL 로 강제 → backup 이 헤더까지 복사해 dest 도 WAL 플래그가
@@ -436,13 +441,18 @@ class WorkerDbPort private constructor(
     private fun cstrOrNull(s: SqliteWorker.Session, p: Int): String? =
         s.mem.cstr(p)
 
-    /** 워커 종료(in-flight 는 락 대기) 후 런타임 ref 반납. 멱등. */
+    /**
+     * 워커 종료(in-flight 는 락 대기) 후 런타임 ref 반납. 멱등. 워커를 못 닫았으면(실행 중 문장이 끝나지 않음)
+     * ref 를 반납하지 않고 예외 — 런타임을 쓰는 중에 닫지 않게, 그리고 나중에 다시 닫을 수 있게 (리뷰 2026-12-19).
+     */
     override fun close() {
         if (!closed.compareAndSet(false, true)) return   // release 는 정확히 한 번
         try {
             worker.stop()
-        } finally {
-            release.run()
+        } catch (t: Throwable) {
+            closed.set(false)
+            throw t
         }
+        release.run()
     }
 }

@@ -43,11 +43,32 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
         fun run(): T
     }
 
+    /**
+     * 훅·콜레이션 콜백(busy/progress/commit/rollback/update/collation)이 던진 예외 — wasm 프레임을 관통시키면
+     * sqlite3_step 이 db 뮤텍스를 쥔 채, child 의 `__stack_pointer` 를 되돌리지 못한 채 풀린다. 그래서 콜백 안에서
+     * 잡아 안전한 값을 돌려주고(진행 중단·롤백·비교 0) 여기 두었다가, 그 포트 호출이 끝난 뒤 [call] 이 다시 던진다.
+     * 콜레이션은 sorter 보조 스레드에서도 불리므로 원자 참조.
+     */
+    private val callbackError = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+
+    private inline fun <T> guarded(safe: T, body: () -> T): T =
+        try {
+            body()
+        } catch (t: Throwable) {
+            if (t is VirtualMachineError) throw t
+            callbackError.compareAndSet(null, t)
+            safe
+        }
+
     /** 포트 호출 공통 래핑 — 워커 타임아웃/종료(IllegalState)·ExecutionException 을 SQLException 으로.  */
     @Throws(SQLException::class)
     private fun <T> call(op: Op<T>): T {
         try {
-            return op.run()
+            val r = op.run()
+            callbackError.getAndSet(null)?.let { t ->
+                throw (t as? SQLException) ?: SQLException(t.message ?: t.javaClass.name, t)
+            }
+            return r
         } catch (e: SQLException) {
             throw e
         } catch (e: Exception) {
@@ -158,7 +179,7 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
                 busyKey =
                     p.callbacks
                         .register { nPrev: Int ->
-                            busyHandler.callback(nPrev)
+                            guarded(0) { busyHandler.callback(nPrev) }   // 던지면 포기(BUSY)
                         }
                 val key = busyKey
                 call { p.busyHandler(key) }
@@ -385,6 +406,7 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
             call: () -> Unit
         ) {
             val prev = activeEnv
+            val prevState = target.callState()
             activeEnv = env
             target.setContext(ctx.toLong())
             target.setValue(argv.toLong())
@@ -403,6 +425,7 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
                 // 중첩 UDF(워커 락 재진입 — UDF 본문이 다른 UDF 를 평가하는 SQL 실행 가능)에선
                 // null 이 아니라 바깥 호출의 env 를 복원해야 바깥 콜백이 마저 동작한다.
                 activeEnv = prev
+                target.restoreCallState(prevState)   // 같은 함수의 중첩 호출이 바깥 호출의 context/argv 를 덮지 않게
             }
         }
 
@@ -547,10 +570,12 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
             val key =
                 p.callbacks
                     .register { a: ByteArray, b: ByteArray ->
-                        c.xCompare(
-                            String(a, StandardCharsets.UTF_8),
-                            String(b, StandardCharsets.UTF_8)
-                        )
+                        guarded(0) {
+                            c.xCompare(
+                                String(a, StandardCharsets.UTF_8),
+                                String(b, StandardCharsets.UTF_8)
+                            )
+                        }
                     }
             val rc = call { p.createCollation(name, UTF8, key) }
             if (rc == Codes.SQLITE_OK) {
@@ -682,7 +707,7 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
                 p.callbacks
                     .register(
                         JvmCallbacks.Progress {
-                            progressHandler.progress()
+                            guarded(1) { progressHandler.progress() }   // 던지면 중단(INTERRUPT)
                         })
             val key = progressKey
             call {
@@ -715,12 +740,11 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
                     p.callbacks
                         .register(
                             JvmCallbacks.Commit {
-                                onCommit(true)
-                                0
+                                guarded(1) { onCommit(true); 0 }   // 던지면 커밋을 롤백으로
                             })
                 rollbackKey =
                     p.callbacks
-                        .register(JvmCallbacks.Rollback { onCommit(false) })
+                        .register(JvmCallbacks.Rollback { guarded(Unit) { onCommit(false) } })
                 val ck = commitKey
                 val rk = rollbackKey
                 call {
@@ -748,12 +772,7 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
                 updateKey =
                     p.callbacks
                         .register { op: Int, dbName: String?, table: String?, rowId: Long ->
-                            onUpdate(
-                                op,
-                                dbName!!,
-                                table!!,
-                                rowId
-                            )
+                            guarded(Unit) { onUpdate(op, dbName!!, table!!, rowId) }
                         }
                 val key = updateKey
                 call {

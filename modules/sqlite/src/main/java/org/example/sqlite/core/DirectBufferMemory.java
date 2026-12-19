@@ -75,7 +75,14 @@ public final class DirectBufferMemory implements Memory {
         try {
             int prev = nPages, n = prev + size;
             if (n > maximumPages() || n < prev) return -1;
-            for (int i = prev; i < n; i++) pages[i] = newPage();
+            try {
+                for (int i = prev; i < n; i++) pages[i] = newPage();
+            } catch (OutOfMemoryError oom) {
+                // wasm 규칙: 못 키우면 -1 → malloc 이 NULL → SQLITE_NOMEM. Error 를 던지면 dlmalloc 이 libc 락을 쥔 채
+                // guest 를 빠져나가 다른 커넥션의 다음 malloc 이 영원히 막힌다 (리뷰 2026-12-19).
+                for (int i = prev; i < n; i++) pages[i] = null;
+                return -1;
+            }
             nPages = n; // volatile 발행
             return prev;
         } finally {
@@ -288,12 +295,14 @@ public final class DirectBufferMemory implements Memory {
     @Override public long readF64(int addr) { return readLong(addr); }
 
     // ---- 원자 연산: int/long = VarHandle, byte/short = 감싸는 int 에 CAS ----
-    // wasm 원자 연산은 자연 정렬이 필수(어긋나면 trap) — 어긋난 주소는 VarHandle 이 IllegalStateException.
+    // wasm 원자 연산은 자연 정렬이 필수(어긋나면 trap) — [apage] 가 검사한다.
 
     @Override public void atomicFence() { VarHandle.fullFence(); }
 
     private ByteBuffer apage(int addr, int size) {
         if (addr < 0 || (long) addr + size > sizeInBytes()) throw oob(addr, size);
+        // wasm 원자 연산은 자연 정렬 필수 — 어긋나면 trap (VarHandle 의 IllegalStateException·16비트 마스크 넘침 대신, HeapMemory 와 같게)
+        if ((addr & (size - 1)) != 0) throw new WasmRuntimeException("unaligned atomic");
         return pages[addr >>> PAGE_SHIFT];
     }
 
@@ -378,7 +387,9 @@ public final class DirectBufferMemory implements Memory {
         final ReentrantLock lock = new ReentrantLock();
         final Condition cond = lock.newCondition();
         int waiters;
-        int pending; // 깨우기로 한 수 (0 <= pending <= waiters)
+        int pending;     // 깨우기로 한 수 (0 <= pending <= waiters)
+        long generation; // 깨우는 notify 마다 +1 — 그 뒤에 온 대기자는 이 깨움을 못 가져간다 (endive 1.1.0 ByteArrayMemory 와 같음)
+        boolean dead;    // 맵에서 뺐다 — 잡은 쪽은 맵에서 다시 얻는다
     }
 
     private final ConcurrentHashMap<Integer, WaitState> waitStates = new ConcurrentHashMap<>();
@@ -395,47 +406,60 @@ public final class DirectBufferMemory implements Memory {
 
     private int await(int addr, java.util.function.BooleanSupplier stillEqual, long timeoutNanos) {
         if (!shared()) throw new WasmEngineException("Attempt to wait on a non-shared memory, not supported.");
-        long deadline = timeoutNanos < 0 ? Long.MAX_VALUE : System.nanoTime() + timeoutNanos;
-        WaitState s = waitStates.computeIfAbsent(addr, k -> new WaitState());
-        s.lock.lock();
-        try {
-            if (!stillEqual.getAsBoolean()) return 1; // not-equal
-            s.waiters++;
+        long now = System.nanoTime();
+        long deadline = timeoutNanos < 0 || now + timeoutNanos < now ? Long.MAX_VALUE : now + timeoutNanos; // 포화 덧셈
+        while (true) {
+            WaitState s = waitStates.computeIfAbsent(addr, k -> new WaitState());
+            s.lock.lock();
             try {
-                while (s.pending == 0) {
-                    long rem = deadline - System.nanoTime();
-                    if (rem <= 0) return 2; // timed-out
-                    try {
-                        if (deadline == Long.MAX_VALUE) s.cond.await(); else s.cond.awaitNanos(rem);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        throw new WasmInterruptedException("Thread interrupted");
+                if (s.dead) continue; // 방금 맵에서 빠진 상태 — 새로 얻는다
+                if (!stillEqual.getAsBoolean()) return 1; // not-equal
+                s.waiters++;
+                final long arrival = s.generation;
+                try {
+                    while (s.pending == 0 || s.generation == arrival) {
+                        long rem = deadline - System.nanoTime();
+                        if (rem <= 0) return 2; // timed-out
+                        try {
+                            if (deadline == Long.MAX_VALUE) s.cond.await(); else s.cond.awaitNanos(rem);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new WasmInterruptedException("Thread interrupted");
+                        }
                     }
+                    return 0; // ok
+                } finally {
+                    // 기다리는 동안 생긴 깨움만 가져간다 — 늦게 온 대기자가 남의 깨움을 가로채지 않게 (리뷰 2026-12-19)
+                    if (s.pending > 0 && s.generation != arrival) s.pending--;
+                    s.waiters--;
+                    // 아무도 없으면 맵에서 뺀다 — malloc 한 뮤텍스 주소가 바뀌며 상태가 끝없이 쌓이지 않게
+                    if (s.waiters == 0 && s.pending == 0) { s.dead = true; waitStates.remove(addr, s); }
                 }
-                return 0; // ok
             } finally {
-                if (s.pending > 0) s.pending--;
-                s.waiters--;
+                s.lock.unlock();
             }
-        } finally {
-            s.lock.unlock();
         }
     }
 
     private int wake(int addr, int maxThreads) {
         if (!shared()) return 0;
-        WaitState s = waitStates.get(addr);
-        if (s == null) return 0;
-        s.lock.lock();
-        try {
-            int idle = s.waiters - s.pending;
-            if (idle == 0) return 0;
-            int n = maxThreads < 0 ? idle : min(idle, maxThreads);
-            s.pending += n;
-            s.cond.signalAll();
-            return n;
-        } finally {
-            s.lock.unlock();
+        while (true) {
+            WaitState s = waitStates.get(addr);
+            if (s == null) return 0;
+            s.lock.lock();
+            try {
+                if (s.dead) continue;
+                int idle = s.waiters - s.pending;
+                if (idle == 0) return 0;
+                int n = maxThreads < 0 ? idle : min(idle, maxThreads);
+                s.pending += n;
+                s.generation++;
+                s.cond.signalAll();
+                return n;
+            } finally {
+                s.lock.unlock();
+            }
         }
     }
+
 }

@@ -111,7 +111,7 @@ internal class LambdaUdf(
         val gc = env.gc
         val acc = gc.aggGet(ctx)?.let(::unbox) ?: a.init.init()
         val next = a.inverse!!.step(acc, SqliteArgs(gc.args(argc, argv)))
-        gc.aggSet(ctx, box(next))
+        if (!gc.aggSet(ctx, box(next))) env.resultError(ctx, "out of memory (aggregate_context)")   // 조용히 틀린 값을 내지 않게
     }
 
     override fun xValue(env: CallbackEnv, ctx: Int) = guarded(env, ctx) {

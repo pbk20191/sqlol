@@ -33,7 +33,8 @@ internal object WorkerDbRuntimes {
     private var memory: Entry? = null
 
     fun openFile(path: Path, readOnly: Boolean): WorkerDbPort {
-        val abs = path.toAbsolutePath().normalize()
+        // 심볼릭 링크·대소문자가 다른 같은 파일이 다른 키가 되면 두 번째 런타임이 소유 락에서 실패한다 → 실제 경로
+        val abs = runCatching { path.toRealPath() }.getOrElse { path.toAbsolutePath().normalize() }
         val entry = lock.withLock {
             files.getOrPut(abs) {
                 val dir = abs.parent ?: error("절대 경로 필요: $abs")

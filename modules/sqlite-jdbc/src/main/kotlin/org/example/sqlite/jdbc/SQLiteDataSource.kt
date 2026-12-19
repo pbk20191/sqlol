@@ -552,11 +552,35 @@ open class SQLiteDataSource : DataSource {
         private fun openDB(url: String, origFileName: String, props: Properties): org.example.sqlite.jdbc.core.DB {
             val newProps = Properties().also { it.putAll(props) }
             var fileName = extractPragmasFromFilename(url, origFileName, newProps)
+            // `file:` URI (리뷰 2026-12-19) — 전엔 이름 그대로 호스트 상대 경로로 열어 `./file:/tmp/a.db` 를 만들었다.
+            // 우리 런타임은 URI 를 sqlite 에 넘기지 않으므로 여기서 풀어 둔다: mode=memory·:memory: → 메모리 DB,
+            // mode=ro → 읽기 전용, 그 밖의 URI 매개변수는 무시. 경로는 퍼센트 디코딩.
+            var uriReadOnly = false
+            if (fileName.startsWith("file:")) {
+                val q = fileName.indexOf('?')
+                var path = if (q < 0) fileName.substring(5) else fileName.substring(5, q)
+                val query = if (q < 0) "" else fileName.substring(q + 1)
+                val params = query.split('&').filter { it.isNotEmpty() }.associate {
+                    val kv = it.split('=', limit = 2); kv[0].lowercase() to kv.getOrElse(1) { "" }
+                }
+                if (path.startsWith("//")) {   // file://host/path — 호스트는 비었거나 localhost 만 (sqlite 와 같음)
+                    val slash = path.indexOf('/', 2)
+                    val host = if (slash < 0) path.substring(2) else path.substring(2, slash)
+                    if (host.isNotEmpty() && host != "localhost") throw SQLException("invalid uri authority: $host")
+                    path = if (slash < 0) "" else path.substring(slash)
+                }
+                path = java.net.URLDecoder.decode(path.replace("+", "%2B"), Charsets.UTF_8)
+                when (params["mode"]) {
+                    "memory" -> path = ":memory:"
+                    "ro" -> uriReadOnly = true
+                }
+                fileName = if (path.isEmpty()) "" else path
+            }
             val config = SQLiteConfig(newProps)
+            if (uriReadOnly) config.setReadOnly(true)
 
             if (fileName.isNotEmpty() &&
                 fileName != ":memory:" &&
-                !fileName.startsWith("file:") &&
                 !fileName.contains("mode=memory")
             ) {
                 fileName = if (fileName.startsWith(RESOURCE_NAME_PREFIX)) {

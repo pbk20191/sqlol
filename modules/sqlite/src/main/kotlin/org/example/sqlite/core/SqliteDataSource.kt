@@ -33,15 +33,10 @@ class SqliteDataSource @JvmOverloads constructor(
     private val options: SqliteOptions = SqliteOptions(),
 ) : AutoCloseable {
 
-    private val handle: RuntimeHandle =
-        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads, options.yieldEveryOps, options.attachDirs, options.linearMemory, options.memoryMode, SqliteExtension.mask(options.extensions))
+    private val handle: RuntimeHandle = openRuntimeHandle(hostDir, fileName, options)
     internal val rt: JvmVfsRuntime get() = handle.rt
     private val connections = ConcurrentHashMap.newKeySet<SqliteConnection>()
     private val closed = AtomicBoolean(false)
-
-    init {
-        rt.pageCache.enabled = options.jvmPageCache
-    }
 
     /** 커넥션 생성 — 워커를 그때그때 spawn (open+WAL+warmup 완료 후 반환). */
     fun getConnection(): SqliteConnection {
@@ -88,11 +83,12 @@ class SqliteDataSource @JvmOverloads constructor(
     /** 열려 있는 커넥션을 전부 닫고 런타임을 내린다 (단독 소유 락·임시 FS 반납은 [RuntimeHandle.close]). 멱등. */
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        try {
-            connections.toList().forEach { it.close() }
-        } finally {
-            handle.close()
-        }
+        // 커넥션 하나가 실패해도 나머지는 닫는다. 못 닫은 커넥션이 있으면 그 밑의 런타임은 닫지 않고 예외 —
+        // 다시 close 하면 남은 것부터 이어서 닫는다.
+        var err: Throwable? = null
+        connections.toList().forEach { c -> runCatching { c.close() }.onFailure { e -> if (err == null) err = e else err!!.addSuppressed(e) } }
+        err?.let { closed.set(false); throw it }
+        handle.close()
     }
 
     /**
@@ -190,6 +186,18 @@ class SqliteDataSource @JvmOverloads constructor(
             guestThreads: java.util.concurrent.Executor? = null,
             yieldEveryOps: Int = 0,
         ): IRuntimeHandle = openRuntimeHandle(hostDir, fileName, tempStore, fixedHeapMiB, guestThreads, yieldEveryOps)
+
+        /** [openRuntime] 의 옵션 전체판 — [SqliteDataSource] 와 같은 [SqliteOptions] 를 그대로 쓴다 (메모리 모드·확장·ATTACH 등). */
+        @InternalRuntimeApi
+        @JvmStatic
+        fun openRuntime(hostDir: Path, fileName: String, options: SqliteOptions): IRuntimeHandle = openRuntimeHandle(hostDir, fileName, options)
+
+        /** 옵션 → 런타임. [SqliteDataSource]·[SqliteWal]·JDBC 가 모두 이리로 와서 옵션이 경로마다 달리 빠지지 않는다. */
+        internal fun openRuntimeHandle(hostDir: Path, fileName: String, options: SqliteOptions): RuntimeHandle =
+            openRuntimeHandle(
+                hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads, options.yieldEveryOps,
+                options.attachDirs, options.linearMemory, options.memoryMode, SqliteExtension.mask(options.extensions),
+            ).also { it.rt.pageCache.enabled = options.jvmPageCache }
 
         internal fun openRuntimeHandle(
             hostDir: Path,
@@ -290,11 +298,6 @@ class SqliteConnection internal constructor(
     private val statements = ConcurrentHashMap.newKeySet<SqlitePreparedStatement>()
 
     /**
-     * 실행 중인 문장을 중단한다 (JDBC `Statement.cancel()` 대응) — 워커의 sqlite3* 에
-     * `sqlite3_interrupt` 플래그를 세워, 진행 중 문장이 rc=9(SQLITE_INTERRUPT)로 즉시 풀린다.
-     * 실행 중 문장이 없으면 no-op. 커넥션은 취소 후에도 계속 사용 가능.
-     */
-    /**
      * 런타임 로드 wasm 확장(§28 시제품)을 이 커넥션에 붙인다. SQL `load_extension()` 은 계속 막혀 있고 이 Java API 로만 붙는다.
      * 확장은 이 커넥션의 메모리·sqlite3 API 를 그대로 쓸 수 있으니 네이티브 확장과 같은 신뢰가 필요하다.
      */
@@ -304,8 +307,13 @@ class SqliteConnection internal constructor(
         check(rc == 0) { "확장 ${ext.name} 초기화 rc=$rc" }
     }
 
+    /**
+     * 실행 중인 문장을 중단한다 (JDBC `Statement.cancel()` 대응) — 워커의 sqlite3* 에
+     * `sqlite3_interrupt` 플래그를 세워, 진행 중 문장이 rc=9(SQLITE_INTERRUPT)로 즉시 풀린다.
+     * 실행 중 문장이 없으면 no-op. 커넥션은 취소 후에도 계속 사용 가능.
+     */
     fun cancel() {
-        rt.interruptDb(worker.dbPtr)
+        worker.interrupt()
     }
 
     /** ?-바인딩 prepared statement 생성 — stmt 는
@@ -423,9 +431,13 @@ class SqliteConnection internal constructor(
         statements.clear()
         try {
             worker.stop()
-        } finally {
-            if (ownsRuntime) runCatching { rt.close() }
-            ds.onConnectionClosed(this)
+        } catch (t: Throwable) {
+            // 워커를 못 닫았다(실행 중 문장이 끝나지 않음) — 런타임을 그 밑에서 닫지 않고, DataSource 목록에도 남겨
+            // 나중에 다시 닫을 수 있게 한다 (리뷰 2026-12-19: 전엔 영영 새었다).
+            closed.set(false)
+            throw t
         }
+        if (ownsRuntime) runCatching { rt.close() }
+        ds.onConnectionClosed(this)
     }
 }

@@ -1560,3 +1560,30 @@ endive 를 1.1.0 으로 올렸다 (코드 변경 없음, 전체 테스트·주�
 - `StaticExtensionsTest` 4개: 확장마다 실제 값 확인 (decimal_mul 은 BigInteger, sha3/sha1 은 JDK MessageDigest 와 비교),
   CSV 는 켰을 때 data= 와 DB 디렉터리 안 파일, NONE 은 함수 없음, 일부만 켜기.
 - 병합 후 전체 테스트, 세 모드 모두: core 통과, JDBC 470/471 (기존 root 권한 환경 1건).
+
+## §30. 전체 리뷰와 수정 (2026-12-19)
+
+세 갈래(런타임·생명주기 / 메모리·C·WAT / JDBC 연결부)로 나눠 읽고, 확인된 것만 고쳤다. 고칠 때마다 수정 전 코드에서
+실패하는 회귀 테스트를 먼저 확인했다.
+
+| 심각도 | 문제 | 수정 | 테스트 |
+|---|---|---|---|
+| 높음 | wal-index arena 가 공간을 돌려받지 않음 — 커넥션을 여닫기만 해도 공유 모드 255번째, 커넥션별 모드 ATTACH 15번째에 IOERR | `ShmArena`: 놓은 region 을 크기별 빈칸 목록으로 재사용, 첫 덩어리가 차면 shm_map 을 부른 인스턴스의 malloc 으로 덩어리 추가 | ShmArenaReuseTest |
+| 높음 | JDBC 훅·콜레이션 콜백(busy/progress/commit/rollback/update/collation) 예외가 wasm 프레임을 관통 — db 뮤텍스를 쥔 채, `__stack_pointer` 를 못 되돌린 채 풀림 (수정 전 재현: out of bounds / SQLITE_TOOBIG) | `WorkerDB.guarded`: 콜백 안에서 잡아 안전한 값(포기·중단·롤백·0) 반환, 포트 호출이 끝난 뒤 SQLException 으로 다시 던짐 | CallbackExceptionTest |
+| 중간 | BUSY 재시도가 200회 × busy_timeout (최대 ~17분 락), 다중 문장 `sqlite3_exec` 를 통째로 되풀이 (`INSERT a; INSERT b` 의 a 중복) | 재시도는 단일 문장·autocommit 일 때만, 첫 시도부터 1초 창 (`RetryPolicy.WINDOW_MS`). 다중 문장은 rc 를 그대로 | BusyRetryTest |
+| 중간 | wait/notify: notify 뒤에 온 대기자가 그 깨움을 가로챔 (endive 1.1.0 이 ByteArrayMemory 에서 고친 것과 같은 버그) | generation 카운터 이식, 빈 대기 상태는 맵에서 제거(dead 표시로 경합 처리), 큰 timeout 포화 덧셈 | MemoryWaitNotifyTest |
+| 중간 | 메모리 grow 가 OutOfMemoryError 를 던짐 — dlmalloc 이 libc 락을 쥔 채 빠져 다른 커넥션 malloc 이 막힐 수 있음 | 두 Memory 구현 모두 -1 반환 (malloc NULL → SQLITE_NOMEM) | — |
+| 중간 | `gc_collect` 누적기가 모듈 전역 — UDF 안에서 같은 커넥션으로 queryGc 하면 trap | 누적기 스택(`$saved`) + 결과 `$out`, 예외 시 `gc_abort` 로 한 단계 되돌림 | GcCollectReentryTest |
+| 중간 | `cancel` 과 `close` 가 겹치면 해제된 sqlite3* 에 interrupt | `SqliteWorker.interrupt()` 가 닫기와 j.u.c 락으로 배타 | — |
+| 중간 | 커넥션 close 가 60초 안에 락을 못 잡으면 영영 샘 (closed 로 표시·목록에서 빠짐·런타임은 그 밑에서 닫힘) | stop: 1초 뒤 실행 중 문장을 interrupt 하고 더 기다림, 실패하면 닫힘 표시를 되돌리고 런타임을 닫지 않음 (DataSource·SqliteWal·JDBC 포트 모두) | — |
+| 중간 | backup/restore 중 예외면 `sqlite3_backup_finish` 를 건너뜀 → 대상 db 가 락을 쥔 채 남음 | finally 로 | — |
+| 중간 | JDBC `file:` URI 를 상대 경로로 열어 `./file:/...` 를 만듦 | 경로 퍼센트 디코딩, `file://`(빈·localhost 호스트), mode=memory/ro | FileUriTest |
+| 낮음 | 옵션이 경로마다 빠짐 (`openRuntime`·`SqliteWal.open` 은 메모리 모드·확장·ATTACH·jvmPageCache 를 못 받음) | `openRuntimeHandle(dir, file, SqliteOptions)` 하나로 모음, `openRuntime(…, SqliteOptions)`, `SqliteWal.open(…, options)` | — |
+| 낮음 | 같은 UDF 중첩 호출이 바깥 호출의 context/argv 를 덮음 (JDBC) | 호출 상태 보관·복원 | — |
+| 낮음 | 그 밖: `SqliteWal(readers=0)` 허용, 런타임 생성 실패 시 WASI 누수, 어긋난 원자 연산이 trap 이 아님(Direct), 풀 커넥션 오류 이벤트가 안 감, malloc 0 미검사, xInverse NOMEM 무시, `by lazy` 모니터, JDBC 런타임 키가 실제 경로가 아님 | 각각 수정 | MemoryWaitNotifyTest(정렬) |
+
+남긴 것: JvmPageCache 파일 기록이 줄지 않음(DB 를 아주 많이 만드는 앱만 해당), GcBridge 진단 수치가 child 당 두 번 셈,
+per-connection 모드의 `cHeapUsedBytes` 가 base 런타임만 봄, rollback 저널 DB 의 PENDING 락 생략(기아만), JDBC 에서
+확장·메모리 모드를 URL 로 고를 수 없음(시스템 속성 `sqlol.memoryMode` 와 기본 확장).
+
+세 모드 전체: core 통과, JDBC 470/471 (기존 root 권한 환경 1건).

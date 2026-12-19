@@ -83,7 +83,7 @@ internal class ShmReplica(private val mem: Memory, private val hub: ShmHub, priv
     /** 디버그: 배타 슬롯 없이 사본이 바뀐 흔적 (있으면 "배타 락 아래에서만 쓴다" 가정이 틀린 것). */
     val untracked = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
-    fun map(name: String, iRegion: Int, szRegion: Int, bExtend: Int): Int {
+    fun map(name: String, iRegion: Int, szRegion: Int, bExtend: Int, grow: ((Int) -> Int)? = null): Int {
         val f = hub.file(name)
         f.lock.withLock {
             val rep = files.computeIfAbsent(name) { FileReplica() }
@@ -96,7 +96,7 @@ internal class ShmReplica(private val mem: Memory, private val hub: ShmHub, priv
                 f.regions[iRegion] = master
                 f.version++
             }
-            val ptr = arena.map(name, iRegion, szRegion, 1)
+            val ptr = arena.map(name, iRegion, szRegion, 1, grow)
             if (ptr == 0) return 0
             mem.write(ptr, master)
             while (rep.regions.size <= iRegion) rep.regions.add(null)

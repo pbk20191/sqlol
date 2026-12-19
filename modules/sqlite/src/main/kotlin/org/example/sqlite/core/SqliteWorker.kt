@@ -45,8 +45,17 @@ internal class SqliteWorker private constructor(
     /** 붙인 확장들의 정적 데이터 블록 (공유 선형 메모리의 malloc) — db 를 닫은 뒤 free. [lock] 아래에서만. */
     private val extStatic = ArrayList<Int>()
 
-    /** 워커 소유 sqlite3* — [JvmVfsRuntime.interruptDb] 의 대상 (락 없이 접근 가능 — 실행 중 취소용). */
-    val dbPtr: Int get() = session.db
+    /**
+     * 실행 중 문장 중단 (`sqlite3_interrupt`) — 워커 락을 거치지 않는다 (실행 중인 step 을 풀어야 하므로).
+     * 닫기와는 [dbGate] 로 배타: 닫힌 뒤(`sqlite3_close` 로 db 가 해제된 뒤)엔 아무것도 안 한다 — 전엔 cancel 과 close 가
+     * 겹치면 해제된(공유 모드면 남의 것이 된) 메모리에 썼다 (리뷰 2026-12-19).
+     */
+    fun interrupt() {
+        dbGate.withLock { if (!closed.get()) rt.interruptDb(session.db) }
+    }
+
+    /** [interrupt] 와 닫기의 배타 — 닫기가 closed 를 세우는 순간을 interrupt 가 건너뛰지 못하게. */
+    private val dbGate = ReentrantLock()
 
     private val closed = AtomicBoolean(false)
 
@@ -67,15 +76,19 @@ internal class SqliteWorker private constructor(
         run { s -> s.run(sql, isQuery, params) }
 
     /**
-     * 종료: 커넥션 close(guest) → park 해제 → VT join (= libc detached exit 완료). 멱등.
-     * in-flight 호출은 락으로 자연 대기 — 무한 문장은 [JvmVfsRuntime.interruptDb] 로 먼저 중단할 것.
+     * 종료: 커넥션 close(guest) → child 정리. 멱등.
+     * in-flight 호출은 락으로 대기한다 — 1초 안에 안 끝나면 [interrupt] 로 실행 중 문장을 중단시키고 더 기다린다.
+     * 그래도 못 잡으면 예외: 워커는 닫히지 않은 그대로라 호출자는 나중에 다시 닫을 수 있다.
      */
     fun stop() {
-        check(lock.tryLock(60, TimeUnit.SECONDS)) {
-            "워커 종료 대기 초과 — 실행 중 문장은 cancel(interruptDb)로 중단 가능; workerErrors=${rt.workerErrors}"
+        if (!lock.tryLock(1, TimeUnit.SECONDS)) {
+            interrupt()
+            check(lock.tryLock(60, TimeUnit.SECONDS)) {
+                "워커 종료 대기 초과 — 실행 중 문장을 중단시켰지만 끝나지 않았다; workerErrors=${rt.workerErrors}"
+            }
         }
         try {
-            if (!closed.compareAndSet(false, true)) return
+            if (!dbGate.withLock { closed.compareAndSet(false, true) }) return
             session.close()
             // 확장의 xDestroy 등은 sqlite3_close 안에서 끝났다 → 이제 정적 데이터를 돌려준다
             extStatic.forEach { session.x.free(it) }
@@ -163,6 +176,7 @@ internal class SqliteWorker private constructor(
                 x.free(buf)
                 bufCap = maxOf(b.size + 1, bufCap * 2)
                 buf = x.malloc(bufCap)
+                if (buf == 0) { bufCap = 0; throw SqliteNativeException(SQLITE_NOMEM, "SQL 버퍼 malloc($bufCap) 실패") }
             }
             mem.putBytes(buf, b, nulTerminate = true)
             return buf
@@ -301,12 +315,18 @@ internal class SqliteWorker private constructor(
 
         /**
          * 일시적 rc(BUSY/PROTOCOL) 재시도 루프 — [attempt] 가 null 을 반환하면 잠깐 재운 뒤 재시도.
+         * - 시간 기준: 첫 시도부터 [RetryPolicy.WINDOW_MS] 안에서만 다시 한다. 시도마다 SQLite busy handler 가 이미
+         *   busy_timeout 만큼 기다렸으므로 횟수로 세면 (전: 200회 × 5초) 락을 수 분씩 쥔다.
+         * - 트랜잭션 안(autocommit 꺼짐)이면 다시 하지 않는다: 같은 문장을 되풀이해도 스냅샷이 그대로라 풀리지 않고
+         *   (BUSY_SNAPSHOT), 트랜잭션을 어떻게 정리할지는 호출자 몫이다.
          * 소진 시 rc 보존 [SqliteNativeException] (JDBC 가 SQLITE_BUSY 로 매핑 가능 —
          * 프로그래밍 오류가 아니라 런타임 경합 고갈이므로 IllegalStateException 이 아니다).
          */
         private inline fun <T : Any> retryBusy(what: String, attempt: () -> T?): T {
-            repeat(RetryPolicy.MAX_TRIES) {
+            val deadline = System.nanoTime() + RetryPolicy.WINDOW_MS * 1_000_000
+            while (true) {
                 attempt()?.let { return it }
+                if (x.sqlite3GetAutocommit(db) == 0 || System.nanoTime() > deadline) break
                 Thread.sleep(RetryPolicy.SLEEP_MS)
             }
             throw SqliteNativeException(SQLITE_BUSY, "BUSY/PROTOCOL 지속: $what")
@@ -317,16 +337,18 @@ internal class SqliteWorker private constructor(
             if (rc == 0) "" else runCatching { mem.cstr(x.sqlite3Errmsg(db)).orEmpty() }.getOrDefault("?")
 
         /**
-         * 일시적 rc 는 재시도: BUSY(5) = 락 경합, PROTOCOL(15) = WAL 락 프로토콜 내부 재시도(~100회) 고갈 —
-         * 둘 다 트랜잭션 시작 전 실패라 재시도 안전.
+         * 일시적 rc(BUSY(5) = 락 경합, PROTOCOL(15) = WAL 락 프로토콜 내부 재시도 고갈)는 단일 문장일 때만 [retryBusy] 로 다시.
+         * 다중 문장(sqlite3_exec)은 다시 하지 않고 rc 를 돌려준다 — 앞 문장이 이미 autocommit 됐을 수 있어
+         * 통째로 다시 하면 `INSERT a; INSERT b` 가 a 를 두 번 넣는다 (리뷰 2026-12-19).
          */
         fun run(sql: String, isQuery: Boolean, params: List<Any?> = emptyList()): SqlResult {
             // DML/DDL(비쿼리)도 단일 문장이면 캐시된 stmt 경로 — 반복 INSERT 의 prepare 낭비 제거.
             // 다중 문장(';')은 prepare 가 첫 문장만 보므로 sqlite3_exec 폴백 — 단 바인딩은 stmt 전용이라
             // params 가 있으면 무조건 stmt 경로 (다중 문장+바인딩 조합은 비지원: 첫 문장만 실행됨).
             val cacheable = isQuery || params.isNotEmpty() || !sql.contains(';')
+            if (!cacheable) return SqlResult(exec(sql), 0L, "")
             return retryBusy(sql) {
-                val r = if (cacheable) query(sql, params) else SqlResult(exec(sql), 0L, "")
+                val r = query(sql, params)
                 if (r.rc == SQLITE_BUSY || r.rc == SQLITE_PROTOCOL) null else r
             }
         }
@@ -361,7 +383,7 @@ internal class SqliteWorker private constructor(
         }
 
         /** 이 child 위의 WasmGC 브리지 (지연 생성) — [queryRowsGc]/[forEachRow] 용. */
-        val gc: GcBridge by lazy { GcBridge(x) }
+        val gc: GcBridge by lazy(LazyThreadSafetyMode.PUBLICATION) { GcBridge(x) }   // 모니터 없이
 
         /**
          * [lease] 의 예외 버전 — BUSY/PROTOCOL 은 null (호출측 [retryBusy] 가 재시도). 빈 SQL(stmt 0)은 -1(SQLITE_ERROR).

@@ -66,6 +66,13 @@ abstract class Function {
         this.argCount = args
     }
 
+    /** 중첩 호출(본문이 같은 함수를 부르는 SQL 실행) 뒤 바깥 호출의 context/argv/argc 를 되돌리기 위한 보관·복원. */
+    internal fun callState(): Triple<Long, Long, Int> = Triple(contextPtr, valuePtr, argCount)
+
+    internal fun restoreCallState(st: Triple<Long, Long, Int>) {
+        contextPtr = st.first; valuePtr = st.second; argCount = st.third
+    }
+
     /**
      * Called by SQLite as a custom function. Should access arguments through `value_*(int)`, return
      * results with `result(*)` and throw errors with `error(String)`.

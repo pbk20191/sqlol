@@ -221,14 +221,26 @@ class JvmVfsRuntime internal constructor(
     internal val store: Store = Store().addImportValues(buildImports())
     private val importValues: ImportValues = store.toImportValues()
 
-    val main: Instance = Instance.builder(module)
-        .withMachineFactory { i -> if (singleThreaded) JvmVfsModuleSt.create(i) else JvmVfsModule.create(i) }
-        .withImportValues(importValues)
-        .withStart(false).withInitialize(true).build()
+    val main: Instance = failClosing {
+        Instance.builder(module)
+            .withMachineFactory { i -> if (singleThreaded) JvmVfsModuleSt.create(i) else JvmVfsModule.create(i) }
+            .withImportValues(importValues)
+            .withStart(false).withInitialize(true).build()
+    }
 
     val exports = JvmVfsModule_ModuleExports(main)
 
-    init {
+    /** 생성 도중 실패하면 이미 만든 WASI(열린 디렉터리)와 spawn 실행기를 닫고 다시 던진다 (리뷰 2026-12-19). */
+    private inline fun <T> failClosing(body: () -> T): T =
+        try { body() } catch (t: Throwable) {
+            runCatching { wasi.close() }
+            runCatching { spawnHandle.shutdown() }
+            throw t
+        }
+
+    init { failClosing { initGuest() } }
+
+    private fun initGuest() {
         exports._initialize()
         if (fixedHeapBytes > 0) {
             // sqlite3_initialize(= install_jvm_vfs 안의 vfs_register) 전에만 설정 가능
@@ -290,10 +302,12 @@ class JvmVfsRuntime internal constructor(
             hf("lock", 4) { _, a -> locks.lock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
             hf("unlock", 4) { _, a -> locks.unlock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
             hf("check_reserved", 3) { _, a -> locks.checkReserved(conn(a[0]), key(a[1], a[2])).toLong() },
-            hf("shm_map", 5) { _, a ->
+            hf("shm_map", 5) { i, a ->
                 val n = key(a[0], a[1])
-                (replica?.map(n, a[2].toInt(), a[3].toInt(), a[4].toInt())
-                    ?: arena.map(n, a[2].toInt(), a[3].toInt(), a[4].toInt())).toLong()
+                // 첫 덩어리가 차면 shm_map 을 부른 그 인스턴스(그 스레드의 스택)의 malloc 으로 더 받는다
+                val grow = { sz: Int -> i.exports().function("malloc").apply(sz.toLong())[0].toInt() }
+                (replica?.map(n, a[2].toInt(), a[3].toInt(), a[4].toInt(), grow)
+                    ?: arena.map(n, a[2].toInt(), a[3].toInt(), a[4].toInt(), grow)).toLong()
             },
             hf("shm_lock", 6) { _, a ->
                 val n = key(a[1], a[2]); val flags = a[5].toInt()
