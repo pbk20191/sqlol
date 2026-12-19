@@ -27,6 +27,8 @@ enum class TempStore {
  * @param guestThreads SQLite 가 스스로 만드는 스레드(`PRAGMA threads` 의 정렬 보조 스레드)를 돌릴 실행기 —
  *   bring your own thread. null = 런타임이 가상 스레드로 돌린다. 넘긴 실행기는 닫지 않는다. 작업이 끝까지 동시에
  *   돌 수 있어야 한다 (caller-runs·꽉 찬 고정 풀은 교착). 워커 커넥션 자체는 스레드를 쓰지 않는다 (§22).
+ * @param yieldEveryOps 0 보다 크면 SQLite VM 명령 이 개수마다, 호출 스레드가 가상 스레드일 때 `Thread.yield()` (§23).
+ *   가상 스레드 여러 개가 쿼리를 쉬지 않고 돌릴 때 다른 가상 스레드가 캐리어를 못 얻어 굶는 것을 막는다. 0 = 끔.
  */
 data class SqliteOptions @JvmOverloads constructor(
     val tempStore: TempStore = TempStore.DISK,
@@ -34,9 +36,11 @@ data class SqliteOptions @JvmOverloads constructor(
     val jvmPageCache: Boolean = true,
     val fixedHeapMiB: Int? = null,
     val guestThreads: java.util.concurrent.Executor? = null,
+    val yieldEveryOps: Int = 0,
 ) {
     init {
         require(cacheSizeKiB == null || cacheSizeKiB > 0) { "cacheSizeKiB must be > 0" }
         require(fixedHeapMiB == null || fixedHeapMiB in 1..1024) { "fixedHeapMiB must be in 1..1024" }
+        require(yieldEveryOps >= 0) { "yieldEveryOps must be >= 0" }
     }
 }

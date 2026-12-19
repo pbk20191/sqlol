@@ -53,12 +53,19 @@ import kotlin.concurrent.write
  *   작업은 SQLite 가 pthread_join 으로 기다리는 동안 끝까지 돌아야 하므로, 호출 스레드에서 바로 돌리거나(caller-runs)
  *   슬롯이 모자라 대기열에서 막히는 실행기는 교착된다. 거절(RejectedExecutionException)하면 그 spawn 만 실패하고
  *   SQLite 는 보조 스레드 없이 계속한다.
+ * @param yieldEveryOps 0 보다 크면 워커 커넥션마다 SQLite progress handler 를 VM 명령 이 개수마다 걸어, 호출 스레드가
+ *   **가상 스레드일 때만** `Thread.yield()` 한다 (§23). 오래 도는 쿼리가 캐리어를 독점해 다른 가상 스레드(예: 락을 기다리던
+ *   writer)가 굶는 것을 막는다. 플랫폼 스레드에선 콜백만 불리고 양보하지 않는다. 0 = 끔.
  */
 class JvmVfsRuntime @JvmOverloads constructor(
     preopens: Map<String, Path> = emptyMap(),
     val fixedHeapBytes: Int = 0,
     guestThreads: Executor? = null,
+    val yieldEveryOps: Int = 0,
 ) : AutoCloseable {
+
+    /** progress handler 로 실제 양보한 횟수 (진단·측정). */
+    val vtYields = java.util.concurrent.atomic.LongAdder()
 
     /**
      * 공유 linear memory — [ByteArrayMemory] 는 벌크가 원래 절대 인덱스(`System.arraycopy`)라
@@ -316,7 +323,11 @@ class JvmVfsRuntime @JvmOverloads constructor(
                 longArrayOf(cb.busy(a[0].toInt()).callback(a[1].toInt()).toLong())
             },
             HostFunction("env", "xProgress", listOf(i32), listOf(i32)) { _, a ->
-                longArrayOf(cb.progress(a[0].toInt()).progress().toLong())
+                // §23: 가상 스레드면 여기서 캐리어를 내어 준다 (wasm 프레임도 전부 Java 프레임이라 unmount 가능).
+                // 사용자 progress handler 가 걸린 동안에도 같은 지점에서 양보한다.
+                if (yieldEveryOps > 0 && Thread.currentThread().isVirtual) { vtYields.increment(); Thread.yield() }
+                val k = a[0].toInt()
+                longArrayOf(if (k == YIELD_ONLY_KEY) 0L else cb.progress(k).progress().toLong())
             },
             HostFunction("env", "xCommit", listOf(i32), listOf(i32)) { _, a ->
                 longArrayOf(cb.commit(a[0].toInt()).commit().toLong())
@@ -499,6 +510,12 @@ class JvmVfsRuntime @JvmOverloads constructor(
     internal fun newWorker(guestPath: String, flags: OpenFlags = OpenFlags.DEFAULT): SqliteWorker =
         spawnLock.withLock { SqliteWorker.spawn(this, guestPath, flags) }
 
+    /** 워커 커넥션에 양보 전용 progress handler 를 건다 (켜져 있을 때만). 사용자 handler 해제 때도 이걸로 되돌린다. */
+    internal fun installYield(x: JvmVfsModule_ModuleExports, db: Int) {
+        if (yieldEveryOps > 0) x.sqlite3ProgressHandler(db, yieldEveryOps, cbPtrs.xProgress, YIELD_ONLY_KEY)
+        else x.sqlite3ProgressHandler(db, 0, 0, 0)
+    }
+
     /** WASI(in-flight I/O 와 배타) + sorter/워커 VT executor 종료. 워커는 호출측이 먼저 닫는다 ([RuntimeHandle]). */
     override fun close() {
         try {
@@ -510,6 +527,8 @@ class JvmVfsRuntime @JvmOverloads constructor(
 
     companion object {
         private const val INITIAL_PAGES = 512
+        /** 양보 전용 progress handler 의 user_data — [JvmCallbacks] 키(1부터)와 겹치지 않는다. */
+        internal const val YIELD_ONLY_KEY = -1
         private const val MAX_PAGES = 32768
         private const val ARENA_BYTES = 8 * 1024 * 1024
         /** memsys5 최소 할당 단위 — 작은 할당은 lookaside 가 받으므로 64B 면 제어 바이트 오버헤드 ~1.5%. */

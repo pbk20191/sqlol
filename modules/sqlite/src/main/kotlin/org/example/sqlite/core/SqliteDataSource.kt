@@ -34,7 +34,7 @@ class SqliteDataSource @JvmOverloads constructor(
 ) : AutoCloseable {
 
     private val handle: RuntimeHandle =
-        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads)
+        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads, options.yieldEveryOps)
     internal val rt: JvmVfsRuntime get() = handle.rt
     private val connections = ConcurrentHashMap.newKeySet<SqliteConnection>()
     private val closed = AtomicBoolean(false)
@@ -143,7 +143,8 @@ class SqliteDataSource @JvmOverloads constructor(
             tempStore: TempStore = TempStore.DISK,
             fixedHeapMiB: Int = 0,
             guestThreads: java.util.concurrent.Executor? = null,
-        ): IRuntimeHandle = openRuntimeHandle(hostDir, fileName, tempStore, fixedHeapMiB, guestThreads)
+            yieldEveryOps: Int = 0,
+        ): IRuntimeHandle = openRuntimeHandle(hostDir, fileName, tempStore, fixedHeapMiB, guestThreads, yieldEveryOps)
 
         internal fun openRuntimeHandle(
             hostDir: Path,
@@ -151,6 +152,7 @@ class SqliteDataSource @JvmOverloads constructor(
             tempStore: TempStore = TempStore.DISK,
             fixedHeapMiB: Int = 0,
             guestThreads: java.util.concurrent.Executor? = null,
+            yieldEveryOps: Int = 0,
         ): RuntimeHandle {
             val ownerLock = DbOwnerLock.acquire(hostDir, fileName)
             var tmpFs: java.nio.file.FileSystem? = null
@@ -159,7 +161,7 @@ class SqliteDataSource @JvmOverloads constructor(
                     TempStore.DISK -> hostDir.resolve(".tmp").also { Files.createDirectories(it) }
                     TempStore.JVM_HEAP -> heapTmpDir().also { tmpFs = it.fileSystem }
                 }
-                val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), fixedHeapMiB * 1024 * 1024, guestThreads)
+                val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), fixedHeapMiB * 1024 * 1024, guestThreads, yieldEveryOps)
                 try {
                     val guestPath = "/db/$fileName"
                     val init = rt.openDb(guestPath)
