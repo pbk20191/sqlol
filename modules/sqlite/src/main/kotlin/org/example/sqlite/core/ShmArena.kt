@@ -11,6 +11,7 @@ import kotlin.concurrent.withLock
  */
 internal class ShmArena(private val mem: Memory) {
     var base = 0                    // arena 시작 주소(공유 메모리). 사용 전 설정
+    var capacity = Int.MAX_VALUE    // arena 크기 (바이트) — 넘으면 0 (SQLITE_IOERR_SHMMAP)
     private var cursor = 0
 
     private val lock = ReentrantLock()
@@ -21,6 +22,7 @@ internal class ShmArena(private val mem: Memory) {
             val key = "$name#$iRegion"
             regions[key]?.let { return it }
             if (bExtend == 0) return 0
+            if (cursor.toLong() + szRegion > capacity) return 0
             val ptr = base + cursor
             cursor += (szRegion + 15) and 0xF.inv()
             mem.fill(0, ptr, ptr + szRegion)   // stateless 벌크 Memory 전제 — fill 도 position 무접촉

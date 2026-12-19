@@ -1181,3 +1181,60 @@ close 플래그는 전부 `AtomicBoolean.compareAndSet` (SqliteWorker/WorkerDbPo
 - 런타임마다 `Store` 하나(`JvmVfsRuntime.store`)에 WASI·thread-spawn·VFS·페이지 캐시·GC 브리지 호스트 함수와 공유 메모리를 등록하고,
   main 과 모든 child 가 그 `toImportValues()` 한 벌로 인스턴스화된다. child 마다 parent 의 `imports().functions()` 를 다시 모으던 코드 제거.
 - Store 는 import 레지스트리일 뿐 인스턴스 풀링·스레드 안전은 없다 (javap 확인). 커넥션별 메모리 같은 변형은 이 Store 를 복사해 메모리만 바꾸는 식으로 붙인다.
+
+
+## §21. 시제품 — 커넥션별 선형 메모리 + 다중 커넥션 WAL (브랜치 `per-conn-memory`, 2026-12-19)
+
+기본 경로(공유 memory 0 하나)는 그대로 두고, 옵션으로 **커넥션마다 자기 `JvmVfsRuntime`(= 자기 memory 0)** 을 쓰는 모드를 붙였다.
+SQLite 전역 상태·C 힙·WASI fd 표가 커넥션마다 따로라 여러 프로세스가 한 파일을 여는 것과 같고, 공유하는 건 `SharedVfs` 하나:
+파일·shm 락(`JvmVfsLocks`, conn 키 = 런타임 번호 << 32 | 파일 핸들), wal-index 원본(`ShmHub`), JVM 힙 페이지 캐시.
+진입점: `IsolatedWalGroup(dir, file).connect()` (internal, 시제품).
+
+### wal-index 공유 방식 — 원래 안에서 바꾼 것
+- 처음 안(Binaryen/WAT 로 wal.c 의 load/store 를 주소 범위 검사 후 memory 1 로 돌리기)은 쓰지 않았다. wal.c 는 amalgamation 안에서
+  인라인되어 함수 경계로 잡히지 않고, 헤더 복사가 memcpy/`memory.copy` 를 거치며, 범위 검사는 모듈 전체 접근에 비용을 붙인다.
+- 대신 **사본 + 원본 동기화(release consistency)**: xShmMap 은 자기 메모리의 작은 arena(512KiB)에 사본을 주고, JVM 힙의 원본과
+  shm 락을 잡은 직후(당기기)·풀기 직전(밀기)·`xShmBarrier`(os_jvm.c 가 이 모드에서만 `vfs.shm_barrier` 호출) 때 맞춘다.
+  wal.c 의 wal-index 쓰기는 전부 배타 shm 슬롯 아래이고(헤더·해시 = WRITE, read mark = 그 READ 슬롯, nBackfill = CKPT),
+  락 없이 읽는 헤더는 두 벌 비교 + 락 잡은 뒤 재확인이라 이 규율로 실제 공유 메모리와 같은 결과가 난다. `-Dsqlol.shmcheck=true` 로
+  "배타 슬롯 없이 사본이 바뀐 적" 을 검사 — 4w+4r 부하에서 0건.
+- 3-way 병합: twin(마지막 동기화 내용) 대비 사본이 다른 바이트 = 내가 쓴 것 → 원본, 원본이 다른 바이트 = 남이 쓴 것 → 사본.
+  배타 슬롯을 쥔 적이 있을 때만 사본을 훑고, 원본 버전이 그대로면 아무것도 안 한다 (sync 의 60~99% 가 이 빠른 길).
+- C 쪽: `jvm_set_shm_sync` export + `vfs.shm_barrier` import. 모듈 최소 메모리 32MiB → 4MiB (커넥션마다 32MiB 를 미리 잡지 않게,
+  기본 모드는 여전히 512 페이지로 만든다).
+
+### 측정 (`IsolatedWalBenchTest`, `-Dsqlol.bench=true`, 4코어, 플랫폼 스레드, 둘 다 같은 워커 경로·busy_timeout=5000)
+| 부하 | 공유 메모리 | 커넥션별 |
+|------|------------|---------|
+| 1 writer × 2000 tx | 3798 tx/s | 3603 tx/s (-5%) |
+| 4 writer × 500 + 4 reader | 쓰기 381~449 tx/s, 읽기 402~483 q/s | 쓰기 946~1136 tx/s, 읽기 2005~2530 q/s |
+| 1 writer × 1000 + 8 reader | 쓰기 530~753, 읽기 302~332 | 쓰기 832~835, 읽기 2243~2248 |
+| 단일 커넥션 점 조회 | 474 µs/건 | 468 µs/건 (둘 다 매번 다른 SQL 이라 prepare 가 지배) |
+- 동기화 비용: 실제로 비교·복사한 sync 1회 = 락 안 7~15µs (대기 포함 10~18µs). writer tx 당 약 3회 → tx 당 30~45µs.
+  읽기는 대부분 건너뜀. 4w+4r 전체에서 sync 락 안 합계 143~172ms / 벽시계 1.8~2.1s. 밀기 ~84KiB, 당기기 ~250KiB.
+- 동시 부하에서 커넥션별이 2.5~7배 빠른 이유는 **추정**: 공유 모드는 한 프로세스라 libc malloc·SQLite 전역 뮤텍스(memsys/pcache)와
+  endive 의 atomic wait(1.0.1 의 늦은 notify 유실 #107 — dummy_wip 기록)를 같이 탄다. 미확인.
+- 메모리: 커넥션당 선형 메모리 4MiB(정렬 등으로 커지면 그만큼) + 인스턴스·WASI 약 0.7MiB. 8 커넥션 32MiB vs 공유 40MiB.
+
+### 메모리 회수 (선형 메모리는 줄지 않는다)
+- 커넥션별 모드는 **커넥션을 닫으면 그 메모리가 통째로 GC** 된다: 큰 정렬(cache_size 64MiB) 뒤 선형 4→68→4MiB, 힙 124→57MiB.
+  공유 모드는 40→102→102MiB, 힙 156→156MiB (런타임이 살아 있는 한 최고 수위 유지). → 회수 = 커넥션 재활용 정책
+  (예: 풀이 메모리가 큰 커넥션을 닫고 새로 연다). 추가 비용 0.
+- 검토만 한 것:
+  - `memory.discard` 제안: endive `Memory` 인터페이스·opcode 에 없음 (1.0.1 jar 확인), wasi-sdk 도 안 낸다.
+  - madvise 류 해제 import: AOT 코드가 `Memory` **인터페이스**로 메모리를 부른다(`invokeinterface Memory.readInt` 등, 생성 클래스 javap)
+    → 직접 만든 `Memory` 구현을 import 메모리로 넘길 수 있다. 64KiB 페이지를 공유 0-페이지로 바꾸고 쓰기 때 CAS 로 새로 만드는 방식이면
+    읽기 비용 0, 쓰기마다 참조 비교 1회. 해제 시점은 SQLite 할당기 래퍼(SQLITE_CONFIG_MALLOC)의 xFree 에서 **free 전에**(재사용 경합 방지)
+    청크 안쪽 페이지만. 단점: `ByteArrayMemory` 가 final 이라 atomics·wait/notify·grow·초기화까지 약 400~500줄을 새로 써야 하고
+    (wait/notify 도 모니터 없이), 공유 모드에서 이 이득을 노리는 경우에만 의미가 있다. 이번엔 만들지 않음.
+  - 인스턴스 재생성: 커넥션별 모드에선 위의 "닫고 새로 열기" 가 곧 이것.
+
+### 함정 (발견·수정)
+- **가상 스레드 캐리어 굶주림**: JDK 25 는 가상 스레드를 시간으로 선점하지 않는다. 테스트의 reader 가상 스레드 4개가 SQL 을 쉬지 않고
+  연달아 돌리면(wasm 실행은 순수 계산이라 블로킹이 없다) 4코어 캐리어를 다 차지하고, JVM 락이나 busy handler 에서 잠깐 park 한 writer
+  가상 스레드가 다시 올라갈 캐리어가 없어 30초 BUSY·무한 대기. 진단: 멈춘 동안 reader 조회 수는 계속 늘고 writer 만 멈춘다
+  (스레드 덤프의 "atomic read" 는 VDBE 가 매 단계 읽는 interrupt 플래그였다 — 락 스핀이 아님). 모니터 고정 문제도 아니다
+  (JEP 491, 우리 코드엔 모니터 없음). 처음엔 사본이 오래돼서라고 의심했지만 "건너뛰기 끔"(늘 당기기)에서도 똑같이 재현 → 사본 문제가 아님.
+  테스트를 플랫폼 스레드로 바꿔 해결. 기본 모드도 같은 성질 (계산이 긴 작업 > 캐리어 수일 때) — 처방은 플랫폼 스레드,
+  캐리어 수 늘리기, 문장 사이 `Thread.yield()`.
+- `ShmArena` 에 용량 검사 추가 (넘으면 0 = SQLITE_IOERR_SHMMAP).

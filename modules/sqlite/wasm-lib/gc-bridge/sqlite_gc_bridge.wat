@@ -29,7 +29,7 @@
     ;; 호스트 싱크는 이 컨텍스트로 소비자 객체를 직접 받는다 → ThreadLocal/전역 레지스트리 없음.
     (type $sink (func (param externref) (param anyref) (result i32))))
 
-  (import "sqlite" "memory" (memory $heap 512 32768 shared))
+  (import "sqlite" "memory" (memory $heap 64 32768 shared))
 
   (import "sqlite" "sqlite3_step" (func $step (param i32) (result i32)))
   (import "sqlite" "sqlite3_column_count" (func $column_count (param i32) (result i32)))

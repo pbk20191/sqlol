@@ -153,4 +153,5 @@ tasks.test {
     useJUnitPlatform()
     // 수동 벤치 스위치 (예: StringCodecBenchTest) — `-Dsqlol.bench=true` 를 테스트 JVM 으로 전달
     System.getProperty("sqlol.bench")?.let { systemProperty("sqlol.bench", it) }
+    System.getProperty("sqlol.shmcheck")?.let { systemProperty("sqlol.shmcheck", it) }
 }

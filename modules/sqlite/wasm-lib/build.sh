@@ -56,7 +56,7 @@ FEATURES=(
   -I"$AMALG"
 "$CLANG" --target=wasm32-wasi-threads -pthread -mexec-model=reactor \
   -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/os_jvm.o" "$OUT/helpers.o" \
-  -Wl,--shared-memory,--import-memory,--export-memory,--export-all,--allow-undefined,--initial-memory=33554432,--max-memory=2147483648
+  -Wl,--shared-memory,--import-memory,--export-memory,--export-all,--allow-undefined,--initial-memory=4194304,--max-memory=2147483648
 
 # ── ③ WasmGC 브리지(WAT) 를 합성 → 단일 모듈 ───────────────────────────────
 # clang 은 WasmGC 를 못 내므로 GC 쪽은 손으로 쓴 WAT. "sqlite" 이름으로 위 모듈의 export(sqlite3_*)를
