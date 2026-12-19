@@ -530,6 +530,21 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
         }
     }
 
+    /** 가상 테이블 모듈 등록 (core §30) — create_function 과 같은 경로. */
+    fun createModule(name: String, module: org.example.sqlite.core.VirtualTableModule, eponymousOnly: Boolean): Int {
+        lock.withLock {
+            val p = port()
+            return call { p.createModule(name, module, eponymousOnly) }
+        }
+    }
+
+    fun dropModule(name: String): Int {
+        lock.withLock {
+            val p = port()
+            return call { p.dropModule(name) }
+        }
+    }
+
     @Throws(SQLException::class)
     public override fun destroy_function(name: String): Int {
         lock.withLock {

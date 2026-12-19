@@ -92,7 +92,7 @@
 > 레버는 redline 이 아니라 **Chicory 바이트코드 AOT 자체 최적화/업스트림**(③과 묶임). ② 크래시 복구
 > 테스트 **완료 ✓**(§13 — wal-index 재구성/찢어진 프레임/stale 락/진짜 kill-9 4종). 다음 리드 =
 > ③ Chicory 업스트림 이슈 (함정 3) ④ sqlite4j 업스트림 기여 (THREADSAFE=1 반증 + 함정 4 — 그들도
-> lib.malloc+FREEONCLOSE 패턴) ⑤ SqliteWal 빌림 API 공개 / mainLock 도메인 재검토.
+> lib.malloc+FREEONCLOSE 패턴) ⑤ SqliteWal 빌림 API 공개 / mainLock 도메인 재검토. (2026-12-19: JVM 가상 테이블 §30 완료 — 다음: xFindFunction/xShadowName.)
 >
 > **역사적 § 포인터:** §9 부트스트랩 원리 / §9.1 시간순 증거 로그(클로저→바인딩→ResultSet→detached→
 > ScopedValue) / **§9.2 park-carrier(현행 모델)** / §10 생태계(sqlite4j·redline·ZeroFs) / §11 JDBC 벤더링 /
@@ -1562,7 +1562,46 @@ endive 를 1.1.0 으로 올렸다 (코드 변경 없음, 전체 테스트·주�
 | CStrings cstrlen(readLong) + readString | 62.9 | 49.3 | 58.6 | 262 |
 | SegmentMemory.readCString | **12.6** | **15.1** | **23.0** | **128** |
 
-## §30. JVM 가상 테이블 (2026-12-19, per-conn-memory) — 진행 중
+## §30. JVM 가상 테이블 (2026-12-19, per-conn-memory)
+
+설계: `docs/superpowers/specs/2026-12-19-jvm-virtual-tables-design.md`, 계획: `docs/superpowers/plans/2026-12-19-jvm-virtual-tables.md`.
+
+**경로** (UDF §19 와 같은 모양): SQLite → `helpers.c` 트램펄린 21개 (`sqlite3_module` 2개: 일반 / eponymous 전용 `xCreate=0`)
+→ 브리지 `gc_vt(op, h, a..e)` → host import `host.vt(env, obj, op, a..e) : rc` → `VtabDispatch` → 사용자 객체.
+- 슬롯: 모듈·테이블 = 등록 슬롯(`gc_fn_put` / `gc_udf_destroy`, `$fnlive`), 커서 = 일시 슬롯(`gc_obj_put` / `gc_obj_drop`, `$live`).
+- 메모리 (불변식 4): `jvm_vtab{base, h@12}`/`jvm_vcursor{base, h@4}` 는 C 가 sqlite3_malloc/free. zErrMsg·*pzErr·idxStr 은
+  C 헬퍼(`jvm_vt_set_error`, `jvm_set_errmsg`, `jvm_index_set_idxstr`)가 sqlite3_mprintf. `sqlite3_vtab_config` 는 가변 인자라 `jvm_vtab_config` 래퍼.
+- `sqlite3_index_info` 오프셋은 helpers.c `_Static_assert` 로 고정 (Kotlin `IndexInfo` 와 짝).
+- 예외는 wasm 을 관통하지 않는다: rc + 메시지. **xEof 는 오류를 못 돌려주므로** eof 예외는 커서에 보관 → "끝 아님" → 다음
+  column/rowid/next 에서 던져 문장 오류로.
+- **SQLite 는 CREATE VIRTUAL TABLE 에서도 xBegin/xSync/xCommit 을 부른다** (새 테이블을 트랜잭션에 넣음) — 읽기 전용 모듈도 훅이 있어야 한다 (기본 no-op).
+- **실패한 문장은 문장 단위 세이브포인트(xSavepoint/xRollbackTo)로 되돌린다** — 쓰기 컬렉션 테이블이 이걸로 명시적 트랜잭션 안의 실패 문장만 되감는다 (테스트로 확인).
+
+**API** (`org.example.sqlite.core`)
+- 저수준: `VirtualTableModule`/`VirtualTable`/`VirtualCursor`, `IndexInfo`(제약·정렬·columnsUsed·distinct, Constraint.use/
+  useAsInList/rhsValue/collation, idxNum/idxStr/orderByConsumed/estimatedCost/estimatedRows/uniqueScan), `FilterArgs.inValues`,
+  `VtabUpdate`(Insert/Update/Delete + Unchanged — key 는 rowid 또는 WITHOUT ROWID 의 PRIMARY KEY), `VtabContext.config/onConflict`,
+  `ColumnContext.noChange`, `VtabException(rc)`/`VtabConstraintException`. `SqliteConnection.createModule/dropModule`.
+- 편의: `createTableFunction(name, columns, params: List<TableParam>) { args -> rows }` (eponymous, HIDDEN 파라미터 컬럼,
+  기본값, 조인 인자, 필수 인자 누락 = `range: missing argument 'stop'`),
+  `createCollectionTable(name, Iterable<T>, columns)` (라이브 읽기), `createCollectionTable(name, MutableMap<Long, T>, columns, toEntity)`
+  (rowid = 키, rowid EQ 조회, 되돌리기 로그로 ROLLBACK·ROLLBACK TO·실패 문장 반영).
+- JDBC: `org.example.sqlite.jdbc.VirtualTables.create(conn, name, module[, eponymousOnly])`/`drop`. `sqlite-jdbc` 는 코어를 `api` 로 의존.
+- 등록은 커넥션별. 콜백 안에서 같은 커넥션으로 SQL 실행은 미지원.
+
+**측정** (`VirtualTableBenchTest`, `-Dsqlol.bench=true`, 100만 행 `sum`, JDK 25)
+| | ms | ns/행 |
+|---|---|---|
+| 테이블 값 함수 `range(1, 1e6)` | 1089 | 1089 |
+| 재귀 CTE | 6450 | 6450 |
+| 컬렉션 테이블 (`List<Long>`) | 1091 | 1091 |
+| 실제 테이블 스캔 (페이지 캐시 경유) | 1569 | 1569 |
+- 행당 경계 비용(xNext+xEof+xColumn ≈ 3회 wasm→JVM)이 1µs 남짓 — 같은 값을 SQL 로 만드는 재귀 CTE 보다 6배 빠르다.
+
+**검증**: `VirtualTableTest`(14) · `VirtualTableWriteTest`(7) · `TableFunctionTest`(5) · `CollectionTableTest`(5) ·
+`VirtualTableModesTest`(SHARED/PER_CONNECTION/PER_CONNECTION_NO_THREADS × 커넥션 6 동시) · JDBC `VirtualTablesJdbcTest`(2).
+
+**남은 것**: xFindFunction(함수 오버로드), xShadowName(숨은 저장 테이블 보호), xIntegrity, 콜백 안 SQL 실행, DataSource 수준 자동 등록.
 
 **툴체인 갱신 (기능 변화 없는 기준선 재빌드)**: wasi-sdk-34 + binaryen version_134 + wasm-tools 1.264.
 - wasi-sdk-34 는 `wasm32-wasi-threads` 별칭을 없앴다 → build.sh 가 `wasm32-wasip1-threads` (같은 타깃, 33 에서도 유효).
