@@ -1309,3 +1309,55 @@ close 플래그는 전부 `AtomicBoolean.compareAndSet` (SqliteWorker/WorkerDbPo
     (direct 는 작은 힙 객체 뒤에 숨어 있어 GC 가 늦게 돌면 Cleaner 도 늦다 — 측정에선 System.gc 로 강제).
   - 공유 모드: reader 가 많으면 SQLite 뮤텍스 주소에 락이 몰려 HEAP 읽기가 무너진다 (8r: 24k → 0.85k q/s). 공유 모드는 DIRECT.
 - 마이크로 (`MemoryBackendBenchTest`): 순차 int — BYTE_ARRAY 83ms, DIRECT 104, HEAP 88 / 원자 증가 8M 경합 — 1282, 388, 313ms.
+
+
+## §28. SQLite 확장 로더 — 조사와 방향 (2026-12-19)
+
+### SQLite 쪽 구조
+- `sqlite3_load_extension(db, file, proc)` / SQL `load_extension()`: `SQLITE_LoadExtension` 플래그가 꺼져 있으면 "not authorized" (기본 꺼짐).
+  켜는 법은 `sqlite3_enable_load_extension` 또는 `sqlite3_db_config(SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION)` — 후자는 **C API 만** 켜고 SQL 함수는 계속 막는다.
+  파일은 VFS 의 `xDlOpen/xDlSym/xDlClose` 로 연다. 진입점은 `proc` → `sqlite3_extension_init` → 파일명에서 만든 `sqlite3_<이름>_init` 순.
+- 진입점 `int init(sqlite3*, char **pzErrMsg, const sqlite3_api_routines *pApi)`. 로드형 확장(SQLITE_CORE 아님)은 sqlite3 API 를
+  전부 `pApi->xxx` 함수 포인터(약 280개 필드)로 부른다 → 호스트 함수 테이블 인덱스로 `call_indirect`.
+- `sqlite3_auto_extension(init)`: 이후 모든 `sqlite3_open` 이 그 커넥션에 init 을 부른다. **`SQLITE_OMIT_LOAD_EXTENSION` 이어도 남는다** (우리 빌드).
+  정적 링크 확장은 `-DSQLITE_CORE` 로 컴파일하면 `pApi` 를 안 쓰고 직접 호출한다.
+
+### 우리 구조에서의 제약 (실측·코드 확인)
+- 우리 빌드는 `SQLITE_OMIT_LOAD_EXTENSION=1` — `sqlite3Apis` 표와 load_extension 경로가 없다. 런타임 로드를 하려면 켜야 한다.
+- 함수 테이블은 모듈 정의 `790 790` (고정) — 확장 함수 자리가 없다. `-Wl,--growable-table` 필요 (dummy_wip §14 에서 실측).
+- **테이블과 `__stack_pointer` 는 인스턴스마다 따로**다 (child = 커넥션마다 하나, 모듈 정의 테이블이라 import 가 아님). PIC side module 은
+  호출자의 SP 를 import 하고 sqlite 가 그 함수 포인터를 공유 메모리에 저장하므로, 공유 모드에선 **확장 인스턴스를 child 마다 하나씩** 만들어
+  각 child 의 테이블·SP 에 묶어야 한다 (dummy_wip 불변식 8: SP 를 공유하면 20만 회 중 20만 회 스택 오염).
+- endive AOT 의 `call_indirect` 는 다른 인스턴스 항목을 `Instance.getMachine().call(long[])` 범용 경로로 부른다 (같은 인스턴스는 직접 호출) —
+  확장 함수 호출마다 배열 박싱·인터페이스 호출이 붙는다. **endive 1.0.1(지금)은 모듈 간 call_indirect 를 타입 인덱스 숫자로 비교해 거부**한다
+  (1.1.0 에서 수정, dummy_wip 실측).
+- 런타임에 받은 wasm 은 빌드 타임 AOT 가 안 된다: endive 인터프리터(느림) 또는 런타임 컴파일러(로드 때 바이트코드 생성 — 시간·메타스페이스).
+  컴파일 결과는 모듈 단위로 재사용 가능하니 JVM 당 1회, 인스턴스화는 커넥션마다.
+- 툴체인: threads 타깃 PIC 확장은 wasi-sdk 34 부터 링크되지만, **배포 `libc.a` 가 PIC 가 아니라** `strtod`·`bsearch` 같은 libc 를 쓰는
+  실물 확장(sqlite-vec)이 링크되지 않는다 → main 이 그 심볼들을 export(`-Wl,-u,...`)하거나 wasi-libc 를 PIC threads 로 직접 빌드. dummy_wip 는
+  이 이유로 로더를 **동결**했다 (명세 구현·end-to-end 그린, 재개 조건 = PIC threads libc).
+
+### 선택지
+| | (a) 정적 링크 | (b) 런타임 wasm 로드 | (c) Java 확장 (GC 브리지) |
+|---|---|---|---|
+| 형태 | 확장 C 를 sqlite3_unit.c 와 같이 `-DSQLITE_CORE` 로 빌드, `install_jvm_vfs` 에서 `sqlite3_auto_extension` 등록 (켜고 끄기는 옵션) | dylink side module 을 `--growable-table` 테이블·공유 메모리에 붙임 (dummy_wip 로더) | `createFunction`/`createAggregate`/윈도/콜레이션 (있음), vtab·VFS 는 C 트램펄린 + 호스트 콜백 (없음) |
+| 성능 | 최상: AOT, 같은 인스턴스 직접 호출 | 확장 호출마다 교차 인스턴스 범용 호출 + 인터프리터/런타임 컴파일 | 호출마다 wasm↔JVM 크로싱 (UDF 수준) |
+| 공유 모드 | 그대로 | child 마다 확장 인스턴스 + 데이터 1회 배치 (팬아웃) | 그대로 |
+| 커넥션별 모드 (§27) | 그대로 (모듈에 들어 있음) | 커넥션(런타임)마다 데이터 배치·ctor·인스턴스화 → 커넥션 열기 비용 증가 | 그대로 |
+| 전문화 모드 (스레드 없음) | 그대로 (st 빌드에도 같이 링크) | 오히려 단순: 인스턴스 하나, SP 바인딩·팬아웃 없음. 대신 non-threads PIC 확장 별도 빌드 | 그대로 |
+| 비용 | 확장마다 wasm·AOT 크기, 재빌드 필요 | 로더 유지 + endive 1.1.0 + 툴체인 문제 | vtab/VFS 트램펄린 작성 |
+
+### 보안
+- wasm 확장은 JVM 밖으로 나가진 못하지만, **같은 linear memory 전체**(DB 페이지 캐시, 공유 모드면 다른 커넥션의 상태)와 main 의 모든 export,
+  WASI preopen 범위의 파일을 만질 수 있다 → "샌드박스"가 아니라 "네이티브 확장과 같은 신뢰 수준, 프로세스 탈출만 없음".
+- 그래서 (b) 를 하더라도 SQL `load_extension()` 은 계속 막는다 (`SQLITE_LoadExtFunc` 끔). 로드는 Java API 로만 — 바이트 배열/리소스를 받아
+  런타임 생성 시 등록, 파일 경로를 SQL 에서 받지 않는다. 우리 VFS 의 `xDlOpen` 은 "등록된 이름만" 돌려주게.
+- 커넥션별 모드는 확장의 메모리 오염이 그 커넥션에 갇힌다는 장점이 있다 (락·wal-index 원본·페이지 캐시는 JVM 쪽이라 오염 불가).
+
+### 결론 (권장)
+1. **지금은 (a) 정적 링크**. 쓸 확장을 빌드 타임에 고정 링크하고 `SqliteOptions` 로 켜고 끈다. 후보: shell.c 에 들어 있는 ext/misc
+   (regexp, decimal, ieee754, sha3/shathree, uint, base64·base85) — SQLite 에 REGEXP 가 내장되어 있지 않아 regexp 가 가장 쓸모 있다.
+   sqlite-vec 같은 서드파티도 소스를 받아 같이 링크하는 게 런타임 로드보다 빠르고 단순하다 (libc 심볼은 main 에서 해소).
+2. **앱 전용 로직은 (c)**. UDF/UDAF/윈도/콜레이션은 이미 GC 브리지로 된다. 수요가 생기면 다음은 vtab (Java 컬렉션을 테이블로).
+3. **(b) 런타임 로드는 dummy_wip 처럼 동결 유지**. 재개 조건: endive 1.1.0 이상, PIC threads libc(또는 main 의 libc export),
+   그리고 "빌드 타임에 모를 확장을 사용자가 넣어야 한다"는 실제 요구. 재개한다면 전문화(스레드 없음) 커넥션별 모드가 가장 단순한 첫 대상이다.
