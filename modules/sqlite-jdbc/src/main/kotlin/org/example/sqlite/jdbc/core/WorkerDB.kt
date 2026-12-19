@@ -337,8 +337,8 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
     @Volatile
     private var activeEnv: CallbackEnv? = null
 
-    /** name → (registry key, nArgs) — destroy 시 같은 nArgs 로 NULL 재등록해야 정확히 교체된다.  */
-    private val functionKeys: MutableMap<String, IntArray> = HashMap()
+    /** name → nArgs — destroy 시 같은 nArgs 로 NULL 재등록해야 정확히 교체된다.  */
+    private val functionArgs: MutableMap<String, Int> = HashMap()
 
     private val collationKeys: MutableMap<String, Int> = HashMap()
     private var busyKey = 0
@@ -517,20 +517,19 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
                     WorkerDbPort.FnKind.AGGREGATE
                 else
                     WorkerDbPort.FnKind.SCALAR
-        val key = p.callbacks.register(UdfAdapter(f))
+        // UdfAdapter 는 이 커넥션 child 의 브리지 테이블에 들어가고 그 핸들이 user_data 가 된다 (core §19).
+        // 해제는 sqlite 의 xDestroy (교체·destroy_function·close·등록 실패) — 여기서 키를 관리하지 않는다.
         val rc = call {
             p.createFunction(
                 name,
                 nArgs,
                 UTF8 or flags,
-                key,
+                UdfAdapter(f),
                 kind
             )
         }
         if (rc == Codes.SQLITE_OK) {
-            functionKeys.put(name, intArrayOf(key, nArgs))
-        } else {
-            p.callbacks.free(key)
+            functionArgs.put(name, nArgs)
         }
         return rc
     }
@@ -539,9 +538,8 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
     @Throws(SQLException::class)
     public override fun destroy_function(name: String): Int {
         val p = port()
-        val meta = functionKeys.remove(name)
-        val nArgs = if (meta != null) meta[1] else 0
-        // 같은 name+nArgs 의 NULL 재등록 → sqlite 가 xDestroy(key) 호출 → 레지스트리 자동 해제
+        val nArgs = functionArgs.remove(name) ?: 0
+        // 같은 name+nArgs 의 NULL 재등록 → sqlite 가 xDestroy(user_data) 호출 → 브리지 슬롯 해제
         return call {
             p.destroyFunction(
                 name,

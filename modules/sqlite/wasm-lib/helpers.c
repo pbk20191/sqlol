@@ -20,23 +20,31 @@ __attribute__((used)) void *sqlite_jvm_keepalive[] = {
 #define JVM_IMPORT(name) __attribute__((__import_module__("env"), __import_name__(#name)))
 #define PTR_EXPORT(name) void *name##Ptr(void) { return (void *)&name; }
 
-/* ---- UDF (스칼라/집계/윈도) ---- */
-extern void xFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv) JVM_IMPORT(xFunc);
+/* ---- UDF (스칼라/집계/윈도) — user_data 디스패치 (BUILD.md §19) ----
+ * user_data = WasmGC 브리지 $objs 테이블 핸들 (그 커넥션 child 의 테이블, 값 = Java Udf 객체).
+ * 트램펄린은 같은 합성 모듈의 브리지 함수(gc_udf_call)로 바로 넘긴다 — 브리지가 user_data 로 Udf 객체를 꺼내
+ * 이 child 의 CallbackEnv 와 함께 호스트에 externref 로 전달. 런타임 전역 맵·락·sqlite3_user_data export 왕복이 없다.
+ * (UDF 는 등록한 커넥션의 child 에서만 실행된다 — sorter 보조 스레드는 비교만 하므로 콜레이션은 아래 기존 경로.) */
+#define GC_IMPORT(name) __attribute__((__import_module__("gc"), __import_name__(#name)))
+extern void gc_udf_call(int kind, sqlite3_context *ctx, int argc, sqlite3_value **argv) GC_IMPORT(gc_udf_call);
+extern void gc_udf_destroy(int handle) GC_IMPORT(gc_udf_destroy);
+
+static void xFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv) { gc_udf_call(0, ctx, argc, argv); }
 PTR_EXPORT(xFunc)
 
-extern void xStep(sqlite3_context *ctx, int argc, sqlite3_value **argv) JVM_IMPORT(xStep);
+static void xStep(sqlite3_context *ctx, int argc, sqlite3_value **argv) { gc_udf_call(1, ctx, argc, argv); }
 PTR_EXPORT(xStep)
 
-extern void xFinal(sqlite3_context *ctx) JVM_IMPORT(xFinal);
+static void xFinal(sqlite3_context *ctx) { gc_udf_call(2, ctx, 0, 0); }
 PTR_EXPORT(xFinal)
 
-extern void xValue(sqlite3_context *ctx) JVM_IMPORT(xValue);
+static void xValue(sqlite3_context *ctx) { gc_udf_call(3, ctx, 0, 0); }
 PTR_EXPORT(xValue)
 
-extern void xInverse(sqlite3_context *ctx, int argc, sqlite3_value **argv) JVM_IMPORT(xInverse);
+static void xInverse(sqlite3_context *ctx, int argc, sqlite3_value **argv) { gc_udf_call(4, ctx, argc, argv); }
 PTR_EXPORT(xInverse)
 
-extern void xDestroy(void *userData) JVM_IMPORT(xDestroy);
+static void xDestroy(void *userData) { gc_udf_destroy((int)(intptr_t)userData); }
 PTR_EXPORT(xDestroy)
 
 /* ---- 콜레이션 (주의: sorter 보조 스레드에서도 호출될 수 있음 — JVM 쪽 디스패치는 스레드 무관) ---- */

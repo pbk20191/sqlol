@@ -1,5 +1,6 @@
 package org.example.sqlite.core
 
+import run.endive.runtime.WasmExternRef
 import run.endive.runtime.ByteArrayMemory
 import run.endive.runtime.HostFunction
 import run.endive.runtime.ImportMemory
@@ -97,14 +98,12 @@ class JvmVfsRuntime @JvmOverloads constructor(
     /** JVM 힙 페이지 캐시 (os_jvm.c `vfs.pc_*` 짝, §16) — 이 런타임의 모든 커넥션이 공유. */
     val pageCache = JvmPageCache()
 
-    /** 호출 인스턴스 → [CallbackEnv] 캐시 — exports 파사드 생성(이름 조회 수백 건)이 비싸 인스턴스당 1회.
-     *  weak: 워커/sorter 인스턴스는 커넥션 churn 으로 계속 생기고 죽는다. */
-    private val envCache = java.util.Collections.synchronizedMap(
-        java.util.WeakHashMap<Instance, CallbackEnv>()
-    )
-
-    private fun envOf(i: Instance): CallbackEnv =
-        envCache.computeIfAbsent(i) { CallbackEnv(JvmVfsModule_ModuleExports(it), it.memory()) }
+    /**
+     * child 인스턴스의 [CallbackEnv] — 브리지가 child 마다 첫 UDF 호출 때 `host.env` 로 1회 받아 자기 전역에 둔다 (§19).
+     * 그래서 런타임 맵이 없다. (전에는 `synchronizedMap(WeakHashMap<Instance, CallbackEnv>)` 였는데, 값(env → exports
+     * → instance)이 키를 강하게 쥐어 weak 키가 풀리지 않았다 — child 가 닫혀도 엔트리가 남는 누수.)
+     */
+    private fun newEnv(i: Instance): CallbackEnv = CallbackEnv(JvmVfsModule_ModuleExports(i), i.memory())
 
     private val wasi: WasiPreview1 = WasiPreview1.builder()
         .withOptions(
@@ -243,38 +242,45 @@ class JvmVfsRuntime @JvmOverloads constructor(
 
         val threadSpawn = HostFunction("wasi", "thread-spawn", listOf(ValType.I32), listOf(ValType.I32), spawnHandle)
 
-        // helpers.c 콜백 13종 (env.*) — user_data 키로 레지스트리 디스패치. 호출 스레드는 그 커넥션의
-        // 워커 VT(UDF/훅) 또는 sorter VT(콜레이션 가능, §9.1) — 레지스트리/CallbackEnv 모두 스레드 무관.
+        // UDF (§19): helpers.c 트램펄린 → 브리지 gc_udf_call → host.udf(env, udf, kind, ctx, argc, argv).
+        // user_data 가 브리지 $objs 핸들이라 Udf 객체와 이 child 의 CallbackEnv 가 externref 로 바로 들어온다 —
+        // 런타임 맵/락 없음. host.env 는 child 마다 첫 UDF 호출 때 1회만 불린다 (브리지가 전역에 보관).
+        val udfHost = HostFunction("host", "udf",
+            FunctionType.of(listOf(ValType.ExternRef, ValType.ExternRef, ValType.I32, ValType.I32, ValType.I32, ValType.I32), emptyList()),
+            object : WasmFunctionHandle {
+                override fun apply(instance: Instance, vararg args: Long): LongArray =
+                    throw UnsupportedOperationException("host.udf 는 참조 인자 — applyWithRefs 전용")
+                override fun applyWithRefs(instance: Instance, args: LongArray, refArgs: Array<Any?>): CallResult {
+                    val env = unwrapRef(refArgs[0]) as CallbackEnv
+                    val udf = unwrapRef(refArgs[1]) as? JvmCallbacks.Udf ?: error("user_data 핸들에 Udf 가 없음")
+                    val ctx = args[3].toInt()
+                    when (args[2].toInt()) {
+                        0 -> udf.xFunc(env, ctx, args[4].toInt(), args[5].toInt())
+                        1 -> udf.xStep(env, ctx, args[4].toInt(), args[5].toInt())
+                        2 -> udf.xFinal(env, ctx)
+                        3 -> udf.xValue(env, ctx)
+                        else -> udf.xInverse(env, ctx, args[4].toInt(), args[5].toInt())
+                    }
+                    return CallResult.of(LongArray(0), null)
+                }
+            })
+        val envHost = HostFunction("host", "env",
+            FunctionType.of(emptyList(), listOf(ValType.ExternRef)),
+            object : WasmFunctionHandle {
+                override fun apply(instance: Instance, vararg args: Long): LongArray =
+                    throw UnsupportedOperationException("host.env 는 참조 결과 — applyWithRefs 전용")
+                // 인자가 없으면 endive 가 args/refArgs 를 null 로 넘긴다
+                override fun applyWithRefs(instance: Instance, args: LongArray?, refArgs: Array<Any?>?): CallResult =
+                    CallResult.of(longArrayOf(0), arrayOf<Any?>(newEnv(instance)))
+            })
+
+        // helpers.c 의 나머지 콜백 (콜레이션·훅, env.*) — user_data 키로 레지스트리 디스패치. 콜레이션은 sorter
+        // 보조 스레드(별도 child)에서도 불리므로 child 별 브리지 테이블이 아니라 런타임 레지스트리에 둔다.
         // 콜백의 JVM 예외는 wasm 프레임을 관통해 step 호출자에게 전파된다 (sqlite4j 와 동일 시맨틱).
         val i32 = ValType.I32
         val i64 = ValType.I64
         val cb = callbacks
-        fun udfOf(env: CallbackEnv, ctx: Int) = cb.udf(env.userData(ctx))
         val callbackImports = arrayOf(
-            HostFunction("env", "xFunc", listOf(i32, i32, i32), emptyList<ValType>()) { i, a ->
-                val env = envOf(i); val ctx = a[0].toInt()
-                udfOf(env, ctx).xFunc(env, ctx, a[1].toInt(), a[2].toInt()); null
-            },
-            HostFunction("env", "xStep", listOf(i32, i32, i32), emptyList<ValType>()) { i, a ->
-                val env = envOf(i); val ctx = a[0].toInt()
-                udfOf(env, ctx).xStep(env, ctx, a[1].toInt(), a[2].toInt()); null
-            },
-            HostFunction("env", "xFinal", listOf(i32), emptyList<ValType>()) { i, a ->
-                val env = envOf(i); val ctx = a[0].toInt()
-                udfOf(env, ctx).xFinal(env, ctx); null
-            },
-            HostFunction("env", "xValue", listOf(i32), emptyList<ValType>()) { i, a ->
-                val env = envOf(i); val ctx = a[0].toInt()
-                udfOf(env, ctx).xValue(env, ctx); null
-            },
-            HostFunction("env", "xInverse", listOf(i32, i32, i32), emptyList<ValType>()) { i, a ->
-                val env = envOf(i); val ctx = a[0].toInt()
-                udfOf(env, ctx).xInverse(env, ctx, a[1].toInt(), a[2].toInt()); null
-            },
-            // sqlite 가 함수 교체/db close 시 호출하는 destructor — 레지스트리 자동 해제 통로
-            HostFunction("env", "xDestroy", listOf(i32), emptyList<ValType>()) { _, a ->
-                cb.free(a[0].toInt()); null
-            },
             HostFunction("env", "xCompare", listOf(i32, i32, i32, i32, i32), listOf(i32)) { i, a ->
                 val m = i.memory()
                 val r = cb.collation(a[0].toInt())
@@ -329,7 +335,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
             .addFunction(threadSpawn)
             .addFunction(*vfsImports)
             .addFunction(*pageCacheImports)
-            .addFunction(gcSink)
+            .addFunction(gcSink, udfHost, envHost)
             .addFunction(*callbackImports)
             .addMemory(ImportMemory("env", "memory", mem))
             .build()
@@ -651,3 +657,6 @@ internal class FileNameTable {
     fun name(id: Int): String = names[id] ?: error("미등록 파일 id=$id")
 }
 
+
+/** 호스트로 들어온 externref → Java 객체 (endive 가 [WasmExternRef] 로 감싸 줄 때가 있다). */
+internal fun unwrapRef(o: Any?): Any? = if (o is WasmExternRef && o.isObjectRef) o.objectValue() else o

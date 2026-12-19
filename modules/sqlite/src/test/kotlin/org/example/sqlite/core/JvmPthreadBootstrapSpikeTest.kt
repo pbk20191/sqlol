@@ -192,12 +192,6 @@ class JvmPthreadBootstrapSpikeTest {
             }
         val i32 = ValType.I32
         val cbStubs = arrayOf(
-            cbStub("xFunc", listOf(i32, i32, i32), emptyList()),
-            cbStub("xStep", listOf(i32, i32, i32), emptyList()),
-            cbStub("xFinal", listOf(i32), emptyList()),
-            cbStub("xValue", listOf(i32), emptyList()),
-            cbStub("xInverse", listOf(i32, i32, i32), emptyList()),
-            cbStub("xDestroy", listOf(i32), emptyList()),
             cbStub("xCompare", listOf(i32, i32, i32, i32, i32), listOf(i32)),
             cbStub("xDestroyCollation", listOf(i32), emptyList()),
             cbStub("xBusy", listOf(i32, i32), listOf(i32)),
@@ -217,6 +211,9 @@ class JvmPthreadBootstrapSpikeTest {
             vfsStub("pc_truncate", listOf(i32, i64), emptyList()),
             vfsStub("pc_drop", listOf(i32), emptyList()),
             HostFunction("host", "sink", listOf(ValType.ExternRef, ValType.AnyRef), listOf(i32)) { _, _ -> longArrayOf(1) },
+            // §19 UDF 디스패치 (스파이크는 UDF 미사용)
+            HostFunction("host", "udf", listOf(ValType.ExternRef, ValType.ExternRef, i32, i32, i32, i32), emptyList<ValType>()) { _, _ -> null },
+            HostFunction("host", "env", emptyList<ValType>(), listOf(ValType.ExternRef)) { _, _ -> longArrayOf(0) },
         )
 
         val main = Instance.builder(module)

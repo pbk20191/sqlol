@@ -1110,3 +1110,20 @@ MemPage.aData). 페이지를 다른 슬롯으로 되살리면 PgHdr 를 무효�
 - 큰 TEXT/BLOB 바인딩을 `SQLITE_STATIC` + 파라미터별 스크래치로 (SQLite 내부 복사 1회 절약, memsys5 단일 할당 한계 완화) — 수명 관리 필요, 측정 먼저.
 - memsys5 모드가 24 커넥션 스캔에서 ~1.5배 느림 (풀 64MiB 로 압박이 없어도 같음 → 압박이 아니라 할당 경로/뮤텍스 비용). 원인 분석 미착수.
 
+
+## §19. UDF 디스패치 = SQLite user_data 컨텍스트 (2026-12-19)
+
+- 이전: `sqlite3_create_function` 의 user_data = 런타임 `JvmCallbacks` 레지스트리 정수 키. 호출마다 host `env.xFunc` →
+  `envOf(instance)`(런타임 공유 `synchronizedMap(WeakHashMap)`) → `sqlite3_user_data` export 왕복 → ConcurrentHashMap 조회.
+- 지금: user_data = **그 커넥션 child 의 WasmGC 브리지 `$objs` 핸들** (`GcBridge.fnPut`). helpers.c 의 xFunc/xStep/xFinal/xValue/
+  xInverse 는 같은 합성 모듈의 브리지 함수 `gc_udf_call(kind, ctx, argc, argv)` 로 바로 넘기는 C 트램펄린이고, 브리지가
+  `sqlite3_user_data(ctx)` 로 Udf 객체를 꺼내 child 의 CallbackEnv(브리지 전역, 첫 호출 때 `host.env` 로 1회)와 함께
+  `host.udf(env, udf, kind, ctx, argc, argv)` 로 넘긴다 — 런타임 맵·락·export 왕복 없음.
+- 수명: xDestroy 트램펄린 → `gc_udf_destroy(handle)` 가 슬롯을 비운다 (교체·`dropFunction`·close·등록 실패 — 등록 실패 때도
+  sqlite 가 xDestroy 를 부르므로 호출측은 따로 해제하지 않는다). 등록 함수 수는 `$fnlive` 로 따로 세어 `$live`(일시 객체 누수 감시)와 섞지 않는다.
+- UDF 는 등록한 커넥션의 child 에서만 실행되므로 child 별 테이블로 충분하다. 콜레이션은 sorter 보조 스레드(별도 child)에서도
+  불려 기존 런타임 레지스트리 경로 그대로.
+- 덤: `envCache`(WeakHashMap<Instance, CallbackEnv>) 제거 — 값(env → exports → instance)이 키를 강하게 쥐어 child 가 닫혀도
+  엔트리가 풀리지 않던 누수.
+- 측정 (`UdfCallBenchTest`, `-Dsqlol.bench=true`): 스칼라 UDF 1회 ≈ 0.5µs (30만 행 재귀 CTE 7.0s 중 UDF 몫 0.16s) — 쿼리 시간은
+  SQLite 실행이 지배. 테스트: `UdfUserDataTest` (슬롯 회수, 커넥션별 분리).

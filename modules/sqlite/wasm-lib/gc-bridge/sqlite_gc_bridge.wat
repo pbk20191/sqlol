@@ -46,6 +46,12 @@
   (import "sqlite" "sqlite3_value_blob" (func $value_blob (param i32) (result i32)))
   (import "sqlite" "sqlite3_value_bytes" (func $value_bytes (param i32) (result i32)))
   (import "sqlite" "sqlite3_aggregate_context" (func $aggregate_context (param i32 i32) (result i32)))
+  (import "sqlite" "sqlite3_user_data" (func $user_data (param i32) (result i32)))
+  ;; UDF 디스패치 (§19) — user_data 가 $objs 핸들이고, 그 슬롯의 Java Udf 객체를 이 child 의 CallbackEnv 와 함께
+  ;; 호스트로 넘긴다: host.udf(env, udf, kind, ctx, argc, argv). kind 0=xFunc 1=xStep 2=xFinal 3=xValue 4=xInverse.
+  (import "host" "udf" (func $host_udf (param externref externref i32 i32 i32 i32)))
+  ;; 이 child 의 CallbackEnv — 첫 UDF 호출 때 1회 받아 전역에 둔다 (이후 맵 조회 없음)
+  (import "host" "env" (func $host_env (result externref)))
   ;; 스트리밍 싱크 — 행 1개를 JVM 으로 밀어낸다. 반환 비0 = 중단.
   (import "host" "sink" (func $host_sink (type $sink)))
 
@@ -54,7 +60,9 @@
   ;; externref 테이블 = JVM 객체를 wasm 이 "강하게" 쥐는 GC 루트. 슬롯을 비우면 그 객체는 다시
   ;; JVM GC 대상이 된다 (정수 키 HashMap 대신 wasm 이 수명을 소유).
   (table $objs 0 externref)
-  (global $live (mut i32) (i32.const 0))
+  (global $live (mut i32) (i32.const 0))      ;; 행/누적기 등 일시 객체 수 (누수 감시)
+  (global $fnlive (mut i32) (i32.const 0))    ;; 등록된 UDF 객체 수 (함수 수명 = 등록~xDestroy)
+  (global $env (mut externref) (ref.null extern))
 
   ;; collect() 누적기 (call_ref 싱크가 쓰는 상태 — 함수 참조엔 클로저가 없으므로 전역)
   (global $acc (mut (ref null $rowvec)) (ref.null $rowvec))
@@ -258,6 +266,30 @@
     (global.set $live (i32.sub (global.get $live) (i32.const 1))))
 
   (func (export "gc_obj_live") (result i32) (global.get $live))
+
+  ;; ---------------------------------------------------------------- UDF: user_data = 핸들 (§19)
+  ;; 같은 $objs 테이블을 쓰되 세는 곳만 따로 ($live 는 일시 객체 누수 감시용이라 등록 함수는 빼고 센다).
+  (func (export "gc_fn_put") (param $f externref) (result i32)
+    (local $h i32)
+    (local.set $h (call $obj_put (local.get $f)))
+    (global.set $live (i32.sub (global.get $live) (i32.const 1)))
+    (global.set $fnlive (i32.add (global.get $fnlive) (i32.const 1)))
+    (local.get $h))
+
+  ;; sqlite 의 xDestroy(user_data) — 함수 교체/삭제, 커넥션 close, 등록 실패 때 sqlite 가 부른다 (helpers.c 트램펄린)
+  (func (export "gc_udf_destroy") (param $h i32)
+    (if (i32.eqz (local.get $h)) (then (return)))
+    (call $obj_drop (local.get $h))
+    (global.set $live (i32.add (global.get $live) (i32.const 1)))
+    (global.set $fnlive (i32.sub (global.get $fnlive) (i32.const 1))))
+
+  (func (export "gc_fn_live") (result i32) (global.get $fnlive))
+
+  ;; helpers.c 트램펄린 xFunc/xStep/... 가 부른다. 레지스트리 맵·export 왕복 없이 user_data → Udf 객체.
+  (func (export "gc_udf_call") (param $kind i32) (param $ctx i32) (param $argc i32) (param $argv i32)
+    (if (ref.is_null (global.get $env)) (then (global.set $env (call $host_env))))
+    (call $host_udf (global.get $env) (call $obj_get (call $user_data (local.get $ctx)))
+      (local.get $kind) (local.get $ctx) (local.get $argc) (local.get $argv)))
 
   ;; ---------------------------------------------------------------- UDAF 누적기 (aggregate context ↔ externref)
   ;; sqlite3_aggregate_context 는 그룹마다 $heap 에 4바이트를 준다 → 거기에 핸들(i32)만 둔다.

@@ -254,10 +254,15 @@ class WorkerDbPort private constructor(
 
     object FnKind { const val SCALAR = 0; const val AGGREGATE = 1; const val WINDOW = 2 }
 
-    /** create_function_v2/window — [key] = 레지스트리 키. eTextRep 에 DETERMINISTIC 등 플래그 포함. */
-    fun createFunction(name: String, nArgs: Int, eTextRep: Int, key: Int, kind: Int): Int =
+    /**
+     * create_function_v2/window — [udf] 는 이 커넥션 child 의 WasmGC 브리지 테이블에 들어가고 그 핸들이 user_data 가
+     * 된다 (§19, 런타임 레지스트리·키 없음). eTextRep 에 DETERMINISTIC 등 플래그 포함.
+     * 슬롯은 sqlite 가 xDestroy 로 비운다 (교체·[destroyFunction]·close·등록 실패 모두).
+     */
+    fun createFunction(name: String, nArgs: Int, eTextRep: Int, udf: JvmCallbacks.Udf, kind: Int): Int =
         submit { s ->
             val p = rt.cbPtrs
+            val key = s.gc.fnPut(udf)
             when (kind) {
                 FnKind.SCALAR -> s.x.sqlite3CreateFunctionV2(
                     s.db, s.sqlPtr(name), nArgs, eTextRep, key, p.xFunc, 0, 0, p.xDestroy)
@@ -268,7 +273,7 @@ class WorkerDbPort private constructor(
             }
         }
 
-    /** 같은 이름을 NULL 로 재등록 → sqlite 가 xDestroy(key) 호출 → 레지스트리 자동 해제. */
+    /** 같은 이름을 NULL 로 재등록 → sqlite 가 xDestroy(user_data) 호출 → 브리지 슬롯 해제. */
     fun destroyFunction(name: String, nArgs: Int, eTextRep: Int): Int =
         submit { s ->
             s.x.sqlite3CreateFunctionV2(s.db, s.sqlPtr(name), nArgs, eTextRep, 0, 0, 0, 0, 0)

@@ -65,8 +65,17 @@ internal class GcBridge(private val x: JvmVfsModule_ModuleExports) {
     fun objGet(h: Int): Any? = unwrapExtern(x.gcObjGet(h))
     fun objDrop(h: Int) = x.gcObjDrop(h)
 
-    /** 브리지 테이블이 쥐고 있는 Java 객체 수 (누수 감시용). */
+    /** 브리지 테이블이 쥐고 있는 일시 객체(행 컨텍스트·누적기) 수 (누수 감시용, 등록 UDF 제외). */
     fun liveObjects(): Int = x.gcObjLive()
+
+    /**
+     * UDF 객체를 이 child 의 테이블에 넣고 핸들을 돌려준다 — `sqlite3_create_function` 의 user_data 로 쓴다 (§19).
+     * 슬롯은 sqlite 가 xDestroy 를 부를 때(교체·삭제·close·등록 실패) 브리지가 비운다.
+     */
+    fun fnPut(udf: JvmCallbacks.Udf): Int = x.gcFnPut(udf)
+
+    /** 이 child 에 등록돼 있는 UDF 수. */
+    fun liveFunctions(): Int = x.gcFnLive()
 
     fun aggGet(ctx: Int): Any? = unwrapExtern(x.gcAggGet(ctx))
     fun aggSet(ctx: Int, o: Any): Boolean = x.gcAggSet(ctx, o) != 0

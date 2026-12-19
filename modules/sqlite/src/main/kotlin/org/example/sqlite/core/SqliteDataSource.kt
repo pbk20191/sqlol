@@ -303,21 +303,22 @@ class SqliteConnection internal constructor(
     }
 
     private fun register(name: String, nArgs: Int, deterministic: Boolean, udf: LambdaUdf, window: Boolean) {
-        val cb = ds.rt.callbacks
-        val key = cb.register(udf)
         val flags = SQLITE_UTF8 or (if (deterministic) SQLITE_DETERMINISTIC else 0)
         val rc = submitTask("fn:$name") { s ->
             val p = ds.rt.cbPtrs
+            // user_data = 이 커넥션 child 의 브리지 핸들 → 호출 때 Udf 객체가 맵 없이 바로 온다 (§19).
+            // 등록이 실패하면 sqlite 가 xDestroy(user_data) 로 슬롯을 비운다 — 여기서 따로 해제하지 않는다.
+            val h = s.gc.fnPut(udf)
             when {
                 udf.isScalar -> s.x.sqlite3CreateFunctionV2(
-                    s.db, s.sqlPtr(name), nArgs, flags, key, p.xFunc, 0, 0, p.xDestroy)
+                    s.db, s.sqlPtr(name), nArgs, flags, h, p.xFunc, 0, 0, p.xDestroy)
                 window -> s.x.sqlite3CreateWindowFunction(
-                    s.db, s.sqlPtr(name), nArgs, flags, key, p.xStep, p.xFinal, p.xValue, p.xInverse, p.xDestroy)
+                    s.db, s.sqlPtr(name), nArgs, flags, h, p.xStep, p.xFinal, p.xValue, p.xInverse, p.xDestroy)
                 else -> s.x.sqlite3CreateFunctionV2(
-                    s.db, s.sqlPtr(name), nArgs, flags, key, 0, p.xStep, p.xFinal, p.xDestroy)
+                    s.db, s.sqlPtr(name), nArgs, flags, h, 0, p.xStep, p.xFinal, p.xDestroy)
             }
         }
-        if (rc != 0) { cb.free(key); error("create function rc=$rc: $name") }
+        check(rc == 0) { "create function rc=$rc: $name" }
     }
 
     private fun submit(sql: String, isQuery: Boolean, params: List<Any?>): SqlResult {

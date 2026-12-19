@@ -6,8 +6,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * wasm→JVM 콜백 레지스트리 — 런타임당 1개. helpers.c 의 env import(xFunc/xCompare/…)가
+ * wasm→JVM 콜백 레지스트리 — 런타임당 1개. helpers.c 의 env import(xCompare/훅)가
  * [JvmVfsRuntime.buildImports] 의 호스트 함수로 들어오면 **user_data 의 정수 키**로 여기서 찾는다.
+ * UDF([Udf])는 여기 없다 (§19): user_data 가 그 커넥션 child 의 WasmGC 브리지 핸들이고, 브리지가 Udf 객체를
+ * externref 로 직접 넘긴다 ([GcBridge.fnPut], [WorkerDbPort.createFunction]).
  *
  * 디스패치 키가 스레드가 아니라 user_data 인 이유 (§9.1): 콜레이션은 sorter 보조 스레드(손자 VT,
  * 워커 ScopedValue 스코프 밖)에서도 호출된다 — user_data 는 sqlite 가 모든 콜백에 끼워 주는
@@ -57,7 +59,6 @@ class JvmCallbacks internal constructor() {
     }
 
     private val nextKey = AtomicInteger(1)
-    private val udfs = ConcurrentHashMap<Int, Udf>()
     private val collations = ConcurrentHashMap<Int, Collation>()
     private val busies = ConcurrentHashMap<Int, Busy>()
     private val progresses = ConcurrentHashMap<Int, Progress>()
@@ -65,7 +66,6 @@ class JvmCallbacks internal constructor() {
     private val rollbacks = ConcurrentHashMap<Int, Rollback>()
     private val updates = ConcurrentHashMap<Int, Update>()
 
-    fun register(u: Udf): Int = nextKey.getAndIncrement().also { udfs[it] = u }
     fun register(c: Collation): Int = nextKey.getAndIncrement().also { collations[it] = c }
     fun register(b: Busy): Int = nextKey.getAndIncrement().also { busies[it] = b }
     fun register(p: Progress): Int = nextKey.getAndIncrement().also { progresses[it] = p }
@@ -75,11 +75,10 @@ class JvmCallbacks internal constructor() {
 
     /** 훅(busy/progress/commit/rollback/update)은 destructor 가 없어 호출측이 직접 해제한다. */
     fun free(key: Int) {
-        udfs.remove(key); collations.remove(key); busies.remove(key)
+        collations.remove(key); busies.remove(key)
         progresses.remove(key); commits.remove(key); rollbacks.remove(key); updates.remove(key)
     }
 
-    internal fun udf(key: Int): Udf = udfs[key] ?: error("미등록 UDF key=$key")
     internal fun collation(key: Int): Collation = collations[key] ?: error("미등록 콜레이션 key=$key")
     internal fun busy(key: Int): Busy = busies[key] ?: error("미등록 busy handler key=$key")
     internal fun progress(key: Int): Progress = progresses[key] ?: error("미등록 progress handler key=$key")
