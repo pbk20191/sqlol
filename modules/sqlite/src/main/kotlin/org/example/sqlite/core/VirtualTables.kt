@@ -147,6 +147,9 @@ class IndexInfo internal constructor(internal val env: CallbackEnv, internal val
         List(n) { i -> OrderTerm(mem.readInt(a + 8 * i), mem.read(a + 8 * i + 4).toInt() != 0) }
     }
 
+    /** `sqlite3_vtab_distinct` — 출력 순서/중복에 대한 쿼리의 요구. */
+    val distinct: Distinct get() = Distinct.of(env.x.sqlite3VtabDistinct(p))
+
     /** 쿼리가 쓰는 컬럼 비트마스크 (63 이상은 비트 63 하나로). */
     val columnsUsed: Long get() = mem.readLong(p + 64)
 
@@ -193,11 +196,59 @@ class Constraint internal constructor(
         info.env.mem.writeByte(u + 4, (if (omit) 1 else 0).toByte())
     }
 
+    /** 오른쪽 값이 계획 시점에 알려진 상수면 그 값 (`sqlite3_vtab_rhs_value`), 아니면 null. */
+    val rhsValue: Any? get() = VtabDispatch.withOut(info.env) { out ->
+        if (info.env.x.sqlite3VtabRhsValue(info.p, index, out) == 0) VtabDispatch.decodeValue(info.env, info.env.mem.readInt(out)) else null
+    }
+
+    /** 이 제약 비교에 쓰이는 콜레이션 이름 (`sqlite3_vtab_collation`, 기본 "BINARY"). */
+    val collation: String? get() = info.env.mem.cstr(info.env.x.sqlite3VtabCollation(info.p, index))
+
+    /**
+     * `col IN (...)` 를 xFilter 한 번에 받기 (`sqlite3_vtab_in`). true 면 [use] 로 argvIndex 를 정하고,
+     * filter 에서 [FilterArgs.inValues] 로 값 목록을 읽는다. false = IN 이 아니거나 한 번에 처리할 수 없음.
+     */
+    fun useAsInList(): Boolean = info.env.x.sqlite3VtabIn(info.p, index, 1) != 0
+
     override fun toString(): String = "Constraint(#$index col=$column $op usable=$usable)"
 }
 
-/** xFilter 인자 — [SqliteArgs] 와 같은 접근자. */
-class FilterArgs internal constructor(values: Array<Any?>) : SqliteArgs(values)
+/** `sqlite3_vtab_distinct` 반환값. */
+enum class Distinct(val code: Int) {
+    /** DISTINCT/GROUP BY 없음 — 행 순서는 ORDER BY 를 따라야 한다. */
+    NONE(0),
+    /** GROUP BY — 같은 값끼리 붙어만 있으면 된다. */
+    GROUPED(1),
+    /** DISTINCT — 중복 제거만 필요, 순서 무관. */
+    DISTINCT(2),
+    /** DISTINCT + ORDER BY. */
+    DISTINCT_ORDERED(3);
+
+    internal companion object {
+        fun of(code: Int): Distinct = entries.firstOrNull { it.code == code } ?: NONE
+    }
+}
+
+/** xFilter 인자 — [SqliteArgs] 와 같은 접근자 + IN 리스트. **filter 호출 안에서만 유효.** */
+class FilterArgs internal constructor(values: Array<Any?>, private val env: CallbackEnv?, private val argv: Int) : SqliteArgs(values) {
+    internal constructor(values: Array<Any?>) : this(values, null, 0)
+
+    /** [Constraint.useAsInList] 로 받은 인자 [i] 의 값 목록 (`sqlite3_vtab_in_first/next`). */
+    fun inValues(i: Int): List<Any?> {
+        val e = env ?: return listOf(value(i))
+        val list = mutableListOf<Any?>()
+        val p = e.mem.readInt(argv + 4 * i)
+        VtabDispatch.withOut(e) { out ->
+            var rc = e.x.sqlite3VtabInFirst(p, out)
+            while (rc == SQLITE_OK) {
+                list += VtabDispatch.decodeValue(e, e.mem.readInt(out))
+                rc = e.x.sqlite3VtabInNext(p, out)
+            }
+            if (rc != SQLITE_DONE) throw VtabException(rc, "sqlite3_vtab_in_first/next rc=$rc")
+        }
+        return list
+    }
+}
 
 /** xColumn 문맥. */
 class ColumnContext internal constructor(internal val env: CallbackEnv, internal val ctx: Int) {

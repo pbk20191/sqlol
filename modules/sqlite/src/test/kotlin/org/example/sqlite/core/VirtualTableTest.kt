@@ -26,13 +26,30 @@ internal class SeriesModule : VirtualTableModule {
         return SeriesTable(n)
     }
 
+    // 고급 계획 입력 (Task 4)
+    var inList = false
+    var pushLimit = false
+    var lastRhs: Any? = null
+    var lastCollation: String? = null
+    var lastDistinct: Distinct? = null
+    var lastOps: List<ConstraintOp> = emptyList()
+    var lastInValues: List<Any?>? = null
+
     inner class SeriesTable(private val n: Long) : VirtualTable {
         override val schema: String get() = if (badSchema) "CREATE TABL x(value)" else "CREATE TABLE x(value INTEGER)"
 
+        /** idxStr = argv 순서의 역할 목록 ("eq"/"in"/"limit"/"offset"). EQ 를 쓰면 idxNum 1. */
         override fun bestIndex(info: IndexInfo) {
+            lastOps = info.constraints.map { it.op }
+            lastDistinct = info.distinct
+            val roles = mutableListOf<String>()
             val eq = info.constraints.firstOrNull { it.usable && it.column == 0 && it.op == ConstraintOp.EQ }
             if (eq != null) {
-                eq.use(1, omit = true)
+                lastRhs = eq.rhsValue
+                lastCollation = eq.collation
+                val asIn = inList && eq.useAsInList()
+                roles += if (asIn) "in" else "eq"
+                eq.use(roles.size, omit = true)
                 info.idxNum = 1
                 info.estimatedCost = 1.0
                 info.estimatedRows = 1
@@ -40,29 +57,43 @@ internal class SeriesModule : VirtualTableModule {
                 info.estimatedCost = n.toDouble()
                 info.estimatedRows = n
             }
+            if (pushLimit) for (op in listOf(ConstraintOp.LIMIT, ConstraintOp.OFFSET)) {
+                val c = info.constraints.firstOrNull { it.usable && it.op == op } ?: continue
+                roles += op.name.lowercase()
+                c.use(roles.size, omit = true)
+            }
+            info.idxStr = roles.joinToString(",")
             if (info.orderBy.size == 1 && info.orderBy[0].column == 0 && !info.orderBy[0].desc) info.orderByConsumed = true
         }
 
         override fun open(): VirtualCursor = object : VirtualCursor {
-            private var cur = 0L
-            private var last = 0L
+            private var vals: List<Long> = emptyList()
+            private var k = 0
             override fun filter(idxNum: Int, idxStr: String?, args: FilterArgs) {
                 if (failFilter) error("filter boom")
                 filterArgs += List(args.size) { args.value(it) }
-                if (idxNum == 1) {
-                    val v = args.getLong(0)
-                    cur = v; last = if (v in 1..n) v else v - 1
-                } else {
-                    cur = 1; last = n
+                val roles = idxStr.orEmpty().split(',').filter { it.isNotEmpty() }
+                var base: List<Long> = (1..n).toList()
+                var limit = -1L; var offset = 0L
+                roles.forEachIndexed { i, r ->
+                    when (r) {
+                        "eq" -> base = listOf(args.getLong(i)).filter { it in 1..n }
+                        "in" -> { lastInValues = args.inValues(i); base = lastInValues!!.map { (it as Long) }.filter { it in 1..n }.distinct().sorted() }
+                        "limit" -> limit = args.getLong(i)
+                        "offset" -> offset = args.getLong(i)
+                    }
                 }
+                base = base.drop(offset.toInt())
+                vals = if (limit >= 0) base.take(limit.toInt()) else base
+                k = 0
             }
-            override fun next() { cur++ }
-            override val eof: Boolean get() { if (failEof) error("eof boom"); return cur > last }
+            override fun next() { k++ }
+            override val eof: Boolean get() { if (failEof) error("eof boom"); return k >= vals.size }
             override fun column(i: Int, ctx: ColumnContext): Any? {
-                if (failColumnAt == cur) error("column boom at $cur")
-                return cur
+                if (failColumnAt == vals[k]) error("column boom at ${vals[k]}")
+                return vals[k]
             }
-            override val rowid: Long get() = cur
+            override val rowid: Long get() = vals[k]
         }
 
         override fun disconnect() { disconnects.incrementAndGet() }
@@ -170,6 +201,57 @@ class VirtualTableTest {
         val e = assertFailsWith<Exception> { con.execute("CREATE VIRTUAL TABLE s USING series(3)") }
         assertTrue(e.message.orEmpty().contains("syntax error"), e.message)
         assertEquals(1L, con.queryLong("SELECT 1"))
+    }
+
+    private fun seriesConn(m: SeriesModule, n: Int = 100, body: (SqliteConnection) -> Unit) = withConn { con ->
+        con.createModule("series", m)
+        con.execute("CREATE VIRTUAL TABLE s USING series($n)")
+        body(con)
+    }
+
+    @Test
+    fun `IN 리스트를 한 번의 filter 로 받는다`() {
+        val m = SeriesModule().apply { inList = true }
+        seriesConn(m) { con ->
+            m.filterArgs.clear()
+            assertEquals(listOf(3L, 5L, 7L), con.query("SELECT value FROM s WHERE value IN (7, 3, 5)").map { it.getLong(0) })
+            assertEquals(1, m.filterArgs.size)
+            assertEquals(setOf<Any?>(3L, 5L, 7L), m.lastInValues!!.toSet())
+        }
+    }
+
+    @Test
+    fun `bestIndex 에서 오른쪽 값과 collation 을 본다`() {
+        val m = SeriesModule()
+        seriesConn(m) { con ->
+            assertEquals(1, con.query("SELECT value FROM s WHERE value = 10").size)
+            assertEquals(10L, m.lastRhs)
+            assertEquals("BINARY", m.lastCollation)
+            con.query("SELECT value FROM s WHERE value = 5 COLLATE NOCASE")
+            assertEquals("NOCASE", m.lastCollation)
+        }
+    }
+
+    @Test
+    fun `DISTINCT 여부를 본다`() {
+        val m = SeriesModule()
+        seriesConn(m) { con ->
+            con.query("SELECT value FROM s")
+            assertEquals(Distinct.NONE, m.lastDistinct)
+            con.query("SELECT DISTINCT value FROM s")
+            assertTrue(m.lastDistinct == Distinct.DISTINCT || m.lastDistinct == Distinct.DISTINCT_ORDERED, m.lastDistinct.toString())
+        }
+    }
+
+    @Test
+    fun `LIMIT·OFFSET 제약을 filter 인자로 받는다`() {
+        val m = SeriesModule().apply { pushLimit = true }
+        seriesConn(m) { con ->
+            m.filterArgs.clear()
+            assertEquals(listOf(3L, 4L, 5L, 6L, 7L), con.query("SELECT value FROM s LIMIT 5 OFFSET 2").map { it.getLong(0) })
+            assertTrue(ConstraintOp.LIMIT in m.lastOps && ConstraintOp.OFFSET in m.lastOps, m.lastOps.toString())
+            assertEquals(listOf<Any?>(5L, 2L), m.filterArgs.last())
+        }
     }
 
     @Test

@@ -78,7 +78,7 @@ internal object VtabDispatch {
             FILTER -> {
                 val box = obj as CursorBox
                 box.pending = null
-                box.cursor.filter(b, mem.cstr(c), FilterArgs(env.gc.args(d, e)))
+                box.cursor.filter(b, mem.cstr(c), FilterArgs(env.gc.args(d, e), env, e))
             }
             NEXT -> (obj as CursorBox).also { it.rethrowPending() }.cursor.next()
             COLUMN -> {
@@ -155,6 +155,23 @@ internal object VtabDispatch {
             else -> withCStr(env, msg) { p -> env.x.jvmVtSetError(a, p) }
         }
         return rc
+    }
+
+    /** sqlite3_value* 하나 → 값 (브리지가 argv 배열 단위로 디코드하므로 1칸짜리 배열을 만들어 넘긴다). */
+    fun decodeValue(env: CallbackEnv, v: Int): Any? = withOut(env) { p ->
+        env.mem.writeI32(p, v)
+        env.gc.args(1, p)[0]
+    }
+
+    /** 4바이트 출력 칸 (sqlite3_value** 등). 호출 뒤 해제. */
+    inline fun <T> withOut(env: CallbackEnv, f: (Int) -> T): T {
+        val p = env.x.malloc(4)
+        try {
+            env.mem.writeI32(p, 0)
+            return f(p)
+        } finally {
+            env.x.free(p)
+        }
     }
 
     /** NUL 종단 UTF-8 스크래치 (x.malloc — C 헬퍼가 sqlite3_mprintf 로 복사하므로 호출 뒤 바로 해제). null → 포인터 0. */
