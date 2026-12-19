@@ -16,6 +16,10 @@ import kotlin.test.Test
  * 지표: 시간, GC 누적 시간·횟수, 힙/힙 밖(direct) 사용량, linear memory 크기.
  */
 class MemoryBackendBenchTest {
+    /** `-Dsqlol.mems=HEAP,DIRECT_BUFFER` 로 고를 수 있다 (기본 전부). */
+    private val kinds: List<LinearMemory> =
+        System.getProperty("sqlol.mems")?.split(',')?.map { LinearMemory.valueOf(it.trim()) } ?: LinearMemory.entries
+
     private val direct = ManagementFactory.getPlatformMXBeans(BufferPoolMXBean::class.java).first { it.name == "direct" }
     private fun gc() = ManagementFactory.getGarbageCollectorMXBeans().let { b -> b.sumOf { it.collectionTime } to b.sumOf { it.collectionCount } }
     private fun heapMiB(): Long { val r = Runtime.getRuntime(); return (r.totalMemory() - r.freeMemory()) shr 20 }
@@ -62,15 +66,15 @@ class MemoryBackendBenchTest {
     @Test
     fun `동시 커넥션 24·64 - 스캔·정렬·그룹`() {
         assumeTrue(System.getProperty("sqlol.bench") == "true")
-        for (kind in LinearMemory.entries) concurrent(kind, 8, 2)   // 워밍업
-        for (c in listOf(24, 64)) for (kind in LinearMemory.entries) concurrent(kind, c, 3)
+        for (kind in kinds) concurrent(kind, 8, 2)   // 워밍업
+        for (c in listOf(24, 64)) for (kind in kinds) concurrent(kind, c, 3)
     }
 
     /** memory.grow 가 잦은 부하 — 큰 메모리 정렬(temp_store=MEMORY, 캐시 크게)로 linear memory 를 수백 MiB 까지 키운다. */
     @Test
     fun `grow 많은 부하 - 큰 인메모리 정렬`() {
         assumeTrue(System.getProperty("sqlol.bench") == "true")
-        for (kind in LinearMemory.entries + LinearMemory.entries) {
+        for (kind in kinds + kinds) {
             SqliteDataSource(Files.createTempDirectory("mg"), "g.db", SqliteOptions(linearMemory = kind, jvmPageCache = false)).use { ds ->
                 seed(ds, 300_000)
                 ds.getConnection().use { c ->
@@ -93,6 +97,7 @@ class MemoryBackendBenchTest {
         val impls: List<Pair<String, () -> Memory>> = listOf(
             "BYTE_ARRAY" to { ByteArrayMemory(MemoryLimits(256, 8192, true)) },
             "DIRECT_BUFFER" to { DirectBufferMemory(MemoryLimits(256, 8192, true)) },
+            "HEAP" to { HeapMemory(MemoryLimits(256, 8192, true)) },
         )
         repeat(2) { pass ->
             for ((name, mk) in impls) {

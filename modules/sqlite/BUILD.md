@@ -1286,3 +1286,26 @@ close 플래그는 전부 `AtomicBoolean.compareAndSet` (SqliteWorker/WorkerDbPo
   - grow 비용: 둘 다 페이지 배열이라 큰 배열 복사가 없다 (같음).
   - 앞 절(§21~§23)의 처리량 숫자는 BYTE_ARRAY 기준이었다.
 - 주의: direct 메모리는 `-XX:MaxDirectMemorySize`(기본 = 최대 힙) 한도 안. 런타임을 닫아도 GC 가 Cleaner 를 돌려야 반환된다.
+
+
+## §26. HeapMemory — 힙 byte[] + 원자 연산만 줄무늬 j.u.c 락 (2026-12-19)
+
+- 동기: 커넥션별 메모리 모드(§21, per-conn-memory 브랜치)는 한 메모리를 사실상 한 스레드가 쓴다. 그러면 원자 연산이 경합할 일이 없으니
+  메모리를 힙에 둬 GC 가 보이게 하자 (스레드 없는 wasm 을 따로 빌드하는 대신 — 그건 AOT 클래스·export 래퍼가 하나 더 필요).
+- 힙 쪽 제약: JDK 25 에서 byte[] 뷰 VarHandle 도, 힙 ByteBuffer VarHandle 도 int/long 원자 접근이 안 된다(§25).
+  그래서 `HeapMemory`: byte[] 페이지, 일반 접근은 byte[] 뷰 VarHandle(락 없음), **원자 연산만** 64개 ReentrantLock 줄무늬
+  (8바이트 블록 단위 → 같은 블록의 byte/short/int/long 원자 연산이 서로 원자적). endive ByteArrayMemory 와 달리 주소마다 객체를 만들지 않는다.
+- 같이 고친 것: HEAP·DIRECT 둘 다 핫패스에서 volatile 페이지 수를 읽지 않는다 (할당 안 된 페이지 칸은 null → 예외를 out of bounds 로 변환).
+- `SqliteOptions(linearMemory = HEAP)`. 기본은 그대로 DIRECT_BUFFER.
+- 측정 (`IsolatedWalBenchTest`, 각 2회 중 두 번째):
+  | 부하 | 공유 DIRECT | 공유 HEAP | 커넥션별 DIRECT | 커넥션별 HEAP |
+  |---|---|---|---|---|
+  | 점 조회 | 83.8µs | 77.7µs | 75.5µs | **72.5µs** |
+  | 1w×2000 | 7501 tx/s | 7425 | 6623 | 6762 |
+  | 4w×500 + 4r | 2506 / 15809 q/s | 2422 / **6647** | 1784 / 28653 | **1969 / 30023** |
+  | 1w×1000 + 8r | 1404 / 24075 | 947 / **851** | 384 / 43734 | 443 / 38940 |
+  | 회수 (큰 정렬 커넥션을 닫은 뒤) | — | — | 선형 68→4MiB, direct 4MiB | 선형 68→4MiB, 힙 123→57MiB |
+  - 커넥션별 모드: HEAP 이 DIRECT 와 같거나 조금 빠르고, 메모리가 힙에 있어 GC 가 압박을 그대로 본다
+    (direct 는 작은 힙 객체 뒤에 숨어 있어 GC 가 늦게 돌면 Cleaner 도 늦다 — 측정에선 System.gc 로 강제).
+  - 공유 모드: reader 가 많으면 SQLite 뮤텍스 주소에 락이 몰려 HEAP 읽기가 무너진다 (8r: 24k → 0.85k q/s). 공유 모드는 DIRECT.
+- 마이크로 (`MemoryBackendBenchTest`): 순차 int — BYTE_ARRAY 83ms, DIRECT 104, HEAP 88 / 원자 증가 8M 경합 — 1282, 388, 313ms.

@@ -154,5 +154,6 @@ tasks.test {
     // 수동 벤치 스위치 (예: StringCodecBenchTest) — `-Dsqlol.bench=true` 를 테스트 JVM 으로 전달
     System.getProperty("sqlol.bench")?.let { systemProperty("sqlol.bench", it) }
     // 벤치용 힙 (기본 테스트 JVM 512MiB) — 예: -Dsqlol.benchHeap=2g
+    System.getProperty("sqlol.mems")?.let { systemProperty("sqlol.mems", it) }
     System.getProperty("sqlol.benchHeap")?.let { maxHeapSize = it }
 }

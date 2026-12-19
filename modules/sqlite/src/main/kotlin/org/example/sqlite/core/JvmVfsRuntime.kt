@@ -92,6 +92,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
         when (linearMemory) {
             LinearMemory.BYTE_ARRAY -> ByteArrayMemory(it)
             LinearMemory.DIRECT_BUFFER -> DirectBufferMemory(it)   // §25
+            LinearMemory.HEAP -> HeapMemory(it)                    // §26
         }
     }
 

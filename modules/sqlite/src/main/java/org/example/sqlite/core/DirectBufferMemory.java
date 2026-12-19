@@ -129,10 +129,8 @@ public final class DirectBufferMemory implements Memory {
         return (e instanceof IndexOutOfBoundsException || e instanceof NullPointerException) ? oob(addr, size) : e;
     }
 
-    private ByteBuffer page(int addr) {
-        if (addr < 0 || (addr >>> PAGE_SHIFT) >= nPages) throw oob(addr, 1);
-        return pages[addr >>> PAGE_SHIFT];
-    }
+    /** 경계 검사 없이 — 할당 안 된 칸은 null 이라 NPE/IOOBE 를 [wrap] 이 out of bounds 로 바꾼다 (핫패스 volatile 읽기 제거). */
+    private ByteBuffer page(int addr) { return pages[addr >>> PAGE_SHIFT]; }
 
     // ---- 벌크 (절대 인덱스) ----
 
