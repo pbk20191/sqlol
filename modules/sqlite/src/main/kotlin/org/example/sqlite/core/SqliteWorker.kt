@@ -36,7 +36,11 @@ internal class SqliteWorker private constructor(
 
     val isClosed: Boolean get() = closed.get()
 
-    /** [fn] 을 이 워커의 [Session] 에 대해 **이 스레드에서** 실행 (per-child 직렬화). */
+    /**
+     * [fn] 을 이 워커의 [Session] 에 대해 **이 스레드에서** 실행 (per-child 직렬화).
+     * 재진입(UDF·훅·forEachRow 콜백 안에서 같은 커넥션으로 SQL) 허용 — SQLite 자체가 허용하고 JDBC 가 쓰는 패턴.
+     * 캐시 stmt 는 [Session.lease] 로 빌려 써서, 바깥 호출이 step 중인 stmt 를 안쪽이 reset/finalize 하지 않는다 (§24).
+     */
     fun <T> run(fn: (Session) -> T): T = lock.withLock {
         check(!closed.get()) { "worker closed" }
         fn(session)
@@ -143,9 +147,37 @@ internal class SqliteWorker private constructor(
          */
         private val stmts = object : LinkedHashMap<String, Int>(16, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>): Boolean {
-                if (size > STMT_CACHE) { x.sqlite3Finalize(eldest.value); return true }
-                return false
+                if (size <= STMT_CACHE) return false
+                // 바깥 호출이 step 중인 stmt 는 지금 finalize 하면 use-after-free → 반납 때 finalize
+                if (eldest.value in leased) orphans += eldest.value else x.sqlite3Finalize(eldest.value)
+                return true
             }
+        }
+
+        /** 지금 실행 중(빌려 간) stmt — 재진입한 안쪽 호출이 같은 SQL 을 쓰면 캐시 밖 임시 stmt 를 받는다. */
+        private val leased = HashSet<Int>()
+        /** 빌려 간 동안 캐시에서 밀려났거나 임시로 만든 stmt — [release] 가 finalize. */
+        private val orphans = HashSet<Int>()
+
+        /**
+         * 캐시 stmt 를 빌린다 (성공 = stmt > 0, 실패 = 음수 rc). 반드시 reset 뒤 [release].
+         * 같은 SQL 의 캐시 stmt 를 바깥 호출이 쓰는 중이면(재진입) 새로 prepare 한 임시 stmt.
+         */
+        private fun lease(sql: String): Int {
+            val cached = stmts[sql]
+            if (cached != null && cached !in leased) { leased += cached; return cached }
+            val prc = x.sqlite3PrepareV2(db, sqlPtr(sql), -1, pp, 0)
+            val fresh = mem.readInt(pp)
+            if (prc != SQLITE_OK) return -prc
+            if (fresh == 0) return -1
+            if (cached == null) stmts[sql] = fresh else orphans += fresh
+            leased += fresh
+            return fresh
+        }
+
+        private fun release(st: Int) {
+            leased -= st
+            if (orphans.remove(st)) x.sqlite3Finalize(st)
         }
 
         /**
@@ -173,6 +205,8 @@ internal class SqliteWorker private constructor(
             userStmts.clear()
             stmts.values.forEach { x.sqlite3Finalize(it) }
             stmts.clear()
+            orphans.forEach { x.sqlite3Finalize(it) }
+            orphans.clear(); leased.clear()
             if (bindBuf != 0) { x.free(bindBuf); bindBuf = 0 }
             x.free(buf)
             x.free(pp)
@@ -218,7 +252,7 @@ internal class SqliteWorker private constructor(
          * 같은 SQL 의 비바인딩 재사용에 값이 새지 않게 한다.
          */
         fun query(sql: String, params: List<Any?> = emptyList()): SqlResult {
-            val st = prepareCached(sql)
+            val st = lease(sql)
             if (st < 0) return SqlResult(-st, 0L, errmsg(-st))
             return try {
                 bindAll(st, params)
@@ -226,6 +260,7 @@ internal class SqliteWorker private constructor(
             } finally {
                 x.sqlite3Reset(st)   // finalize 대신 reset — 다음 사용을 위해 보존
                 if (params.isNotEmpty()) x.sqlite3ClearBindings(st)
+                release(st)
             }
         }
 
@@ -301,22 +336,10 @@ internal class SqliteWorker private constructor(
         val gc: GcBridge by lazy { GcBridge(x) }
 
         /**
-         * LRU 캐시 stmt — 캐시에 없으면 prepare 해서 넣는다. 성공이면 stmt(> 0), 실패면 **음수 rc**
-         * (빈 SQL 처럼 stmt 가 0 인 성공도 -SQLITE_OK 가 아니라 -1(SQLITE_ERROR)로 본다).
+         * [lease] 의 예외 버전 — BUSY/PROTOCOL 은 null (호출측 [retryBusy] 가 재시도). 빈 SQL(stmt 0)은 -1(SQLITE_ERROR).
          */
-        private fun prepareCached(sql: String): Int {
-            stmts[sql]?.let { return it }
-            val prc = x.sqlite3PrepareV2(db, sqlPtr(sql), -1, pp, 0)
-            val fresh = mem.readInt(pp)
-            if (prc != SQLITE_OK) return -prc
-            if (fresh == 0) return -1
-            stmts[sql] = fresh
-            return fresh
-        }
-
-        /** [prepareCached] 의 예외 버전 — BUSY/PROTOCOL 은 null (호출측 [retryBusy] 가 재시도). */
         private fun cachedStmt(sql: String): Int? {
-            val st = prepareCached(sql)
+            val st = lease(sql)
             if (st > 0) return st
             val prc = -st
             if (prc == SQLITE_BUSY || prc == SQLITE_PROTOCOL) return null
@@ -341,6 +364,7 @@ internal class SqliteWorker private constructor(
             } finally {
                 x.sqlite3Reset(st)
                 if (params.isNotEmpty()) x.sqlite3ClearBindings(st)
+                release(st)
             }
         }
 
@@ -361,6 +385,7 @@ internal class SqliteWorker private constructor(
             } finally {
                 x.sqlite3Reset(st)
                 if (params.isNotEmpty()) x.sqlite3ClearBindings(st)
+                release(st)
             }
         }
 
@@ -376,6 +401,7 @@ internal class SqliteWorker private constructor(
             } finally {
                 x.sqlite3Reset(st)
                 if (params.isNotEmpty()) x.sqlite3ClearBindings(st)
+                release(st)
             }
         }
 

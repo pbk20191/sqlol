@@ -29,6 +29,9 @@ enum class TempStore {
  *   돌 수 있어야 한다 (caller-runs·꽉 찬 고정 풀은 교착). 워커 커넥션 자체는 스레드를 쓰지 않는다 (§22).
  * @param yieldEveryOps 0 보다 크면 SQLite VM 명령 이 개수마다, 호출 스레드가 가상 스레드일 때 `Thread.yield()` (§23).
  *   가상 스레드 여러 개가 쿼리를 쉬지 않고 돌릴 때 다른 가상 스레드가 캐리어를 못 얻어 굶는 것을 막는다. 0 = 끔.
+ * @param attachDirs `ATTACH` 를 허용할 호스트 디렉터리 (§24). guest 경로가 호스트 절대 경로와 같아서
+ *   `ATTACH '/abs/dir/other.db' AS o` 처럼 쓴다. 기본은 DB 파일이 있는 디렉터리(guest `/db`)만. 붙인 파일도 소유권을 거치므로
+ *   다른 DataSource 가 연 파일은 ATTACH 가 실패하고(SQLITE_BUSY), ATTACH 해 둔 동안엔 그 파일을 따로 열 수 없다.
  */
 data class SqliteOptions @JvmOverloads constructor(
     val tempStore: TempStore = TempStore.DISK,
@@ -37,6 +40,7 @@ data class SqliteOptions @JvmOverloads constructor(
     val fixedHeapMiB: Int? = null,
     val guestThreads: java.util.concurrent.Executor? = null,
     val yieldEveryOps: Int = 0,
+    val attachDirs: List<java.nio.file.Path> = emptyList(),
 ) {
     init {
         require(cacheSizeKiB == null || cacheSizeKiB > 0) { "cacheSizeKiB must be > 0" }

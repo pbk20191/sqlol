@@ -210,6 +210,9 @@ class JvmPthreadBootstrapSpikeTest {
             vfsStub("pc_write", listOf(i32, i64, i32), emptyList()),
             vfsStub("pc_truncate", listOf(i32, i64), emptyList()),
             vfsStub("pc_drop", listOf(i32), emptyList()),
+            // §24 메인 DB 소유권 (스파이크는 항상 허용)
+            vfsStub("open_main", listOf(i32), listOf(i32)),
+            vfsStub("close_main", listOf(i32), emptyList()),
             HostFunction("host", "sink", listOf(ValType.ExternRef, ValType.AnyRef), listOf(i32)) { _, _ -> longArrayOf(1) },
             // §19 UDF 디스패치 (스파이크는 UDF 미사용)
             HostFunction("host", "udf", listOf(ValType.ExternRef, ValType.ExternRef, i32, i32, i32, i32), emptyList<ValType>()) { _, _ -> null },

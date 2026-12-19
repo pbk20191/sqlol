@@ -58,11 +58,26 @@ import kotlin.concurrent.write
  *   writer)가 굶는 것을 막는다. 플랫폼 스레드에선 콜백만 불리고 양보하지 않는다. 0 = 끔.
  */
 class JvmVfsRuntime @JvmOverloads constructor(
-    preopens: Map<String, Path> = emptyMap(),
+    private val preopens: Map<String, Path> = emptyMap(),
     val fixedHeapBytes: Int = 0,
     guestThreads: Executor? = null,
     val yieldEveryOps: Int = 0,
 ) : AutoCloseable {
+
+    /**
+     * guest 경로 → 호스트 실제 경로 (가장 긴 preopen 접두사 기준). preopen 밖이면 null (WASI 가 어차피 못 연다).
+     * §24 소유권 키 — guest 경로는 런타임마다 매핑이 달라 같은 파일을 가리키는지 알 수 없다.
+     */
+    internal fun hostPathOf(guest: String): Path? {
+        var best: Map.Entry<String, Path>? = null
+        for (e in preopens) {
+            val g = e.key.trimEnd('/')
+            if ((guest == g || guest.startsWith("$g/")) && (best == null || g.length > best.key.trimEnd('/').length)) best = e
+        }
+        val b = best ?: return null
+        val rest = guest.removePrefix(b.key.trimEnd('/')).trimStart('/')
+        return (if (rest.isEmpty()) b.value else b.value.resolve(rest)).toAbsolutePath().normalize()
+    }
 
     /** progress handler 로 실제 양보한 횟수 (진단·측정). */
     val vtYields = java.util.concurrent.atomic.LongAdder()
@@ -222,6 +237,8 @@ class JvmVfsRuntime @JvmOverloads constructor(
         fun key(id: Long, z: Long): String = if (id != 0L) fileNames.name(id.toInt()) else cstr(null, z)
         val vfsImports = arrayOf(
             hf("name_id", 1) { i, a -> fileNames.intern(cstr(i, a[0])).toLong() },
+            // §24 메인 DB 소유권 — 같은 파일을 두 런타임이 열지 못하게 (ATTACH 포함)
+            hf("open_main", 1) { i, a -> hostPathOf(cstr(i, a[0]))?.let { HostFileOwners.open(it, this) }?.toLong() ?: 0L },
             hf("lock", 4) { _, a -> locks.lock(a[0].toInt(), key(a[1], a[2]), a[3].toInt()).toLong() },
             hf("unlock", 4) { _, a -> locks.unlock(a[0].toInt(), key(a[1], a[2]), a[3].toInt()).toLong() },
             hf("check_reserved", 3) { _, a -> locks.checkReserved(a[0].toInt(), key(a[1], a[2])).toLong() },
@@ -367,6 +384,9 @@ class JvmVfsRuntime @JvmOverloads constructor(
             .addFunction(*lockedWasi)
             .addFunction(threadSpawn)
             .addFunction(*vfsImports)
+            .addFunction(HostFunction("vfs", "close_main", listOf(ValType.I32), emptyList<ValType>()) { i, a ->
+                hostPathOf(mem.cstr(a[0].toInt()).orEmpty())?.let { HostFileOwners.close(it, this) }; null
+            })
             .addFunction(*pageCacheImports)
             .addFunction(gcSink, udfHost, envHost)
             .addFunction(*callbackImports)
