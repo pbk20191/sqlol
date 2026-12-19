@@ -1267,3 +1267,23 @@ SQLite 전역 상태·C 힙·WASI fd 표가 커넥션마다 따로라 여러 프
   캐리어 수만큼 있으면, JVM 락이나 busy handler 에서 잠깐 park 한 다른 가상 스레드(예: writer)가 다시 올라갈 캐리어가 없다.
   모니터 고정(pinning) 문제가 아니다 (JEP 491 로 JDK 24+ 는 synchronized 도 고정하지 않고, 우리 코드엔 모니터가 없다).
   처방: 계산이 긴 작업은 플랫폼 스레드, 또는 캐리어 수(`jdk.virtualThreadScheduler.parallelism`)를 늘리거나 문장 사이 `Thread.yield()`.
+
+
+## §23. 가상 스레드 양보 — progress handler 로 `Thread.yield()` (2026-12-19)
+
+- 문제(§21·§22 끝): JDK 25 는 가상 스레드를 선점하지 않아, 쿼리를 쉬지 않고 도는 가상 스레드가 캐리어를 독점하면 잠깐 park 한
+  다른 가상 스레드(락을 기다리던 writer 등)가 다시 올라가지 못한다.
+- 처방: `SqliteOptions(yieldEveryOps = N)` / `JvmVfsRuntime(..., yieldEveryOps = N)`. 워커 커넥션마다 `sqlite3_progress_handler(db, N, xProgress, -1)`
+  를 걸고, 호스트 `xProgress` 가 **호출 스레드가 가상 스레드일 때만** `Thread.yield()`. endive 는 순수 Java 라 wasm 실행 중에도 네이티브
+  프레임이 없어 그 지점에서 unmount 된다. 플랫폼 스레드에선 콜백만 불리고 양보하지 않는다. 기본 0 = 끔.
+  사용자 progress handler(JDBC)가 걸려 있는 동안엔 그 간격으로 같은 양보를 하고, 해제하면 양보 전용으로 되돌린다.
+- 측정 (4코어, 캐리어 4, 가상 스레드 4 reader(쉬지 않고 `count(DISTINCT)`) + 4 writer × 300):
+  | N | 커넥션별 메모리 모드 (§21) | 공유 메모리 기본 모드 |
+  |---|---|---|
+  | 0 (끔) | **writer 30초 안에 561/1200 — 멈춤** | 1070ms (멈추지 않음) |
+  | 10000 | 1186ms, 양보 61회 | 1009ms |
+  | 1000 | 990ms, 양보 586회, 읽기 290q/s | 898ms |
+  | 100 | 952ms, 읽기 165q/s (양보 5288회 — 읽기가 느려짐) | 797ms |
+  - 공유 모드가 N=0 에서도 안 멈춘 건 writer 가 JVM 쪽에서 park 할 일이 적어서로 보인다 (커넥션별 모드는 wal-index 동기화 락에서 park). 추정.
+- 비용 (10만 행 스캔 쿼리 1건, 단일 스레드): 플랫폼 스레드는 N 과 무관 (870ms 안팎 — 콜백 비용이 잡음 수준). 가상 스레드는 경합이 없어도
+  yield 자체 비용이 있어 N=1000 약 +7%, N=100 약 +35%. → 가상 스레드로 동시 부하를 돌린다면 N=1000 전후를 권장.
