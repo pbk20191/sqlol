@@ -1379,3 +1379,36 @@ SQLite 전역 상태·C 힙·WASI fd 표가 커넥션마다 따로라 여러 프
 ### §26 커넥션별 메모리 모드 기본값 = HEAP (per-conn-memory 브랜치)
 `IsolatedWalGroup(linearMemory = HEAP)` 이 기본. 커넥션마다 메모리가 따로라 원자 연산 락이 경합하지 않고(위 표에서 DIRECT 와 같거나 조금 빠름),
 커넥션을 닫으면 그 메모리가 힙 쓰레기가 되어 GC 가 압박을 보고 가져간다. 스레드 없는 wasm 빌드(원자 연산 없이 컴파일)는 이 결과로 보아 불필요.
+
+
+## §27. 커넥션별 메모리 모드를 정식 옵션으로 + 스레드 없는 전문화 모듈 (2026-12-19, per-conn-memory)
+
+- `SqliteOptions(memoryMode = SHARED | PER_CONNECTION | PER_CONNECTION_NO_THREADS)`. 기본값은 `-Dsqlol.memoryMode` (테스트 전체를 한 모드로), 없으면 SHARED.
+  `RuntimeHandle.connectionRuntime()` 이 커넥션(DataSource 커넥션·JDBC 포트·SqliteWal 워커)마다 런타임을 만들고, 그 커넥션이 닫힐 때 같이 닫힌다.
+  모든 런타임이 SharedVfs(락·wal-index 원본·페이지 캐시·파일 소유자)를 나눈다. linear memory 기본값은 모드별 (공유 DIRECT_BUFFER, 커넥션별 HEAP).
+- 기능 검증 (커넥션별 모드 강제):
+  - core 전부 통과 — 공유 메모리 성장을 대조군으로 재는 3건은 해당 없음으로 건너뜀, 보조 스레드 수는 DataSource 의 모든 런타임 합으로.
+  - JDBC 471 중 기존 root 권한 1건만 실패 (공유 모드와 같음).
+  - `PerConnectionModeTest`: 쓰기 4·읽기 4·체크포인트(PASSIVE 약 100회) 동시 — 유실 0, 읽기 단조, writer 별 k 빈틈 없음, integrity ok /
+    체크포인트 안 한 WAL 을 커밋 전 순간에 복사해 열기 — 커밋된 500행만 보임 / ATTACH 한 DB 에 4 커넥션 동시 쓰기 / 커넥션마다 UDF·UDAF + FTS5·RTree.
+  - 공유 모드 대비 차이: 커넥션 열기 2~3ms → 5~6ms, 커넥션당 힙 약 4.5MiB (최소 linear 4MiB) — 대신 닫으면 0 으로 돌아온다.
+- 전문화 모듈 `chicory-aot/sqlite3-jvm-st.wasm` (build.sh ④): wasm32-wasip1, `SQLITE_THREADSAFE=0`, `SQLITE_MAX_WORKER_THREADS=0`, 비공유 메모리 →
+  원자 연산·뮤텍스·thread-spawn 없음. 스레드 빌드에만 있는 export(pthread_*, TLS 전역 76개)는 이름만 같은 stub 을 합성해
+  같은 export 래퍼(`JvmVfsModule_ModuleExports`, 이름으로 찾음)를 쓴다. AOT 머신은 별도 `JvmVfsModuleSt` (클래스 약 3.2MB).
+  - `JvmVfsRuntime(singleThreaded)`: 커넥션을 child 없이 main 인스턴스에서 직접 실행, 커넥션 락 = main 락 → main/child 가 겹칠 수 없다.
+  - 취소: `sqlite3_interrupt` export 도 스택 포인터를 쓴다(진입 시 48바이트 프레임). 실행 중인 문장과 같은 인스턴스라 다른 스레드에서 부를 수 없어서,
+    `sqlite3_unit.c` 의 `jvm_db_interrupt_offset()` 으로 얻은 `u1.isInterrupted` 에 JVM 이 직접 1 을 쓴다 (+ full fence).
+  - 전문화 모드로 core·JDBC 전부 통과 (보조 스레드 테스트 2건은 해당 없음, 빌드 옵션 테스트는 THREADSAFE=0 확인).
+- 측정 (`MemoryModeBenchTest`, 4코어, 20만 행 + 쓰기 테이블, 플랫폼 스레드, 두 번 돌린 값):
+  | | SHARED (DIRECT) | PER_CONNECTION (HEAP) | PER_CONNECTION_NO_THREADS |
+  |---|---|---|---|
+  | 커넥션 열기 | 2.3~3.0ms | 5.2~6.1ms | 5.1~6.1ms |
+  | 커넥션 20개 힙 / 닫은 뒤 | +5MiB / 0 | +95MiB / 0 | +89MiB / 0 |
+  | 점 조회 | 17.7~18.2µs | 16.8~17.8µs | **16.5~16.6µs** |
+  | 20만 행 정렬 | 853~880ms | 807~811ms | **770~774ms** |
+  | 4w+4r 쓰기 / 읽기 | 1849~2419 tx/s / 63~66k q/s | 3482~3784 / 66~72k | 3228~4520 / 66~68k |
+  | 1w+8r 쓰기 / 읽기 | 695~1151 / 66~75k | 1740~1971 / 83~88k | 1705~2482 / **89~104k** |
+  - 전문화의 이득은 작다: 점 조회·정렬 2~5%, 읽기 많은 부하의 읽기 5~18%. 쓰기는 두 번의 측정이 서로 엇갈려 잡음 범위.
+    이유: HEAP 메모리에서 원자 연산 비용이 이미 경합 없는 락 한 번이라, 남은 건 SQLite 뮤텍스 호출 자체뿐.
+  - 커넥션별 두 모드 모두 이 부하에선 공유 모드보다 쓰기 1.4~2.8배 (§26 의 IsolatedWalBench 와 부하 모양이 달라 비율이 다르다).
+- 같이 고친 것: 닫힌 커넥션 런타임을 DataSource 의 진단 목록이 다음 커넥션을 열 때까지 쥐고 있던 것 (close 때 바로 뺀다).

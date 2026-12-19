@@ -137,8 +137,7 @@ class SqliteDataSource @JvmOverloads constructor(
         internal fun connectionRuntime(): JvmVfsRuntime {
             check(!closed.get()) { "runtime closed" }
             val f = perConnection ?: return rt
-            connRuntimes.removeIf { it.isClosed }
-            return f().also { connRuntimes += it }
+            return f().also { r -> connRuntimes += r; r.onClose = { connRuntimes -= r } }
         }
 
         private val connRuntimes = ConcurrentHashMap.newKeySet<JvmVfsRuntime>()

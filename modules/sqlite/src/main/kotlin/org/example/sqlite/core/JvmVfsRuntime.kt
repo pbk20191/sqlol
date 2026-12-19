@@ -620,12 +620,15 @@ class JvmVfsRuntime internal constructor(
     private val closedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
     val isClosed: Boolean get() = closedFlag.get()
 
+    /** close 직후 한 번 불린다 — 이 런타임을 목록에 둔 쪽이 참조를 놓게 (§27 커넥션 런타임 회수). */
+    @Volatile internal var onClose: (() -> Unit)? = null
+
     override fun close() {
         if (!closedFlag.compareAndSet(false, true)) return
         try {
             wasiLock.write { wasi.close() }
         } finally {
-            spawnHandle.shutdown()
+            try { spawnHandle.shutdown() } finally { onClose?.invoke(); onClose = null }
         }
     }
 
