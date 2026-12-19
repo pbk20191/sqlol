@@ -20,8 +20,8 @@ internal class IsolatedWalGroup(
     private val fileName: String,
     /** §23 가상 스레드 양보 간격 (0 = 끔). */
     private val yieldEveryOps: Int = 0,
-    /** §25 linear memory 구현 (커넥션마다 하나). */
-    private val linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
+    /** §25/§26 linear memory 구현 (커넥션마다 하나). 기본 HEAP — 커넥션별이라 원자 연산 락이 경합하지 않고 GC 가 힙으로 회수. */
+    private val linearMemory: LinearMemory = LinearMemory.HEAP,
 ) : AutoCloseable {
     val shared = SharedVfs()
     private val ownerLock = DbOwnerLock.acquire(hostDir, fileName)

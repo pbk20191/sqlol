@@ -44,14 +44,20 @@ class DirectBufferMemoryTest {
         val endiveBuf = bulkRace(ByteBufferMemory(lim()))
         val direct = bulkRace(DirectBufferMemory(lim()))
         val array = bulkRace(ByteArrayMemory(lim()))
-        println("[bulk-race] 엇갈림 — endive ByteBufferMemory=$endiveBuf DirectBufferMemory=$direct ByteArrayMemory=$array")
+        val heap = bulkRace(HeapMemory(lim()))
+        println("[bulk-race] 엇갈림 — endive ByteBufferMemory=$endiveBuf DirectBufferMemory=$direct ByteArrayMemory=$array HeapMemory=$heap")
         assertEquals(0, direct)
+        assertEquals(0, heap)
         assertEquals(0, array)
     }
 
     @Test
     fun `좁은 원자 연산과 int 원자 연산이 서로 이웃 바이트를 깨지 않는다`() {
-        val m = DirectBufferMemory(lim())
+        narrowAtomics(DirectBufferMemory(lim()))
+        narrowAtomics(HeapMemory(lim()))
+    }
+
+    private fun narrowAtomics(m: Memory) {
         val n = 100_000
         // 같은 int 워드 안 byte 0, byte 1, short(2..3) 을 서로 다른 스레드가 증가
         val ts = listOf(
@@ -78,8 +84,13 @@ class DirectBufferMemoryTest {
     }
 
     @Test
-    fun `DirectBufferMemory 로 실제 DB - 동시 쓰기 4 스레드 후 무결성`() {
-        SqliteDataSource(Files.createTempDirectory("dbm"), "d.db", SqliteOptions(linearMemory = LinearMemory.DIRECT_BUFFER)).use { ds ->
+    fun `DirectBufferMemory·HeapMemory 로 실제 DB - 동시 쓰기 4 스레드 후 무결성`() {
+        realDb(LinearMemory.DIRECT_BUFFER)
+        realDb(LinearMemory.HEAP)
+    }
+
+    private fun realDb(kind: LinearMemory) {
+        SqliteDataSource(Files.createTempDirectory("dbm"), "d.db", SqliteOptions(linearMemory = kind)).use { ds ->
             ds.getConnection().use { it.execute("CREATE TABLE t(k INTEGER, v TEXT)") }
             (0 until 4).map { w ->
                 thread {

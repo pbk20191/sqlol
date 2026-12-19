@@ -23,7 +23,7 @@ class IsolatedWalBenchTest {
     }
 
     private companion object {
-        /** §25 비교용: `-Dsqlol.mem=BYTE_ARRAY` (기본 DIRECT_BUFFER). */
+        /** §25/§26 비교용: `-Dsqlol.mem=BYTE_ARRAY|DIRECT_BUFFER|HEAP` (기본 DIRECT_BUFFER, 두 모드 모두에 적용). */
         val benchMem: LinearMemory = System.getProperty("sqlol.mem")?.let { LinearMemory.valueOf(it) } ?: LinearMemory.DIRECT_BUFFER
     }
 
@@ -177,7 +177,8 @@ class IsolatedWalBenchTest {
                 // 큰 커넥션은 함수 안에서만 참조한다 (지역 변수가 프레임에 남아 닫은 메모리를 붙잡지 않게)
                 val (lPeak, hPeak) = useBig(m, keep)
                 val l1 = m.memoryBytes(listOf(keep)); val h1 = heapUsed()
-                println("[bench ${m.name}] 회수: 선형 메모리 ${l0 shr 20}→${lPeak shr 20}→${l1 shr 20}MiB, 힙 ${h0 shr 20}→${hPeak shr 20}→${h1 shr 20}MiB (큰 커넥션 연 뒤→닫은 뒤)")
+                val dpool = ManagementFactory.getPlatformMXBeans(java.lang.management.BufferPoolMXBean::class.java).first { it.name == "direct" }
+                println("[bench ${m.name} $benchMem] 회수: 선형 메모리 ${l0 shr 20}→${lPeak shr 20}→${l1 shr 20}MiB, 힙 ${h0 shr 20}→${hPeak shr 20}→${h1 shr 20}MiB, direct 지금 ${dpool.memoryUsed shr 20}MiB (큰 커넥션 연 뒤→닫은 뒤)")
                 keep.close()
             }
         }

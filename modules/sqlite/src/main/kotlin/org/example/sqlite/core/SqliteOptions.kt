@@ -8,8 +8,11 @@ package org.example.sqlite.core
  * - [BYTE_ARRAY]: endive `ByteArrayMemory` — JVM 힙 `byte[]` 페이지. 순차 접근은 조금 빠르지만 JDK 22+ 에선
  *   int/long 원자 연산이 주소별 모니터라 SQLite 뮤텍스가 많은 부하에서 2.6~2.9배 느리다.
  *   (endive `ByteBufferMemory` 는 벌크가 공유 position 을 써서 병렬 접근 시 오염되므로 쓰지 않는다.)
+ * - [HEAP]: [HeapMemory] — JVM 힙 `byte[]` 페이지, 일반 접근은 락 없이, 원자 연산만 8바이트 블록 단위 줄무늬 j.u.c 락 (§26).
+ *   런타임을 닫으면 GC 가 가져가고, 메모리 압박이 힙에 보인다. 한 메모리를 한 스레드가 주로 쓸 때(커넥션별 메모리 모드) 맞춘 선택지.
+ *   여러 스레드가 한 메모리를 쓰는 공유 모드에선 SQLite 뮤텍스 주소에 락 경합이 몰려 읽기가 크게 느려진다 (1w+8r 읽기 25k → 1k q/s).
  */
-enum class LinearMemory { BYTE_ARRAY, DIRECT_BUFFER }
+enum class LinearMemory { BYTE_ARRAY, DIRECT_BUFFER, HEAP }
 
 enum class TempStore {
     /** `<hostDir>/.tmp` 디스크 디렉터리 (기존 동작). */

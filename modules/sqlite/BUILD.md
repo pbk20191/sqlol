@@ -1353,3 +1353,29 @@ SQLite 전역 상태·C 힙·WASI fd 표가 커넥션마다 따로라 여러 프
 - 결론: §21 에서 본 커넥션별 모드의 이득(쓰기 2.5배, 읽기 5배)은 대부분 **공유 메모리의 원자 연산 모니터 경합**을 피한 효과였다.
   DIRECT_BUFFER 에선 공유 모드가 쓰기에서 더 낫고, 커넥션별 모드는 읽기만 1.2~1.7배 높다. 대신 reader 가 많으면 wal-index 허브 락
   대기(평균 86~498µs)에 writer 가 밀린다 (1w+8r 에서 쓰기 396 vs 1367 tx/s).
+
+## §26. HeapMemory — 힙 byte[] + 원자 연산만 줄무늬 j.u.c 락 (2026-12-19)
+
+- 동기: 커넥션별 메모리 모드(§21, per-conn-memory 브랜치)는 한 메모리를 사실상 한 스레드가 쓴다. 그러면 원자 연산이 경합할 일이 없으니
+  메모리를 힙에 둬 GC 가 보이게 하자 (스레드 없는 wasm 을 따로 빌드하는 대신 — 그건 AOT 클래스·export 래퍼가 하나 더 필요).
+- 힙 쪽 제약: JDK 25 에서 byte[] 뷰 VarHandle 도, 힙 ByteBuffer VarHandle 도 int/long 원자 접근이 안 된다(§25).
+  그래서 `HeapMemory`: byte[] 페이지, 일반 접근은 byte[] 뷰 VarHandle(락 없음), **원자 연산만** 64개 ReentrantLock 줄무늬
+  (8바이트 블록 단위 → 같은 블록의 byte/short/int/long 원자 연산이 서로 원자적). endive ByteArrayMemory 와 달리 주소마다 객체를 만들지 않는다.
+- 같이 고친 것: HEAP·DIRECT 둘 다 핫패스에서 volatile 페이지 수를 읽지 않는다 (할당 안 된 페이지 칸은 null → 예외를 out of bounds 로 변환).
+- `SqliteOptions(linearMemory = HEAP)`. 기본은 그대로 DIRECT_BUFFER.
+- 측정 (`IsolatedWalBenchTest`, 각 2회 중 두 번째):
+  | 부하 | 공유 DIRECT | 공유 HEAP | 커넥션별 DIRECT | 커넥션별 HEAP |
+  |---|---|---|---|---|
+  | 점 조회 | 83.8µs | 77.7µs | 75.5µs | **72.5µs** |
+  | 1w×2000 | 7501 tx/s | 7425 | 6623 | 6762 |
+  | 4w×500 + 4r | 2506 / 15809 q/s | 2422 / **6647** | 1784 / 28653 | **1969 / 30023** |
+  | 1w×1000 + 8r | 1404 / 24075 | 947 / **851** | 384 / 43734 | 443 / 38940 |
+  | 회수 (큰 정렬 커넥션을 닫은 뒤) | — | — | 선형 68→4MiB, direct 4MiB | 선형 68→4MiB, 힙 123→57MiB |
+  - 커넥션별 모드: HEAP 이 DIRECT 와 같거나 조금 빠르고, 메모리가 힙에 있어 GC 가 압박을 그대로 본다
+    (direct 는 작은 힙 객체 뒤에 숨어 있어 GC 가 늦게 돌면 Cleaner 도 늦다 — 측정에선 System.gc 로 강제).
+  - 공유 모드: reader 가 많으면 SQLite 뮤텍스 주소에 락이 몰려 HEAP 읽기가 무너진다 (8r: 24k → 0.85k q/s). 공유 모드는 DIRECT.
+- 마이크로 (`MemoryBackendBenchTest`): 순차 int — BYTE_ARRAY 83ms, DIRECT 104, HEAP 88 / 원자 증가 8M 경합 — 1282, 388, 313ms.
+
+### §26 커넥션별 메모리 모드 기본값 = HEAP (per-conn-memory 브랜치)
+`IsolatedWalGroup(linearMemory = HEAP)` 이 기본. 커넥션마다 메모리가 따로라 원자 연산 락이 경합하지 않고(위 표에서 DIRECT 와 같거나 조금 빠름),
+커넥션을 닫으면 그 메모리가 힙 쓰레기가 되어 GC 가 압박을 보고 가져간다. 스레드 없는 wasm 빌드(원자 연산 없이 컴파일)는 이 결과로 보아 불필요.
