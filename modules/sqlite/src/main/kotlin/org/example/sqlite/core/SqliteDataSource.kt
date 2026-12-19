@@ -34,7 +34,7 @@ class SqliteDataSource @JvmOverloads constructor(
 ) : AutoCloseable {
 
     private val handle: RuntimeHandle =
-        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads, options.yieldEveryOps, options.attachDirs, options.linearMemory)
+        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads, options.yieldEveryOps, options.attachDirs, options.linearMemory, SqliteExtension.mask(options.extensions))
     internal val rt: JvmVfsRuntime get() = handle.rt
     private val connections = ConcurrentHashMap.newKeySet<SqliteConnection>()
     private val closed = AtomicBoolean(false)
@@ -157,6 +157,7 @@ class SqliteDataSource @JvmOverloads constructor(
             yieldEveryOps: Int = 0,
             attachDirs: List<Path> = emptyList(),
             linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
+            extensions: Int = SqliteExtension.mask(SqliteExtension.DEFAULT),
         ): RuntimeHandle {
             val ownerLock = DbOwnerLock.acquire(hostDir, fileName)
             var tmpFs: java.nio.file.FileSystem? = null
@@ -167,7 +168,7 @@ class SqliteDataSource @JvmOverloads constructor(
                 }
                 // ATTACH 허용 디렉터리 (§24): guest 경로 = 호스트 절대 경로 그대로 → `ATTACH '/abs/dir/x.db'` 가 그대로 통한다
                 val attach = attachDirs.associate { d -> d.toAbsolutePath().normalize().let { it.toString() to it } }
-                val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp) + attach, fixedHeapMiB * 1024 * 1024, guestThreads, yieldEveryOps, linearMemory)
+                val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp) + attach, fixedHeapMiB * 1024 * 1024, guestThreads, yieldEveryOps, linearMemory, extensions)
                 val mainFile = hostDir.resolve(fileName)
                 try {
                     HostFileOwners.pin(mainFile, rt)   // 이 런타임의 자기 파일 — 다른 런타임의 ATTACH 를 막는다

@@ -54,8 +54,11 @@ FEATURES=(
   -I"$AMALG"
 "$CLANG" --target=wasm32-wasi-threads -pthread -O2 -c "$SCRIPT_DIR/helpers.c" -o "$OUT/helpers.o" \
   -I"$AMALG"
+# 정적 링크 확장 (BUILD.md §29): shell.c 의 ext/misc + uuid/csv → 한 번역 단위, 커넥션마다 jvm_register_extensions 로 켠다
+"$SCRIPT_DIR/ext/gen_ext_misc.sh" "$AMALG/shell.c" "$OUT/ext_misc.c"
+"$CLANG" --target=wasm32-wasi-threads -pthread -O2 -c "$OUT/ext_misc.c" -o "$OUT/ext_misc.o" -I"$AMALG"
 "$CLANG" --target=wasm32-wasi-threads -pthread -mexec-model=reactor \
-  -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/os_jvm.o" "$OUT/helpers.o" \
+  -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/os_jvm.o" "$OUT/helpers.o" "$OUT/ext_misc.o" \
   -Wl,--shared-memory,--import-memory,--export-memory,--export-all,--allow-undefined,--growable-table,--initial-memory=33554432,--max-memory=2147483648
 
 # ── ③ WasmGC 브리지(WAT) 를 합성 → 단일 모듈 ───────────────────────────────

@@ -63,6 +63,8 @@ class JvmVfsRuntime @JvmOverloads constructor(
     guestThreads: Executor? = null,
     val yieldEveryOps: Int = 0,
     val linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
+    /** 커넥션마다 등록할 정적 링크 확장 비트 ([SqliteExtension.bit] 의 OR, §29). */
+    val extensions: Int = SqliteExtension.mask(SqliteExtension.DEFAULT),
 ) : AutoCloseable {
 
     /**
@@ -544,6 +546,13 @@ class JvmVfsRuntime @JvmOverloads constructor(
     internal fun installYield(x: JvmVfsModule_ModuleExports, db: Int) {
         if (yieldEveryOps > 0) x.sqlite3ProgressHandler(db, yieldEveryOps, cbPtrs.xProgress, YIELD_ONLY_KEY)
         else x.sqlite3ProgressHandler(db, 0, 0, 0)
+    }
+
+    /** 워커 커넥션에 정적 링크 확장을 등록한다 (§29). 0 이면 아무것도 안 한다. */
+    internal fun installExtensions(x: JvmVfsModule_ModuleExports, db: Int) {
+        if (extensions == 0) return
+        val rc = x.jvmRegisterExtensions(db, extensions)
+        if (rc != 0) throw SqliteNativeException(rc, "정적 확장 등록 실패 rc=$rc")
     }
 
     /** WASI(in-flight I/O 와 배타) + sorter/워커 VT executor 종료. 워커는 호출측이 먼저 닫는다 ([RuntimeHandle]). */
