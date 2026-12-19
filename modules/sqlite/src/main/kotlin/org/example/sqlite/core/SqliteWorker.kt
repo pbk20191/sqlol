@@ -80,6 +80,7 @@ internal class SqliteWorker private constructor(
                     // WAL 공식 권장 조합: NORMAL 은 커밋마다 fsync 하지 않고 checkpoint 에서만 sync.
                     s.exec("PRAGMA synchronous=NORMAL")
                     s.exec("PRAGMA busy_timeout=5000")
+                    rt.installYield(s.x, s.db)   // §23 (yieldEveryOps=0 이면 아무것도 안 건다)
                     check(s.run("SELECT 1", isQuery = true).long == 1L) { "warmup 실패" }
                 } catch (t: Throwable) {
                     s.close()

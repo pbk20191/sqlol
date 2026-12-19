@@ -1238,3 +1238,32 @@ SQLite 전역 상태·C 힙·WASI fd 표가 커넥션마다 따로라 여러 프
   테스트를 플랫폼 스레드로 바꿔 해결. 기본 모드도 같은 성질 (계산이 긴 작업 > 캐리어 수일 때) — 처방은 플랫폼 스레드,
   캐리어 수 늘리기, 문장 사이 `Thread.yield()`.
 - `ShmArena` 에 용량 검사 추가 (넘으면 0 = SQLITE_IOERR_SHMMAP).
+## §22. 워커 커넥션에 전용 스레드 없음 (2026-12-19)
+
+- 이전(§9.2): 워커마다 가상 스레드 1개가 child 의 `wasi_thread_start` 안에서 종료 신호를 기다리며 잠들어 있었다. 실제 호출은
+  이미 caller 스레드가 했으므로 이 스레드는 pthread 정체성(스택·TLS·tid)을 붙잡아 두는 역할뿐이었다.
+- 지금: endive 에서 wasm 스레드의 정체성은 child 인스턴스의 전역(`__stack_pointer`, TLS base)과 공유 메모리의 pthread 구조체에
+  있고 JVM 스레드와 무관하다. 그래서
+  1. route A: main 의 `pthread_create(fn=0)` 안에서 child 인스턴스만 만든다 (`__tl_lock` 구간이라 여기서는 아무것도 실행하지 않음).
+  2. route B: pthread_create 가 리턴한 뒤 **같은 caller 스레드**가 child 의 `wasi_thread_start(tid, args)` 를 부른다. slot 0 → 호스트
+     `Start` 단계가 detach 후 `Suspend` 예외로 wasm 스택을 접는다. 그 시점 wasm 스택은 wasi_thread_start → __wasi_thread_start_C
+     → call_indirect 뿐이고 libc 락을 쥐지 않는다 (생성 wasm 확인: __wasi_thread_start_C 는 tid atomic store 후 바로 start 호출,
+     shadow stack 을 쓰지 않음 → SP 전역 = start_args 주소로 남는다).
+  3. 종료: 같은 start_args 로 `wasi_thread_start` 를 다시 부르면 `Exit` 단계가 그냥 리턴 → __wasi_thread_start_C 의 detached exit
+     (스택/TLS 해제, thread list 정리)과 wasi_thread_start 의 락 해제·notify 가 이 스레드에서 돈다 — 예전 워커 VT 가 깨어나 타던 경로와 같다.
+     start_args 는 새 스레드 스택 맨 위(SP 시작점)에 있어 그 아래로 자라는 스택이 덮지 않는다.
+- 남는 pthread_create: SQLite 가 스스로 부르는 경우(정렬 보조 스레드, `PRAGMA threads`) — 단명 스레드. 이건 **호출측 실행기를 받을 수 있다**
+  (bring your own thread): `SqliteOptions(guestThreads = executor)` / `JvmVfsRuntime(..., guestThreads)`. null 이면 런타임 소유 가상 스레드
+  실행기(이름 `sqlite-guest-N`, close 때 닫음), 넘긴 실행기는 닫지 않는다. SQLite 가 pthread_join 으로 기다리므로 작업이 끝까지 동시에
+  돌 수 있어야 한다 (caller-runs·꽉 찬 고정 풀은 교착). 실행기가 거절하면 그 spawn 은 EAGAIN 으로 실패하고 SQLite 는 보조 스레드 없이
+  계속한다 (`GuestThreadsTest`). guest pthread_create 안(__tl_lock 구간)이라 실행기 예외는 wasm 으로 흘리지 않고 음수 반환.
+- pthread_self/TLS: 인스턴스에 묶인다 (어느 JVM 스레드가 부르든 같은 값) — SQLite 재귀 뮤텍스 소유자 판정도 그대로.
+  busy handler sleep 은 WASI 를 거쳐 caller 스레드를 재운다 (변화 없음).
+- 측정 (`WorkerThreadBenchTest`, `-Dsqlol.bench=true`): 커넥션 64개 → 워커 스레드 64 → 0, 커넥션당 힙 약 310 → 280KiB,
+  64개 여는 시간 474 → 305ms, 동시 처리량(8 스레드 × 조회 3000 + 갱신 100)은 같음 (21.4k vs 22.6k q/s, 오차 범위).
+
+### 가상 스레드에서 쓸 때 주의 (커넥션별 메모리 시제품에서 발견, 모드와 무관)
+- JDK 25 는 가상 스레드를 시간으로 선점하지 않는다. SQL 을 쉬지 않고 연달아 돌리는 가상 스레드(wasm 실행 = 순수 계산, 블로킹 없음)가
+  캐리어 수만큼 있으면, JVM 락이나 busy handler 에서 잠깐 park 한 다른 가상 스레드(예: writer)가 다시 올라갈 캐리어가 없다.
+  모니터 고정(pinning) 문제가 아니다 (JEP 491 로 JDK 24+ 는 synchronized 도 고정하지 않고, 우리 코드엔 모니터가 없다).
+  처방: 계산이 긴 작업은 플랫폼 스레드, 또는 캐리어 수(`jdk.virtualThreadScheduler.parallelism`)를 늘리거나 문장 사이 `Thread.yield()`.

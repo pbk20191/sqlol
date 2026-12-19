@@ -15,7 +15,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 호출은 caller 스레드가 그 커넥션 런타임의 main 인스턴스에 직접 한다 (런타임의 mainLock 이 커넥션 하나를 직렬화).
  * 서로 다른 커넥션은 서로 다른 인스턴스·메모리라 **진짜로 병렬**이다.
  */
-internal class IsolatedWalGroup(private val hostDir: Path, private val fileName: String) : AutoCloseable {
+internal class IsolatedWalGroup(
+    private val hostDir: Path,
+    private val fileName: String,
+    /** §23 가상 스레드 양보 간격 (0 = 끔). */
+    private val yieldEveryOps: Int = 0,
+) : AutoCloseable {
     val shared = SharedVfs()
     private val ownerLock = DbOwnerLock.acquire(hostDir, fileName)
     private val tmp: Path = hostDir.resolve(".tmp").also { Files.createDirectories(it) }
@@ -25,7 +30,7 @@ internal class IsolatedWalGroup(private val hostDir: Path, private val fileName:
 
     init {
         try {
-            JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), 0, shared).use { rt ->   // 파일 선-생성 + WAL 영속화
+            JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), 0, null, 0, shared).use { rt ->   // 파일 선-생성 + WAL 영속화
                 val db = rt.openDb(guestPath)
                 rt.exec(db, "PRAGMA journal_mode=WAL")
                 rt.closeDb(db)
@@ -37,7 +42,7 @@ internal class IsolatedWalGroup(private val hostDir: Path, private val fileName:
 
     fun connect(): Connection {
         check(!closed.get()) { "group closed" }
-        val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), 0, shared)
+        val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), 0, null, yieldEveryOps, shared)
         try {
             // 기본 모드와 같은 실행 경로: 워커(child 인스턴스 + 그 WAL 커넥션, busy_timeout=5000)를 쓴다.
             // 다른 점은 그 워커가 기대는 메모리가 이 커넥션 전용이라는 것뿐.

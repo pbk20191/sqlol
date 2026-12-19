@@ -262,10 +262,10 @@ class WorkerDbPort private constructor(
         s.x.sqlite3BusyHandler(s.db, if (key == 0) 0 else p.xBusy, key)
     }
 
-    /** [key] 0 = 해제. */
+    /** [key] 0 = 해제 — 런타임 양보(§23)가 켜져 있으면 양보 전용 handler 로 되돌린다. */
     fun progressHandler(vmCalls: Int, key: Int): Unit = submit { s ->
-        val p = rt.cbPtrs
-        s.x.sqlite3ProgressHandler(s.db, vmCalls, if (key == 0) 0 else p.xProgress, key)
+        if (key == 0) rt.installYield(s.x, s.db)
+        else s.x.sqlite3ProgressHandler(s.db, vmCalls, rt.cbPtrs.xProgress, key)
     }
 
     /** commit/rollback 훅 쌍 — 키 0 = 해제. 이전 user_data 반환은 버린다 (키 해제는 호출측). */

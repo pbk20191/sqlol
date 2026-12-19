@@ -177,4 +177,37 @@ class IsolatedWalBenchTest {
             }
         }
     }
+
+    @Test
+    fun `커넥션별 모드 가상 스레드 4r+4w - 양보 N 별 writer 진행`() {
+        assumeTrue(java.lang.Boolean.getBoolean("sqlol.bench"))
+        for (n in listOf(0, 10_000, 1000, 100)) {
+            IsolatedWalGroup(Files.createTempDirectory("isvt"), "v.db", yieldEveryOps = n).use { g ->
+                g.connect().use { it.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, w INTEGER, k INTEGER, pad TEXT)") }
+                val wc = (1..4).map { g.connect() }; val rc = (1..4).map { g.connect() }
+                val stop = AtomicBoolean(false); val wrote = AtomicLong(); val reads = AtomicLong()
+                val pool = Executors.newVirtualThreadPerTaskExecutor()
+                val t0 = System.nanoTime()
+                val wf = wc.mapIndexed { wi, c -> pool.submit { repeat(300) { k ->
+                    check(c.execRetry("BEGIN IMMEDIATE; INSERT INTO t(w,k,pad) VALUES ($wi,$k,printf('%.200c','x')); COMMIT") == 0)
+                    wrote.incrementAndGet() } } }
+                val rf = rc.map { c -> pool.submit { while (!stop.get()) {
+                    c.queryLong("SELECT count(*) FROM (SELECT DISTINCT w, k FROM t)"); reads.incrementAndGet() } } }
+                var doneMs = -1.0
+                while (System.nanoTime() - t0 < 30_000_000_000L) {
+                    if (wf.all { it.isDone }) { doneMs = (System.nanoTime() - t0) / 1e6; break }
+                    Thread.sleep(10)
+                }
+                val wroteAt = wrote.get(); val secs = (System.nanoTime() - t0) / 1e9; val readsAt = reads.get()
+                stop.set(true)
+                wf.forEach { runCatching { it.get(120, java.util.concurrent.TimeUnit.SECONDS) } }
+                rf.forEach { it.get(120, java.util.concurrent.TimeUnit.SECONDS) }
+                pool.close()
+                val yields = (wc + rc).sumOf { it.rt.vtYields.sum() }
+                println("[iso-vt N=$n] " + (if (doneMs >= 0) "writer 1200건 ${"%.0f".format(doneMs)}ms" else "writer 30초 안에 못 끝냄 ($wroteAt/1200)") +
+                    ", 읽기 ${"%.0f".format(readsAt / secs)}q/s, 양보 ${yields}회")
+                (wc + rc).forEach { it.close() }
+            }
+        }
+    }
 }
