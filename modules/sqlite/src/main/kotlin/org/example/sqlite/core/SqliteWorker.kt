@@ -466,7 +466,23 @@ internal class SqliteWorker private constructor(
          * 소멸자 = UDF 와 같은 xDestroy 트램펄린 (교체·[dropModule]·close·등록 실패 때 sqlite 가 부른다).
          */
         fun createModule(name: String, module: VirtualTableModule, eponymousOnly: Boolean, p: JvmVfsRuntime.CallbackPtrs): Int =
-            x.sqlite3CreateModuleV2(db, sqlPtr(name), x.jvmVtModule(if (eponymousOnly) 1 else 0), gc.fnPutObject(module), p.xDestroy)
+            x.sqlite3CreateModuleV2(db, sqlPtr(name), x.jvmVtModule(moduleKind(module, eponymousOnly)), gc.fnPutObject(module), p.xDestroy)
+
+        /**
+         * helpers.c 의 모듈 구조체 선택: 1 = eponymous 전용, 0 = xCreate == xConnect (eponymous + CREATE VIRTUAL TABLE),
+         * 2 = xCreate 따로 ([VirtualTableModule.create] 를 덮은 모듈 — SQLite 는 xCreate != xConnect 면 eponymous 를 허용하지 않는다).
+         */
+        private fun moduleKind(module: VirtualTableModule, eponymousOnly: Boolean): Int = when {
+            eponymousOnly -> 1
+            overridesCreate(module) -> 2
+            else -> 0
+        }
+
+        /** Kotlin 은 인터페이스 기본 메서드를 구현 클래스에 ACC_BRIDGE 스텁으로 다시 내보낸다 — 그건 덮은 게 아니다. */
+        private fun overridesCreate(module: VirtualTableModule): Boolean {
+            val m = module.javaClass.getMethod("create", VtabContext::class.java, VtabArgs::class.java)
+            return m.declaringClass != VirtualTableModule::class.java && !m.isBridge
+        }
 
         /** 모듈 포인터 NULL 로 재등록 = 그 이름의 모듈 제거 (sqlite 가 소멸자를 부른다). */
         fun dropModule(name: String): Int = x.sqlite3CreateModuleV2(db, sqlPtr(name), 0, 0, 0)

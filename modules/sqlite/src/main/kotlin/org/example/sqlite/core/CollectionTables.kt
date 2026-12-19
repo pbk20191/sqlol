@@ -100,19 +100,25 @@ internal class MapTableModule<T>(
             is VtabUpdate.Delete -> { remove(op.key as Long); null }
             is VtabUpdate.Insert -> {
                 val key = (op.key as Long?) ?: ((map.keys.maxOrNull() ?: 0L) + 1)
+                if (map.containsKey(key)) throw duplicate()
                 put(key, toEntity(op.values))
                 key
             }
             is VtabUpdate.Update -> {
                 val oldKey = op.oldKey as Long
+                val newKey = op.newKey as Long
+                if (newKey != oldKey && map.containsKey(newKey)) throw duplicate()
                 val old = map[oldKey]
                 val values = op.values.mapIndexed { j, v -> if (v === VtabUpdate.Unchanged) old?.let(columns[j].get) else v }
                 val entity = toEntity(values)
                 remove(oldKey)
-                put(op.newKey as Long, entity)
+                put(newKey, entity)
                 null
             }
         }
+
+        /** 가상 테이블은 rowid 유일성을 스스로 지켜야 한다 (SQLite 가 검사하지 않음) — 덮어쓰기 = 조용한 데이터 손실. */
+        private fun duplicate() = VtabException(VtabException.CONSTRAINT, "UNIQUE constraint failed: rowid")
 
         private fun remember(key: Long) { log += Undo(key, map.containsKey(key), map[key]) }
         private fun put(key: Long, v: T) { remember(key); map[key] = v }

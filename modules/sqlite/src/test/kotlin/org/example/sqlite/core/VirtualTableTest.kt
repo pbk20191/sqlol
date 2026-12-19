@@ -164,6 +164,9 @@ class VirtualTableTest {
         assertTrue(assertFailsWith<Exception> { con.query("SELECT value FROM s") }.message.orEmpty().contains("filter boom"))
         m.failFilter = false; m.failEof = true
         assertFailsWith<Exception> { con.query("SELECT value FROM s") }
+        // 컬럼을 읽지 않고 한 행에서 끝나는 쿼리도 eof 예외를 삼키지 않는다 (가짜 행 금지)
+        assertFailsWith<Exception> { con.query("SELECT 1 FROM s LIMIT 1") }
+        assertFailsWith<Exception> { con.query("SELECT EXISTS(SELECT 1 FROM s)") }
         m.failEof = false
         assertEquals(55L, con.queryLong("SELECT sum(value) FROM s"))
     }
@@ -252,6 +255,35 @@ class VirtualTableTest {
             assertTrue(ConstraintOp.LIMIT in m.lastOps && ConstraintOp.OFFSET in m.lastOps, m.lastOps.toString())
             assertEquals(listOf<Any?>(5L, 2L), m.filterArgs.last())
         }
+    }
+
+    @Test
+    fun `일반 모듈은 eponymous 로도 쓸 수 있다 (create 를 덮지 않은 경우)`() = withConn { con ->
+        con.createModule("series", SeriesModule())
+        assertEquals(55L, con.queryLong("SELECT sum(value) FROM series"))   // 인자 없음 → n = 10
+        con.execute("CREATE VIRTUAL TABLE s USING series(3)")
+        assertEquals(6L, con.queryLong("SELECT sum(value) FROM s"))
+    }
+
+    @Test
+    fun `create 를 덮은 모듈은 CREATE VIRTUAL TABLE 에서 create, 다시 열 때 connect`() {
+        val calls = mutableListOf<String>()
+        val m = object : VirtualTableModule {
+            val inner = SeriesModule()
+            override fun create(ctx: VtabContext, args: VtabArgs): VirtualTable { calls += "create"; return inner.connect(ctx, args) }
+            override fun connect(ctx: VtabContext, args: VtabArgs): VirtualTable { calls += "connect"; return inner.connect(ctx, args) }
+        }
+        SqliteDataSource(Files.createTempDirectory("vtc"), "v.db").use { ds ->
+            ds.getConnection().use { con ->
+                con.createModule("series", m)
+                con.execute("CREATE VIRTUAL TABLE s USING series(3)")
+            }
+            ds.getConnection().use { con ->
+                con.createModule("series", m)
+                assertEquals(6L, con.queryLong("SELECT sum(value) FROM s"))
+            }
+        }
+        assertEquals(listOf("create", "connect"), calls)
     }
 
     @Test

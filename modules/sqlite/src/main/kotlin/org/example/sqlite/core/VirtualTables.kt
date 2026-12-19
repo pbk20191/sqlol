@@ -14,7 +14,10 @@ package org.example.sqlite.core
 
 /** 모듈 = 테이블 팩토리. `CREATE VIRTUAL TABLE t USING name(args)` 또는 eponymous 사용(`SELECT * FROM name`) 때 불린다. */
 interface VirtualTableModule {
-    /** CREATE VIRTUAL TABLE — 외부 영속 상태를 준비할 곳 (같은 커넥션에 SQL 실행은 불가). 기본 = [connect]. */
+    /**
+     * CREATE VIRTUAL TABLE — 외부 영속 상태를 준비할 곳 (같은 커넥션에 SQL 실행은 불가). 기본 = [connect].
+     * 이 메서드를 덮은 모듈은 eponymous(`SELECT * FROM 모듈이름`)로 쓸 수 없다 — SQLite 는 xCreate 와 xConnect 가 같을 때만 허용한다.
+     */
     fun create(ctx: VtabContext, args: VtabArgs): VirtualTable = connect(ctx, args)
 
     /** 기존 테이블에 연결 (스키마를 읽을 때마다, eponymous 첫 사용 때). */

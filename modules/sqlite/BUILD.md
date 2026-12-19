@@ -1566,14 +1566,18 @@ endive 를 1.1.0 으로 올렸다 (코드 변경 없음, 전체 테스트·주�
 
 설계: `docs/superpowers/specs/2026-12-19-jvm-virtual-tables-design.md`, 계획: `docs/superpowers/plans/2026-12-19-jvm-virtual-tables.md`.
 
-**경로** (UDF §19 와 같은 모양): SQLite → `helpers.c` 트램펄린 21개 (`sqlite3_module` 2개: 일반 / eponymous 전용 `xCreate=0`)
+**경로** (UDF §19 와 같은 모양): SQLite → `helpers.c` 트램펄린 21개 (`sqlite3_module` 3개: 일반 `xCreate==xConnect` (eponymous +
+CREATE) / eponymous 전용 `xCreate=0` / `create()` 를 덮은 모듈용 `xCreate` 따로 — **SQLite 는 xCreate==xConnect 일 때만 eponymous 를 허용**.
+덮었는지는 리플렉션으로 보되 Kotlin 이 구현 클래스에 내보내는 ACC_BRIDGE 스텁은 덮은 것으로 치지 않는다)
 → 브리지 `gc_vt(op, h, a..e)` → host import `host.vt(env, obj, op, a..e) : rc` → `VtabDispatch` → 사용자 객체.
 - 슬롯: 모듈·테이블 = 등록 슬롯(`gc_fn_put` / `gc_udf_destroy`, `$fnlive`), 커서 = 일시 슬롯(`gc_obj_put` / `gc_obj_drop`, `$live`).
 - 메모리 (불변식 4): `jvm_vtab{base, h@12}`/`jvm_vcursor{base, h@4}` 는 C 가 sqlite3_malloc/free. zErrMsg·*pzErr·idxStr 은
   C 헬퍼(`jvm_vt_set_error`, `jvm_set_errmsg`, `jvm_index_set_idxstr`)가 sqlite3_mprintf. `sqlite3_vtab_config` 는 가변 인자라 `jvm_vtab_config` 래퍼.
 - `sqlite3_index_info` 오프셋은 helpers.c `_Static_assert` 로 고정 (Kotlin `IndexInfo` 와 짝).
-- 예외는 wasm 을 관통하지 않는다: rc + 메시지. **xEof 는 오류를 못 돌려주므로** eof 예외는 커서에 보관 → "끝 아님" → 다음
-  column/rowid/next 에서 던져 문장 오류로.
+- 예외는 wasm 을 관통하지 않는다: rc + 메시지. **xEof 는 오류를 못 돌려주므로** eof 는 xFilter/xNext 끝에서 바로 평가해 캐시
+  (던지면 그 호출의 rc), xEof 는 캐시만 반환. (처음엔 "다음 호출에서 던지기"였는데 `SELECT 1 … LIMIT 1` 처럼 컬럼을 안 읽는 쿼리에서
+  예외가 삼켜지고 가짜 행이 나왔다 — 최종 리뷰에서 발견.)
+- 가상 테이블은 rowid 유일성을 스스로 지켜야 한다 (SQLite 가 검사하지 않음) — 쓰기 컬렉션 테이블은 충돌 시 `UNIQUE constraint failed: rowid`.
 - **SQLite 는 CREATE VIRTUAL TABLE 에서도 xBegin/xSync/xCommit 을 부른다** (새 테이블을 트랜잭션에 넣음) — 읽기 전용 모듈도 훅이 있어야 한다 (기본 no-op).
 - **실패한 문장은 문장 단위 세이브포인트(xSavepoint/xRollbackTo)로 되돌린다** — 쓰기 컬렉션 테이블이 이걸로 명시적 트랜잭션 안의 실패 문장만 되감는다 (테스트로 확인).
 

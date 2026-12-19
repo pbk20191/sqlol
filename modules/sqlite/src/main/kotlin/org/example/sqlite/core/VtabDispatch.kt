@@ -24,12 +24,11 @@ internal object VtabDispatch {
     private const val CURSOR_H = 4
 
     /**
-     * 커서 + 미뤄 둔 오류. xEof 는 오류를 돌려줄 수 없어서, eof 가 던지면 "끝 아님"으로 답하고
-     * 그 커서의 다음 호출(column/rowid/next)에서 같은 예외를 던진다 — 그 호출들은 rc 가 문장 오류로 이어진다.
+     * 커서 + 캐시한 eof. xEof 는 오류를 돌려줄 수 없어서, eof 는 xFilter/xNext 끝에서 바로 평가하고 (던지면 그 호출의
+     * rc 로 문장 오류) xEof 는 캐시 값만 돌려준다 — 컬럼을 읽지 않는 쿼리(`SELECT 1 … LIMIT 1`)에서도 예외를 삼키지 않는다.
      */
     internal class CursorBox(val cursor: VirtualCursor) {
-        var pending: Throwable? = null
-        fun rethrowPending() { pending?.let { pending = null; throw it } }
+        var eof = true
     }
 
     fun dispatch(env: CallbackEnv, obj: Any?, op: Int, a: Int, b: Int, c: Int, d: Int, e: Int): Int {
@@ -45,17 +44,7 @@ internal object VtabDispatch {
                 finally { env.x.gcObjDrop(env.mem.readInt(a + CURSOR_H)) }
                 return 0
             }
-            EOF -> {
-                val box = obj as CursorBox
-                if (box.pending != null) return 0
-                return try {
-                    if (box.cursor.eof) 1 else 0
-                } catch (t: Throwable) {
-                    if (t is VirtualMachineError) throw t
-                    box.pending = t
-                    0
-                }
-            }
+            EOF -> return if ((obj as CursorBox).eof) 1 else 0
         }
         return try {
             call(env, obj, op, a, b, c, d, e)
@@ -77,20 +66,23 @@ internal object VtabDispatch {
             OPEN -> mem.writeI32(b, env.x.gcObjPut(CursorBox((obj as VirtualTable).open())))
             FILTER -> {
                 val box = obj as CursorBox
-                box.pending = null
+                box.eof = true
                 box.cursor.filter(b, mem.cstr(c), FilterArgs(env.gc.args(d, e), env, e))
+                box.eof = box.cursor.eof
             }
-            NEXT -> (obj as CursorBox).also { it.rethrowPending() }.cursor.next()
+            NEXT -> {
+                val box = obj as CursorBox
+                box.eof = true
+                box.cursor.next()
+                box.eof = box.cursor.eof
+            }
             COLUMN -> {
                 val box = obj as CursorBox
-                box.rethrowPending()
                 val v = box.cursor.column(c, ColumnContext(env, b))
                 if (v !== VtabUpdate.Unchanged) env.result(b, v)   // Unchanged = 결과를 정하지 않음 → sqlite 가 "안 바뀜" 표시
             }
             ROWID -> {
-                val box = obj as CursorBox
-                box.rethrowPending()
-                mem.writeLong(b, box.cursor.rowid)
+                mem.writeLong(b, (obj as CursorBox).cursor.rowid)
             }
             UPDATE -> update(env, obj as VirtualTable, b, c, d)
             // 트랜잭션 훅 — SQLite 는 CREATE VIRTUAL TABLE 에서도 새 테이블을 트랜잭션에 넣어 부른다

@@ -217,12 +217,15 @@ static int vtRollbackTo(sqlite3_vtab *v, int n) { return gc_vt(21, VT_H(v), I(v)
     .xEof = vtEof, .xColumn = vtColumn, .xRowid = vtRowid, .xUpdate = vtUpdate, .xBegin = vtBegin, \
     .xSync = vtSync, .xCommit = vtCommit, .xRollback = vtRollback, .xRename = vtRename, \
     .xSavepoint = vtSavepoint, .xRelease = vtRelease, .xRollbackTo = vtRollbackTo
-/* 일반: CREATE VIRTUAL TABLE + eponymous. eponymous 전용(xCreate=0): 테이블 값 함수·컬렉션 테이블. */
-static const sqlite3_module jvm_module = { .xCreate = vtCreate, JVM_MODULE_BODY };
+/* 0 일반: xCreate == xConnect → CREATE VIRTUAL TABLE + eponymous (SQLite 는 둘이 같을 때만 eponymous 를 허용).
+ * 1 eponymous 전용(xCreate=0): 테이블 값 함수·컬렉션 테이블.
+ * 2 xCreate 따로: Java 모듈이 create() 를 덮은 경우 — CREATE VIRTUAL TABLE 만 (eponymous 불가). */
+static const sqlite3_module jvm_module = { .xCreate = vtConnect, JVM_MODULE_BODY };
 static const sqlite3_module jvm_module_epo = { .xCreate = 0, JVM_MODULE_BODY };
+static const sqlite3_module jvm_module_create = { .xCreate = vtCreate, JVM_MODULE_BODY };
 
 __attribute__((export_name("jvm_vt_module")))
-int jvm_vt_module(int eponymousOnly) { return I(eponymousOnly ? &jvm_module_epo : &jvm_module); }
+int jvm_vt_module(int kind) { return I(kind == 1 ? &jvm_module_epo : kind == 2 ? &jvm_module_create : &jvm_module); }
 
 __attribute__((export_name("jvm_vt_set_error")))
 void jvm_vt_set_error(sqlite3_vtab *t, const char *msg) {

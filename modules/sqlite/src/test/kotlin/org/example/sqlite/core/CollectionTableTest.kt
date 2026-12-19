@@ -52,6 +52,19 @@ class CollectionTableTest {
     }
 
     @Test
+    fun `rowid 충돌은 UNIQUE 오류, 맵은 그대로`() = withConn { con ->
+        val m = linkedMapOf(1L to P("kim", 40), 2L to P("lee", 25))
+        con.createCollectionTable("kv", m, pCols, ::toP)
+        assertTrue(assertFailsWith<Exception> { con.execute("INSERT INTO kv(rowid, name, age) VALUES (1, 'x', 1)") }
+            .message.orEmpty().contains("UNIQUE"))
+        assertFailsWith<Exception> { con.execute("UPDATE kv SET rowid = 2 WHERE rowid = 1") }
+        assertFailsWith<Exception> { con.execute("UPDATE kv SET rowid = rowid + 1") }
+        assertEquals(mapOf(1L to P("kim", 40), 2L to P("lee", 25)), m)
+        con.execute("UPDATE kv SET rowid = 5 WHERE rowid = 1")   // 빈 키로 옮기기는 된다
+        assertEquals(mapOf(5L to P("kim", 40), 2L to P("lee", 25)), m)
+    }
+
+    @Test
     fun `ROLLBACK·ROLLBACK TO 면 맵이 되돌아간다`() = withConn { con ->
         val m = linkedMapOf(1L to P("kim", 40))
         con.createCollectionTable("kv", m, pCols, ::toP)
