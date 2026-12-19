@@ -218,6 +218,7 @@ class JvmPthreadBootstrapSpikeTest {
             // §19 UDF 디스패치 (스파이크는 UDF 미사용)
             HostFunction("host", "udf", listOf(ValType.ExternRef, ValType.ExternRef, i32, i32, i32, i32), emptyList<ValType>()) { _, _ -> null },
             HostFunction("host", "env", emptyList<ValType>(), listOf(ValType.ExternRef)) { _, _ -> longArrayOf(0) },
+            HostFunction("host", "vt", listOf(ValType.ExternRef, ValType.ExternRef) + List(6) { i32 }, listOf(i32)) { _, _ -> longArrayOf(1) },
         )
 
         val main = Instance.builder(module)

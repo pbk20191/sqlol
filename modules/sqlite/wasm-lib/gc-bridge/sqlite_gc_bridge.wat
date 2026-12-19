@@ -50,6 +50,8 @@
   ;; UDF 디스패치 (§19) — user_data 가 $objs 핸들이고, 그 슬롯의 Java Udf 객체를 이 child 의 CallbackEnv 와 함께
   ;; 호스트로 넘긴다: host.udf(env, udf, kind, ctx, argc, argv). kind 0=xFunc 1=xStep 2=xFinal 3=xValue 4=xInverse.
   (import "host" "udf" (func $host_udf (param externref externref i32 i32 i32 i32)))
+  ;; 가상 테이블 (§30) — host.vt(env, obj, op, a, b, c, d, e) : rc. obj = 모듈/테이블/커서 Java 객체.
+  (import "host" "vt" (func $host_vt (param externref externref i32 i32 i32 i32 i32 i32) (result i32)))
   ;; 이 child 의 CallbackEnv — 첫 UDF 호출 때 1회 받아 전역에 둔다 (이후 맵 조회 없음)
   (import "host" "env" (func $host_env (result externref)))
   ;; 스트리밍 싱크 — 행 1개를 JVM 으로 밀어낸다. 반환 비0 = 중단.
@@ -290,6 +292,13 @@
     (if (ref.is_null (global.get $env)) (then (global.set $env (call $host_env))))
     (call $host_udf (global.get $env) (call $obj_get (call $user_data (local.get $ctx)))
       (local.get $kind) (local.get $ctx) (local.get $argc) (local.get $argv)))
+
+  ;; ---------------------------------------------------------------- 가상 테이블 (§30)
+  ;; helpers.c 트램펄린(jvm_vt*)이 부른다. h = 모듈(pAux)/테이블(jvm_vtab.h)/커서(jvm_vcursor.h) 핸들.
+  (func (export "gc_vt") (param $op i32) (param $h i32) (param $a i32) (param $b i32) (param $c i32) (param $d i32) (param $e i32) (result i32)
+    (if (ref.is_null (global.get $env)) (then (global.set $env (call $host_env))))
+    (call $host_vt (global.get $env) (call $obj_get (local.get $h))
+      (local.get $op) (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $e)))
 
   ;; ---------------------------------------------------------------- UDAF 누적기 (aggregate context ↔ externref)
   ;; sqlite3_aggregate_context 는 그룹마다 $heap 에 4바이트를 준다 → 거기에 핸들(i32)만 둔다.

@@ -377,6 +377,19 @@ class JvmVfsRuntime internal constructor(
                     return CallResult.of(LongArray(0), null)
                 }
             })
+        // 가상 테이블 (§30): helpers.c 트램펄린 → 브리지 gc_vt → host.vt(env, obj, op, a..e) : rc
+        val vtHost = HostFunction("host", "vt",
+            FunctionType.of(listOf(ValType.ExternRef, ValType.ExternRef) + List(6) { ValType.I32 }, listOf(ValType.I32)),
+            object : WasmFunctionHandle {
+                override fun apply(instance: Instance, vararg args: Long): LongArray =
+                    throw UnsupportedOperationException("host.vt 는 참조 인자 — applyWithRefs 전용")
+                override fun applyWithRefs(instance: Instance, args: LongArray, refArgs: Array<Any?>): CallResult {
+                    val env = unwrapRef(refArgs[0]) as CallbackEnv
+                    val rc = VtabDispatch.dispatch(env, unwrapRef(refArgs[1]), args[2].toInt(),
+                        args[3].toInt(), args[4].toInt(), args[5].toInt(), args[6].toInt(), args[7].toInt())
+                    return CallResult.of(longArrayOf(rc.toLong()), null)
+                }
+            })
         val envHost = HostFunction("host", "env",
             FunctionType.of(emptyList(), listOf(ValType.ExternRef)),
             object : WasmFunctionHandle {
@@ -456,7 +469,7 @@ class JvmVfsRuntime internal constructor(
                 hostPathOf(mem.cstr(a[0].toInt()).orEmpty())?.let { HostFileOwners.close(it, fileOwner) }; null
             })
             .addFunction(*pageCacheImports)
-            .addFunction(gcSink, udfHost, envHost)
+            .addFunction(gcSink, udfHost, envHost, vtHost)
             .addFunction(*callbackImports)
             .addMemory(ImportMemory("env", "memory", mem))
             .build()
