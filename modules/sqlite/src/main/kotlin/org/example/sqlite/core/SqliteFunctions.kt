@@ -47,7 +47,7 @@ class SqlAggregate<A>(
 )
 
 /** UDF 인자 — 값은 storage class 그대로 (Long/Double/String/ByteArray/null), 접근자는 [SqliteRow] 와 같은 변환 규약. */
-class SqliteArgs internal constructor(private val values: Array<Any?>) {
+open class SqliteArgs internal constructor(private val values: Array<Any?>) {
     val size: Int get() = values.size
     fun value(i: Int): Any? = values[i]
     fun isNull(i: Int): Boolean = values[i] == null

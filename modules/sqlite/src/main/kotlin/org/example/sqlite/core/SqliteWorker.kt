@@ -461,6 +461,16 @@ internal class SqliteWorker private constructor(
             }
         }
 
+        /**
+         * 가상 테이블 모듈 등록 (§30). [module] 은 이 child 의 브리지 테이블에 들어가고 그 핸들이 pClientData 가 된다.
+         * 소멸자 = UDF 와 같은 xDestroy 트램펄린 (교체·[dropModule]·close·등록 실패 때 sqlite 가 부른다).
+         */
+        fun createModule(name: String, module: VirtualTableModule, eponymousOnly: Boolean, p: JvmVfsRuntime.CallbackPtrs): Int =
+            x.sqlite3CreateModuleV2(db, sqlPtr(name), x.jvmVtModule(if (eponymousOnly) 1 else 0), gc.fnPutObject(module), p.xDestroy)
+
+        /** 모듈 포인터 NULL 로 재등록 = 그 이름의 모듈 제거 (sqlite 가 소멸자를 부른다). */
+        fun dropModule(name: String): Int = x.sqlite3CreateModuleV2(db, sqlPtr(name), 0, 0, 0)
+
         /** 같은 이름·인자 수를 NULL 로 재등록 → sqlite 가 이전 등록의 xDestroy 호출 → 브리지 슬롯 해제. */
         fun dropFunction(name: String, nArgs: Int, flags: FunctionFlags = FunctionFlags.UTF8): Int =
             x.sqlite3CreateFunctionV2(db, sqlPtr(name), nArgs, flags.bits, 0, 0, 0, 0, 0)

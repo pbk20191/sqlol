@@ -12,7 +12,7 @@ import kotlin.test.assertTrue
 
 /** §27 커넥션별 메모리 모드(DataSource 수준) — WAL 스트레스, 체크포인트, 크래시 복구, ATTACH, UDF/UDAF, 확장. */
 class PerConnectionModeTest {
-    private val opts = SqliteOptions(memoryMode = MemoryMode.default().takeIf { it.perConnection } ?: MemoryMode.PER_CONNECTION)
+    private val opts = SqliteOptions(memoryMode = MemoryMode.default().takeIf { it.perConnection } ?: MemoryMode.PER_CONNECTION, yieldEveryOps = 1000)
 
     private fun SqliteConnection.retry(sql: String, vararg p: Any?) {
         repeat(200) {
@@ -34,7 +34,7 @@ class PerConnectionModeTest {
             val writers = 4; val per = 300
             val stop = AtomicBoolean(false); val bad = AtomicInteger(); val ckpts = AtomicInteger()
             val go = CountDownLatch(1)
-            val ws = (0 until writers).map { w -> thread {
+            val ws = (0 until writers).map { w -> Thread.ofVirtual().start {
                 ds.getConnection().use { c ->
                     c.execute("PRAGMA busy_timeout=5000")
                     go.await()
@@ -45,7 +45,7 @@ class PerConnectionModeTest {
                     }
                 }
             } }
-            val rs = (0 until 4).map { thread {
+            val rs = (0 until 4).map { Thread.ofVirtual().start {
                 ds.getConnection().use { c ->
                     go.await(); var last = 0L
                     while (!stop.get()) {
@@ -58,7 +58,7 @@ class PerConnectionModeTest {
                     }
                 }
             } }
-            val cp = thread {
+            val cp = Thread.ofVirtual().start {
                 ds.getConnection().use { c ->
                     c.execute("PRAGMA busy_timeout=5000")
                     go.await()

@@ -93,8 +93,8 @@ class JvmCallbacks internal constructor() {
  * C 호출과 동일). chicory 타입을 노출하지 않아 modules/sqlite-jdbc 가 그대로 쓸 수 있다.
  */
 class CallbackEnv internal constructor(
-    private val x: JvmVfsModule_ModuleExports,
-    private val mem: Memory,
+    internal val x: JvmVfsModule_ModuleExports,
+    internal val mem: Memory,
 ) {
     /**
      * 이 인스턴스(= 콜백을 부른 wasm pthread child) 전용 WasmGC 브리지 — 람다 UDF/UDAF 가 인자 디코드와

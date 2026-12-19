@@ -241,6 +241,12 @@ class WorkerDbPort private constructor(
     fun createFunction(name: String, nArgs: Int, flags: FunctionFlags, udf: JvmCallbacks.Udf, kind: FunctionKind): Int =
         submit { s -> s.createFunction(name, nArgs, flags, udf, kind, rt.cbPtrs) }
 
+    /** 가상 테이블 모듈 등록 (§30) — [SqliteConnection.createModule] 과 같은 경로. */
+    fun createModule(name: String, module: VirtualTableModule, eponymousOnly: Boolean): Int =
+        submit { s -> s.createModule(name, module, eponymousOnly, rt.cbPtrs) }
+
+    fun dropModule(name: String): Int = submit { s -> s.dropModule(name) }
+
     /** 같은 이름·인자 수를 NULL 로 재등록 → sqlite 가 xDestroy(user_data) 호출 → 브리지 슬롯 해제. */
     fun destroyFunction(name: String, nArgs: Int, flags: FunctionFlags): Int =
         submit { s -> s.dropFunction(name, nArgs, flags) }

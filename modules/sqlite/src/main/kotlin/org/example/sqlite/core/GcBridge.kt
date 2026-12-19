@@ -75,6 +75,9 @@ internal class GcBridge(private val x: JvmVfsModule_ModuleExports) {
      */
     fun fnPut(udf: JvmCallbacks.Udf): Int = x.gcFnPut(udf)
 
+    /** 가상 테이블 모듈·테이블 객체도 같은 "등록" 슬롯 (§30) — 해제는 sqlite 의 소멸자 / xDisconnect·xDestroy. */
+    fun fnPutObject(o: Any): Int = x.gcFnPut(o)
+
     /** 이 child 에 등록돼 있는 UDF 수. */
     fun liveFunctions(): Int = x.gcFnLive()
 

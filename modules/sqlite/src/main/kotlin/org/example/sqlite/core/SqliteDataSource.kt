@@ -382,6 +382,21 @@ class SqliteConnection internal constructor(
         register(name, nArgs, deterministic, LambdaUdf(null, agg as SqlAggregate<Any?>), window = agg.inverse != null)
     }
 
+    /**
+     * 가상 테이블 모듈 등록 (BUILD.md §30). 이 커넥션에서만 유효하다. [eponymousOnly] = `CREATE VIRTUAL TABLE` 없이
+     * 모듈 이름으로만 쓰는 테이블 (테이블 값 함수 등).
+     */
+    fun createModule(name: String, module: VirtualTableModule, eponymousOnly: Boolean = false) {
+        val rc = submitTask { s -> s.createModule(name, module, eponymousOnly, rt.cbPtrs) }
+        check(rc == 0) { "create module rc=$rc: $name" }
+    }
+
+    /** 모듈 제거. 이미 연결된 테이블은 커넥션이 놓을 때까지 남는다 (SQLite 시맨틱). */
+    fun dropModule(name: String) {
+        val rc = submitTask { s -> s.dropModule(name) }
+        check(rc == 0) { "drop module rc=$rc: $name" }
+    }
+
     /** 이 커넥션에 등록한 함수 제거 (sqlite 가 xDestroy 로 레지스트리를 해제한다). */
     fun dropFunction(name: String, nArgs: Int) {
         val rc = submitTask { s -> s.dropFunction(name, nArgs) }
