@@ -24,6 +24,19 @@ internal class SqliteWorker private constructor(
     private val child: JvmVfsRuntime.ChildModule,
     private val session: Session,
 ) {
+    /**
+     * 런타임 로드 확장(§28)을 이 커넥션에 붙인다 — 이 child 의 테이블·sqlite3 export 에 묶은 확장 인스턴스를 만들고
+     * 진입점을 이 커넥션의 sqlite3* 로 부른다. 확장 인스턴스는 이 child 에서만 불린다 (그 child 의 락 아래).
+     */
+    internal fun attachExtension(ext: WasmExtension): Int = run { s ->
+        val a = ext.attach(child.instance, s.x, rt.mem, s.db)
+        if (a.staticData != 0) extStatic += a.staticData
+        a.rc
+    }
+
+    /** 붙인 확장들의 정적 데이터 블록 (공유 선형 메모리의 malloc) — db 를 닫은 뒤 free. [lock] 아래에서만. */
+    private val extStatic = ArrayList<Int>()
+
     /** 워커 소유 sqlite3* — [JvmVfsRuntime.interruptDb] 의 대상 (락 없이 접근 가능 — 실행 중 취소용). */
     val dbPtr: Int get() = session.db
 
@@ -61,6 +74,9 @@ internal class SqliteWorker private constructor(
         try {
             if (!closed.compareAndSet(false, true)) return
             session.close()
+            // 확장의 xDestroy 등은 sqlite3_close 안에서 끝났다 → 이제 정적 데이터를 돌려준다
+            extStatic.forEach { session.x.free(it) }
+            extStatic.clear()
             rt.closeChild(child)
         } finally {
             lock.unlock()
