@@ -3,20 +3,23 @@
  * 공유메모리(xShmMap/xShmLock/xShmBarrier/xShmUnmap)만 JVM import 로 빼낸다.
  * → 다중 커넥션 WAL 을 JVM 인메모리 락 + 공유 linear memory 의 wal-index 로 구현.
  *
- * import (module "vfs"): 파일 식별은 파일명 문자열 포인터로 한다(JVM 이 정규화/intern).
+ * import (module "vfs"): 파일 식별은 파일명. 메인 DB/WAL 은 열 때 JVM 이 한 번 intern 한 정수 id 를 받아 두고
+ * (name_id), 락/shm 호출은 그 id 로 한다 — 호출마다 C 문자열을 JVM String 으로 바꾸지 않는다 (§18).
+ * id 0 = intern 안 함(임시 파일 등) → JVM 이 z 문자열을 직접 읽는다 (이전과 같은 키).
  */
 #include <string.h>
 #include <stdint.h>
 #include "sqlite3.h"
 
-/* conn = 커넥션(파일 핸들) 식별자(고유), z = 파일명(같은 파일 묶기). */
+/* conn = 커넥션(파일 핸들) 식별자(고유), id/z = 파일명 (id>0 이면 JVM 이 id 로 찾고 z 는 안 읽는다). */
 #define VFSIMPORT(n) __attribute__((import_module("vfs"), import_name(n)))
-VFSIMPORT("lock")           extern int  jvm_lock(int conn, const char *z, int level);
-VFSIMPORT("unlock")         extern int  jvm_unlock(int conn, const char *z, int level);
-VFSIMPORT("check_reserved") extern int  jvm_check_reserved(int conn, const char *z);
-VFSIMPORT("shm_map")        extern int  jvm_shm_map(const char *z, int iRegion, int szRegion, int bExtend);
-VFSIMPORT("shm_lock")       extern int  jvm_shm_lock(int conn, const char *z, int offset, int n, int flags);
-VFSIMPORT("shm_unmap")      extern int  jvm_shm_unmap(int conn, const char *z, int deleteFlag);
+VFSIMPORT("name_id")        extern int  jvm_name_id(const char *z);
+VFSIMPORT("lock")           extern int  jvm_lock(int conn, int id, const char *z, int level);
+VFSIMPORT("unlock")         extern int  jvm_unlock(int conn, int id, const char *z, int level);
+VFSIMPORT("check_reserved") extern int  jvm_check_reserved(int conn, int id, const char *z);
+VFSIMPORT("shm_map")        extern int  jvm_shm_map(int id, const char *z, int iRegion, int szRegion, int bExtend);
+VFSIMPORT("shm_lock")       extern int  jvm_shm_lock(int conn, int id, const char *z, int offset, int n, int flags);
+VFSIMPORT("shm_unmap")      extern int  jvm_shm_unmap(int conn, int id, const char *z, int deleteFlag);
 
 /* --- JVM 힙 페이지 캐시 (§16) ---------------------------------------------------------------
  * 메인 DB / WAL 파일의 읽기를 JVM 힙(런타임 공유, SoftReference)에 write-through 로 미러링한다.
@@ -43,11 +46,13 @@ typedef struct JvmFile {
     sqlite3_file base;              /* 우리 io_methods */
     sqlite3_file *real;             /* 위임 대상 파일 핸들 */
     int pcId;                       /* JVM 페이지 캐시 id (0 = 캐시 안 함) */
+    int nameId;                     /* JVM intern 파일명 id (0 = 안 함 → zName 으로) */
     char zName[1024];               /* 락/shm 키 */
 } JvmFile;
 
 #define REAL(f) (((JvmFile *)(f))->real)
 #define NAME(f) (((JvmFile *)(f))->zName)
+#define NID(f)  (((JvmFile *)(f))->nameId)
 #define CONN(f) ((int)(intptr_t)(f))     /* 커넥션 식별자 = 파일 핸들 포인터 */
 
 static int    jClose(sqlite3_file *f){ int rc=REAL(f)->pMethods->xClose(REAL(f)); sqlite3_free(REAL(f)); return rc; }
@@ -78,19 +83,19 @@ static int    jSectorSize(sqlite3_file *f){ sqlite3_io_methods const*m=REAL(f)->
 static int    jDeviceChar(sqlite3_file *f){ sqlite3_io_methods const*m=REAL(f)->pMethods; return m->xDeviceCharacteristics? m->xDeviceCharacteristics(REAL(f)):0; }
 
 /* --- 락: JVM 인메모리 --- */
-static int    jLock(sqlite3_file *f,int level){ return jvm_lock(CONN(f),NAME(f),level); }
-static int    jUnlock(sqlite3_file *f,int level){ return jvm_unlock(CONN(f),NAME(f),level); }
-static int    jCheckReserved(sqlite3_file *f,int *pOut){ *pOut=jvm_check_reserved(CONN(f),NAME(f)); return SQLITE_OK; }
+static int    jLock(sqlite3_file *f,int level){ return jvm_lock(CONN(f),NID(f),NAME(f),level); }
+static int    jUnlock(sqlite3_file *f,int level){ return jvm_unlock(CONN(f),NID(f),NAME(f),level); }
+static int    jCheckReserved(sqlite3_file *f,int *pOut){ *pOut=jvm_check_reserved(CONN(f),NID(f),NAME(f)); return SQLITE_OK; }
 
 /* --- shm: 바이트는 공유 linear memory, 조율은 JVM --- */
 static int    jShmMap(sqlite3_file *f,int iRegion,int szRegion,int bExtend,void volatile **pp){
-    int ptr=jvm_shm_map(NAME(f),iRegion,szRegion,bExtend);
+    int ptr=jvm_shm_map(NID(f),NAME(f),iRegion,szRegion,bExtend);
     *pp=(void *)ptr;
     return ptr ? SQLITE_OK : (bExtend ? SQLITE_IOERR_SHMMAP : SQLITE_OK);
 }
-static int    jShmLock(sqlite3_file *f,int offset,int n,int flags){ return jvm_shm_lock(CONN(f),NAME(f),offset,n,flags); }
+static int    jShmLock(sqlite3_file *f,int offset,int n,int flags){ return jvm_shm_lock(CONN(f),NID(f),NAME(f),offset,n,flags); }
 static void   jShmBarrier(sqlite3_file *f){ __atomic_thread_fence(__ATOMIC_SEQ_CST); }
-static int    jShmUnmap(sqlite3_file *f,int deleteFlag){ return jvm_shm_unmap(CONN(f),NAME(f),deleteFlag); }
+static int    jShmUnmap(sqlite3_file *f,int deleteFlag){ return jvm_shm_unmap(CONN(f),NID(f),NAME(f),deleteFlag); }
 
 static const sqlite3_io_methods JVM_IO = {
     2,                                   /* iVersion (2 = shm 지원) */
@@ -107,8 +112,10 @@ static int jOpen(sqlite3_vfs *v,const char *zName,sqlite3_file *pFile,int flags,
     int rc=gOrig->xOpen(gOrig,zName,p->real,flags,pOut);
     if(rc!=SQLITE_OK){ sqlite3_free(p->real); return rc; }
     if(zName) strncpy(p->zName,zName,sizeof(p->zName)-1);
-    if(zName && (flags & (SQLITE_OPEN_MAIN_DB|SQLITE_OPEN_WAL)) && !(flags & SQLITE_OPEN_DELETEONCLOSE))
+    if(zName && (flags & (SQLITE_OPEN_MAIN_DB|SQLITE_OPEN_WAL)) && !(flags & SQLITE_OPEN_DELETEONCLOSE)){
         p->pcId=jvm_pc_open(p->zName,(flags & SQLITE_OPEN_WAL)?2:1);
+        p->nameId=jvm_name_id(p->zName);   /* 이름 수가 유한한 파일만 intern (임시 파일 이름은 매번 새로움) */
+    }
     p->base.pMethods=&JVM_IO;
     return SQLITE_OK;
 }

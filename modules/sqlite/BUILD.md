@@ -1001,7 +1001,7 @@ wasm 선형 메모리는 **한 번 커지면 줄지 않는다** (memory.grow 만
 
 ### 다음 단계
 - 페이지 캐시 → §16 에서 VFS 계층 JVM 힙 캐시로 해결.
-- `SQLITE_CONFIG_HEAP`(memsys5) + 고정 힙으로 dlmalloc 대체, `MEMSTATUS=1` + soft heap limit (미착수).
+- `SQLITE_CONFIG_HEAP`(memsys5) + 고정 힙으로 dlmalloc 대체, `MEMSTATUS=1` + soft heap limit → §17 에서 완료.
 
 ## §16. 단일 합성 모듈 + JVM 힙 페이지 캐시 (2026-12-19, C 재빌드: wasi-sdk-33 / clang 22, binaryen 130)
 
@@ -1035,3 +1035,78 @@ MemPage.aData). 페이지를 다른 슬롯으로 되살리면 PgHdr 를 무효�
 
 ### 툴체인
 - wasi-sdk-33 (`WASI_SDK`), binaryen version_130+ `wasm-merge` (`WASM_MERGE`), wasm-tools (`WASM_TOOLS`).
+
+## §17. 고정 C 힙 (memsys5) + JDBC 집계 함수 GC 경로 (2026-12-19)
+
+### 고정 C 힙 — `SqliteOptions(fixedHeapMiB = N)`
+- C 힙은 포인터로 접근되므로 JVM 힙으로 옮길 수 없다. 대신 **크기를 고정**하고, 넘치는 압박을 이미 JVM 힙에 있는
+  경로(§15 임시 저장소, §16 페이지 캐시)로 보낸다 — 선형 메모리는 한 번 커지면 줄지 않으므로 "안 커지게" 하는 것이 목표.
+- 빌드: `-DSQLITE_ENABLE_MEMSYS5` (컴파일만, 기본 동작은 그대로 dlmalloc). `helpers.c` 의 `jvm_config_fixed_heap(nByte, mnReq)`
+  가 dlmalloc 에서 풀을 한 번 잡고 `SQLITE_CONFIG_MEMSTATUS=1` + `SQLITE_CONFIG_HEAP` 를 건다 (sqlite3_config 는 가변 인자라 래퍼).
+  `JvmVfsRuntime(preopens, fixedHeapBytes)` 가 `install_jvm_vfs`(= sqlite3_initialize) **전에** 호출하고, 직후 soft heap limit = 풀의 3/4.
+- 압박 시 동작: soft limit 에 닿으면 `mem0.nearlyFull` → pcache1 이 새 페이지 대신 LRU 재활용(미스는 JVM 힙 캐시 적중),
+  sorter 는 `sqlite3HeapNearlyFull()` 로 조기 PMA 스필(→ `TempStore.JVM_HEAP` 면 JVM 힙), `ENABLE_MEMORY_MANAGEMENT` 의
+  `sqlite3_release_memory`. 풀이 진짜로 차면 그 문장만 SQLITE_NOMEM.
+- MEMSTATUS: 이 모드에서만 런타임에 켠다. memsys5 는 MEMSTATUS 가 켜져 있으면 mem0 뮤텍스만 쓰고 자기 뮤텍스를 안 잡으므로
+  이중 잠금 없음 (§12 의 MEMSTATUS=0 기본값은 dlmalloc 모드에 그대로).
+- 진단: `SqliteDataSource.cHeapUsedBytes()` / `cHeapHighwaterBytes()` (고정 힙 모드에서만 집계).
+- 측정 (`FixedHeapTest`, 32MB DB, 커넥션 24개가 기본 cache_size(커넥션당 2MiB)로 동시에 전체 스캔 + ORDER BY 2회,
+  `TempStore.JVM_HEAP`, JVM 페이지 캐시 켬): dlmalloc **32 → 94 MiB**, memsys5 8MiB **32 → 32 MiB** (C 힙 최고 6MiB = soft limit),
+  JVM 캐시 미스 48 으로 동일. 풀 8MiB 는 초기 메모리 32MiB 안에서 잡혀 시작 크기도 그대로.
+- 비용: 같은 부하가 dlmalloc 89~117초, memsys5 149~160초 (~1.5배). 풀 64MiB(압박 없음)도 152초라 압박이 아니라 할당 경로 비용 — 기본값은 dlmalloc 유지, 옵트인.
+- 한계: memsys5 는 2의 거듭제곱 버디 할당이라 한 번에 풀의 약 절반을 넘는 할당(큰 BLOB/TEXT 값 하나 등)은 NOMEM.
+  큰 값을 다루면 풀을 키우거나 기본(dlmalloc)을 쓴다. 테스트: 4MiB 풀에서 3MiB randomblob 은 NOMEM, 커넥션은 계속 사용 가능.
+
+### JDBC `Function.Aggregate`/`Window` → GC 경로
+- 이전: 등록 인스턴스 **하나**를 모든 그룹·모든 실행이 공유 — `GROUP BY` 의 두 그룹, 같은 SELECT 의 두 호출,
+  같은 쿼리의 재실행이 누적값을 이어받았다 (새 `AggregateGcTest` 7개 중 6개가 변경 전 코드에서 실패).
+- 지금: 그룹(aggregate context)마다 등록 인스턴스를 `clone()` (xerial 네이티브 드라이버와 같은 의미) 해서 WasmGC 브리지
+  externref 테이블에 두고, `sqlite3_aggregate_context` 4바이트엔 핸들만. xFinal 에서 슬롯을 비우면 JVM GC 가 회수
+  (테스트가 WeakReference 60개 전부 회수 확인). 행이 0개인 그룹은 새 clone 으로 xFinal.
+- `CallbackEnv.aggregateState/setAggregateState/takeAggregateState` 가 sqlite-jdbc 에 브리지 슬롯을 노출 (GcBridge 는 internal).
+- JDBC UDF 콜백 예외는 이제 `sqlite3_result_error` 로 바뀐다 (람다 UDF 와 동일). 전에는 예외가 wasm 프레임을 관통해
+  sqlite3_step 이 db 뮤텍스를 쥔 채 풀리고, 할당된 aggregate context 의 xFinal 이 불리지 않아 슬롯이 샜다.
+  SQL 쪽에서 보이는 결과(그 문장이 SQLException)는 같다.
+- 인자 읽기(`value_*`)는 SQLite C API 그대로 — 형 변환 규칙(예: '12abc' → 12)을 정확히 유지하려고 GC 배열 디코드로 바꾸지 않았다.
+
+### core 테스트 수 66 → 59 (§16 커밋)
+의도된 변화: 단일 커넥션 모듈과 함께 SqliteTest(6)·MultiConnTest(3) 삭제, JvmPageCacheTest(2) 추가 = 66 − 9 + 2.
+대체 테스트가 없던 "라이브러리 버전 / 컴파일된 확장(JSON·math·FTS5·RTree·Geopoly)" 검사는 `SqliteBuildFeaturesTest` 로 되살림.
+
+## §18. String ↔ C 문자열 경로, 컨텍스트 전달 (ThreadLocal 제거), endive 1.0.1 실측 (2026-12-19)
+
+### endive 1.0.1 에서 확인한 사실 (javap 로 검증)
+- `ByteArrayMemory` = `private final byte[][] pages` (64KiB wasm 페이지마다 `byte[]`) + `volatile nPages`. 연속 뷰/`asByteBuffer` 없음.
+- 문자열 메서드는 전부 `Memory` 인터페이스 default: `readCString` 은 NUL 을 찾으려고 **바이트마다 `read(int)`**,
+  `readString` 은 `readBytes`(임시 배열) → `String` 디코드(복사 2회), `writeCString` 은 `s + "\0"` 연결 → `getBytes` → `write`.
+- `WasmArray` = `long[] elements` (원소당 long) — `(array i8)` 도 `byte[]` 가 아니다. `elements()` 가 그 배열을 그대로 준다.
+- 참조 인자 호스트 함수는 `WasmFunctionHandle.applyWithRefs(instance, long[] args, Object[] refArgs)` — `refArgs` 는 **전체 인자와 같은 위치**
+  (비참조 칸은 null). 생성 exports 도 같은 규약(`gcAggSet(int, Object)` → `new Object[]{ null, arg1 }`).
+- 큰 함수: endive AOT 는 함수를 쪼개지 않는다. 너무 크면 인터프리터 폴백 또는 빌드 실패 — 이 레포는 `InterpreterFallback.FAIL` +
+  인터프리트 집합 0 으로 `-O2` 빌드가 통과하므로 `sqlite3VdbeExec` 는 JVM 64KB 메서드 한계 안에 들어온다.
+
+### `LinearStrings` (core)
+- 페이지 배열을 `MethodHandles.privateLookupIn` 으로 직접 본다 (클래스패스에선 endive 가 이름 없는 모듈이라 허용; 막히면 공개 API 로 자동 폴백).
+  읽기는 한 페이지 안이면 `String(page, off, n, UTF_8)` (임시 배열 없음), NUL 탐색은 8바이트씩 SWAR, 쓰기는 `getBytes` + arraycopy 1회.
+  직접 읽기 전에 `mem.pages()`(volatile) 로 grow 와 happens-before.
+- 적용: Session(SQL 버퍼·바인딩·컬럼 이름·errmsg·결과 텍스트/BLOB), WorkerDbPort(JDBC columnText/Blob/errmsg), CallbackEnv(UDF 인자/결과),
+  런타임 VFS·update hook 문자열.
+- helpers.c `jvm_column_text` / `jvm_value_text`: 텍스트 포인터와 길이를 export 1회로 (`(len << 32) | ptr`).
+- os_jvm.c: 메인 DB/WAL 은 열 때 `vfs.name_id` 로 파일명을 1회 intern → 락/shm 호출(WAL 읽기 트랜잭션마다 여러 번)이 이름 문자열 대신 id.
+- 측정 (`StringCodecBenchTest`, `-Dsqlol.bench=true`): readCString 16B 37→20ns, 100B 99→25ns, 1KiB 984→155ns;
+  readString 1.1~1.9배, 쓰기 1.2~2배. **끝단 쿼리 시간은 그대로**: `TextQueryBenchTest` (2만 행 × 텍스트 3열) 변경 전/후 모두
+  INSERT ~630ms, SELECT ~350ms — 행당 비용은 변환이 아니라 export 호출·VDBE 실행이 지배한다.
+- 채택하지 않은 것: CharsetEncoder 로 페이지에 직접 인코딩(`CharBuffer.wrap(String)` 이 배열 기반이 아니라 `getBytes` 인트린식보다 느림),
+  `(array i8)` C 문자열 (endive 에서 원소당 8바이트), 페이지 반납/decommit (ByteArrayMemory 가 페이지 null 을 전제 — §17 고정 힙으로 대신).
+
+### 스트리밍 싱크: ThreadLocal → wasm 컨텍스트 인자
+- WAT `$sink` = `(func (param externref) (param anyref) (result i32))`, `gc_stream(st, ctx externref)` 가 ctx 를 행마다 싱크 첫 인자로 돌려준다
+  (C 콜백의 `void *pArg` 패턴). `GcBridge.forEach` 는 소비자(`RowSink`)를 그대로 넘기고 호스트 `host.sink` 가 refArgs[0] 에서 꺼낸다 →
+  ThreadLocal·전역 레지스트리 없음, 재진입도 호출마다 자기 컨텍스트. `collect` 의 내부 싱크는 ref.null 을 받는다.
+
+### 남은 개선 후보
+- UDF 디스패치의 `envOf(instance)` 는 런타임 공유 `synchronizedMap(WeakHashMap)` 을 지난다 — child spawn 때 CallbackEnv 를 만들어 두거나,
+  user_data 를 브리지 externref 로 바꿔 WAT 트램펄린이 (env, udf) 를 직접 넘기게 하면 맵·락이 없어진다 (콜레이션은 sorter child 에서도 돌아 런타임 레지스트리 유지).
+- 큰 TEXT/BLOB 바인딩을 `SQLITE_STATIC` + 파라미터별 스크래치로 (SQLite 내부 복사 1회 절약, memsys5 단일 할당 한계 완화) — 수명 관리 필요, 측정 먼저.
+- memsys5 모드가 24 커넥션 스캔에서 ~1.5배 느림 (풀 64MiB 로 압박이 없어도 같음 → 압박이 아니라 할당 경로/뮤텍스 비용). 원인 분석 미착수.
+

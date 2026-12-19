@@ -42,6 +42,9 @@ FEATURES=(
   # malloc/free 핫패스에서 제거 (다중 pthread 동시 할당 경합 + uncontended enter/leave 오버헤드 소거).
   # 우리 코드/JDBC 코퍼스가 memory_used/soft_heap_limit/sqlite3_status 를 안 쓰므로 무손실.
   -DSQLITE_DEFAULT_MEMSTATUS=0
+  # 고정 C 힙 옵션 (BUILD.md §17): memsys5 를 컴파일해 두고, SqliteOptions.fixedHeapMiB 를 줄 때만
+  # 런타임에 SQLITE_CONFIG_HEAP 로 켠다 (helpers.c jvm_config_fixed_heap). 안 주면 지금처럼 dlmalloc.
+  -DSQLITE_ENABLE_MEMSYS5
 )
 
 # ── ② 다중 커넥션 WAL (threads + os_jvm VFS + helpers keep-alive) ───────────

@@ -113,15 +113,17 @@ class JvmPthreadBootstrapSpikeTest {
         fun cstr(i: Instance, p: Long) = i.memory().readCString(p.toInt())
         fun hf(name: String, np: Int, body: (Instance, LongArray) -> Long) =
             HostFunction("vfs", name, List(np) { ValType.I32 }, listOf(ValType.I32)) { i, a -> longArrayOf(body(i, a)) }
+        // (§18) 락/shm import 는 (…, id, z, …) — 스파이크는 name_id 를 0 으로 돌려 늘 z 문자열 경로를 쓴다
         val vfsImports = arrayOf(
-            hf("lock", 3) { i, a -> locks.lock(a[0].toInt(), cstr(i, a[1]), a[2].toInt()).toLong() },
-            hf("unlock", 3) { i, a -> locks.unlock(a[0].toInt(), cstr(i, a[1]), a[2].toInt()).toLong() },
-            hf("check_reserved", 2) { i, a -> locks.checkReserved(a[0].toInt(), cstr(i, a[1])).toLong() },
-            hf("shm_map", 4) { i, a -> arena.map(cstr(i, a[0]), a[1].toInt(), a[2].toInt(), a[3].toInt()).toLong() },
-            hf("shm_lock", 5) { i, a -> locks.shmLock(a[0].toInt(), cstr(i, a[1]), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong() },
-            hf("shm_unmap", 3) { i, a ->
-                val n = cstr(i, a[1]); locks.shmUnmap(a[0].toInt(), n)
-                if (a[2].toInt() != 0) arena.dropFile(n)
+            hf("name_id", 1) { _, _ -> 0L },
+            hf("lock", 4) { i, a -> locks.lock(a[0].toInt(), cstr(i, a[2]), a[3].toInt()).toLong() },
+            hf("unlock", 4) { i, a -> locks.unlock(a[0].toInt(), cstr(i, a[2]), a[3].toInt()).toLong() },
+            hf("check_reserved", 3) { i, a -> locks.checkReserved(a[0].toInt(), cstr(i, a[2])).toLong() },
+            hf("shm_map", 5) { i, a -> arena.map(cstr(i, a[1]), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong() },
+            hf("shm_lock", 6) { i, a -> locks.shmLock(a[0].toInt(), cstr(i, a[2]), a[3].toInt(), a[4].toInt(), a[5].toInt()).toLong() },
+            hf("shm_unmap", 4) { i, a ->
+                val n = cstr(i, a[2]); locks.shmUnmap(a[0].toInt(), n)
+                if (a[3].toInt() != 0) arena.dropFile(n)
                 0L
             },
         )
@@ -214,7 +216,7 @@ class JvmPthreadBootstrapSpikeTest {
             vfsStub("pc_write", listOf(i32, i64, i32), emptyList()),
             vfsStub("pc_truncate", listOf(i32, i64), emptyList()),
             vfsStub("pc_drop", listOf(i32), emptyList()),
-            HostFunction("host", "sink", listOf(ValType.AnyRef), listOf(i32)) { _, _ -> longArrayOf(1) },
+            HostFunction("host", "sink", listOf(ValType.ExternRef, ValType.AnyRef), listOf(i32)) { _, _ -> longArrayOf(1) },
         )
 
         val main = Instance.builder(module)

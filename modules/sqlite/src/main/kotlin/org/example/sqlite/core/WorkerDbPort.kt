@@ -70,7 +70,7 @@ class WorkerDbPort private constructor(
     }
 
     /** 마지막 오류 메시지 (sqlite3_errmsg). */
-    fun errmsg(): String = submit { s -> s.mem.readCString(s.x.sqlite3Errmsg(s.db)) }
+    fun errmsg(): String = submit { s -> s.str.cstr(s.x.sqlite3Errmsg(s.db)).orEmpty() }
 
     /** 실행 중 문장 즉시 중단 — 워커 큐를 **거치지 않고** main 인스턴스 경유 (블록된 워커도 풀림). */
     fun interrupt() {
@@ -83,7 +83,7 @@ class WorkerDbPort private constructor(
 
     fun totalChanges(): Long = submit { s -> s.x.sqlite3TotalChanges64(s.db) }
 
-    fun libversion(): String = submit { s -> s.mem.readCString(s.x.sqlite3Libversion()) }
+    fun libversion(): String = submit { s -> s.str.cstr(s.x.sqlite3Libversion()).orEmpty() }
 
     fun limit(id: Int, value: Int): Int = submit { s -> s.x.sqlite3Limit(s.db, id, value) }
 
@@ -138,8 +138,7 @@ class WorkerDbPort private constructor(
 
     /** NULL 값이면 null (xerial NativeDB 시맨틱). 길이는 column_text **후** column_bytes (sqlite 규약). */
     fun columnText(st: Int, col: Int): String? = submit { s ->
-        val p = s.x.sqlite3ColumnText(st, col)
-        if (p == 0) null else s.mem.readString(p, s.x.sqlite3ColumnBytes(st, col))
+        s.str.packed(s.x.jvmColumnText(st, col))   // text+bytes 를 export 1회로 (helpers.c, §18)
     }
 
     fun columnBlob(st: Int, col: Int): ByteArray? = submit { s ->
@@ -147,7 +146,7 @@ class WorkerDbPort private constructor(
         // 빈 blob 은 ptr 0 + type BLOB — null(=NULL 값)과 구분
         if (p == 0) {
             if (s.x.sqlite3ColumnType(st, col) == TYPE_NULL) null else ByteArray(0)
-        } else s.mem.readBytes(p, s.x.sqlite3ColumnBytes(st, col))
+        } else s.str.bytes(p, s.x.sqlite3ColumnBytes(st, col))
     }
 
     fun columnLong(st: Int, col: Int): Long = submit { s -> s.x.sqlite3ColumnInt64(st, col) }
@@ -465,7 +464,7 @@ class WorkerDbPort private constructor(
     }
 
     private fun cstrOrNull(s: SqliteWorker.Session, p: Int): String? =
-        if (p == 0) null else s.mem.readCString(p)
+        if (p == 0) null else s.str.cstr(p)
 
     /** 워커 종료(in-flight 는 락 대기) 후 런타임 ref 반납. 멱등. */
     override fun close() {

@@ -47,14 +47,24 @@ import kotlin.concurrent.write
  * → `_initialize` → `install_jvm_vfs` → shm arena). 순수 JVM (네이티브/JNI 없음).
  *
  * @param preopens guest 경로 → host 디렉터리 (예: "/db" to dbDir)
+ * @param fixedHeapBytes 0 보다 크면 SQLite C 힙을 이 크기의 memsys5 고정 풀로 (§17). 0 = dlmalloc (기존).
  */
-class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
+class JvmVfsRuntime @JvmOverloads constructor(
+    preopens: Map<String, Path> = emptyMap(),
+    val fixedHeapBytes: Int = 0,
+) : AutoCloseable {
 
     /**
      * 공유 linear memory — [ByteArrayMemory] 는 벌크가 원래 절대 인덱스(`System.arraycopy`)라
      * position 상태가 없어 동시 접근 안전 (§9.1 함정 3 — ByteBufferMemory 한정 레이스라 래퍼 불필요).
      */
     val mem: Memory = ByteArrayMemory(MemoryLimits(INITIAL_PAGES, MAX_PAGES, true))
+
+    /** String ↔ C 문자열 — 모든 인스턴스가 같은 공유 메모리 [mem] 을 쓰므로 런타임에 1개 (§18). */
+    val strs = LinearStrings(mem)
+
+    /** VFS 파일명 intern 표 (os_jvm.c `vfs.name_id`) — 락/shm 호출은 이름 대신 id 로 들어온다. */
+    private val fileNames = FileNameTable()
 
     internal val locks = JvmVfsLocks()
     internal val arena = ShmArena(mem)
@@ -135,9 +145,23 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
 
     init {
         exports._initialize()
+        if (fixedHeapBytes > 0) {
+            // sqlite3_initialize(= install_jvm_vfs 안의 vfs_register) 전에만 설정 가능
+            val rc = exports.jvmConfigFixedHeap(fixedHeapBytes, FIXED_HEAP_MIN_ALLOC)
+            check(rc == 0) { "memsys5 고정 힙 설정 실패 rc=$rc (${fixedHeapBytes}B)" }
+        }
         check(exports.installJvmVfs() == 0) { "install_jvm_vfs 실패" }
+        if (fixedHeapBytes > 0) {
+            // 풀의 3/4 에서 soft limit: 넘으면 pcache1 이 새 페이지 대신 LRU 재활용 + sqlite3_release_memory.
+            // (풀 자체가 hard 상한 — memsys5 가 NULL 을 주면 SQLITE_NOMEM.)
+            exports.sqlite3SoftHeapLimit64(fixedHeapBytes.toLong() * 3 / 4)
+        }
         arena.base = exports.malloc(ARENA_BYTES)
     }
+
+    /** SQLite C 힙 사용량 / 최고 수위 (바이트). [fixedHeapBytes] 가 0 이면 MEMSTATUS=0 빌드라 둘 다 0. */
+    fun cHeapUsed(): Long = mainLock.withLock { exports.sqlite3MemoryUsed() }
+    fun cHeapHighwater(): Long = mainLock.withLock { exports.sqlite3MemoryHighwater(0) }
 
     /** helpers.c 콜백의 테이블 슬롯 (wasm 함수 포인터 = 테이블 인덱스) — create_function 등에 전달. */
     class CallbackPtrs(
@@ -157,23 +181,28 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
 
     /** WASI(RW-락) + thread-spawn 디스패처 + VFS(락/shm) + 공유메모리 import 배선. */
     private fun buildImports(): ImportValues {
-        // i.memory() = ByteArrayMemory → readCString 이 이미 단건 absolute (§9.1 함정 3 해소)
-        fun cstr(i: Instance, p: Long) = i.memory().readCString(p.toInt())
+        // 모든 인스턴스의 i.memory() 는 같은 공유 [mem] — [strs] 로 직접 읽는다 (§18)
+        @Suppress("UNUSED_PARAMETER")
+        fun cstr(i: Instance?, p: Long) = strs.cstr(p.toInt()).orEmpty()
         fun hf(name: String, np: Int, body: (Instance, LongArray) -> Long) =
             HostFunction("vfs", name, List(np) { ValType.I32 }, listOf(ValType.I32)) { i, a ->
                 longArrayOf(body(i, a))
             }
 
+        // 락/shm 의 파일 키: 메인 DB/WAL 은 열 때 1회 intern 한 id 로 받는다 (호출마다 C 문자열 디코드 없음, §18).
+        // id 0 = intern 안 한 파일 → 이전처럼 z 를 읽는다.
+        fun key(id: Long, z: Long): String = if (id != 0L) fileNames.name(id.toInt()) else cstr(null, z)
         val vfsImports = arrayOf(
-            hf("lock", 3) { i, a -> locks.lock(a[0].toInt(), cstr(i, a[1]), a[2].toInt()).toLong() },
-            hf("unlock", 3) { i, a -> locks.unlock(a[0].toInt(), cstr(i, a[1]), a[2].toInt()).toLong() },
-            hf("check_reserved", 2) { i, a -> locks.checkReserved(a[0].toInt(), cstr(i, a[1])).toLong() },
-            hf("shm_map", 4) { i, a -> arena.map(cstr(i, a[0]), a[1].toInt(), a[2].toInt(), a[3].toInt()).toLong() },
-            hf("shm_lock", 5) { i, a -> locks.shmLock(a[0].toInt(), cstr(i, a[1]), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong() },
-            hf("shm_unmap", 3) { i, a ->
-                val n = cstr(i, a[1])
+            hf("name_id", 1) { i, a -> fileNames.intern(cstr(i, a[0])).toLong() },
+            hf("lock", 4) { _, a -> locks.lock(a[0].toInt(), key(a[1], a[2]), a[3].toInt()).toLong() },
+            hf("unlock", 4) { _, a -> locks.unlock(a[0].toInt(), key(a[1], a[2]), a[3].toInt()).toLong() },
+            hf("check_reserved", 3) { _, a -> locks.checkReserved(a[0].toInt(), key(a[1], a[2])).toLong() },
+            hf("shm_map", 5) { _, a -> arena.map(key(a[0], a[1]), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong() },
+            hf("shm_lock", 6) { _, a -> locks.shmLock(a[0].toInt(), key(a[1], a[2]), a[3].toInt(), a[4].toInt(), a[5].toInt()).toLong() },
+            hf("shm_unmap", 4) { _, a ->
+                val n = key(a[1], a[2])
                 locks.shmUnmap(a[0].toInt(), n)
-                if (a[2].toInt() != 0) arena.dropFile(n)
+                if (a[3].toInt() != 0) arena.dropFile(n)
                 0L
             },
         )
@@ -201,15 +230,15 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
             },
         )
 
-        // WasmGC 브리지(합성 모듈)의 스트리밍 싱크 — typed funcref 로 call_ref 되는 호스트 함수. anyref 인자라
-        // applyWithRefs 경로로만 들어온다 (refArgs[0] = 행 GC 배열).
+        // WasmGC 브리지(합성 모듈)의 스트리밍 싱크 — typed funcref 로 call_ref 되는 호스트 함수. 참조 인자라
+        // applyWithRefs 경로로만 들어온다 (refArgs[0] = gc_stream 컨텍스트 externref, [1] = 행 GC 배열).
         val gcSink = HostFunction("host", "sink",
-            FunctionType.of(listOf(ValType.AnyRef), listOf(ValType.I32)),
+            FunctionType.of(listOf(ValType.ExternRef, ValType.AnyRef), listOf(ValType.I32)),
             object : WasmFunctionHandle {
                 override fun apply(instance: Instance, vararg args: Long): LongArray =
                     throw UnsupportedOperationException("host.sink 는 참조 인자 — applyWithRefs 전용")
                 override fun applyWithRefs(instance: Instance, args: LongArray, refArgs: Array<Any?>): CallResult =
-                    CallResult.of(longArrayOf(GcBridge.dispatchSink(refArgs[0]).toLong()), null)
+                    CallResult.of(longArrayOf(GcBridge.dispatchSink(refArgs[0], refArgs[1]).toLong()), null)
             })
 
         val threadSpawn = HostFunction("wasi", "thread-spawn", listOf(ValType.I32), listOf(ValType.I32), spawnHandle)
@@ -270,7 +299,7 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
             HostFunction("env", "xUpdate", listOf(i32, i32, i32, i32, i64), emptyList<ValType>()) { i, a ->
                 val m = i.memory()
                 cb.update(a[0].toInt())
-                    .update(a[1].toInt(), m.readCString(a[2].toInt()), m.readCString(a[3].toInt()), a[4])
+                    .update(a[1].toInt(), strs.cstr(a[2].toInt()).orEmpty(), strs.cstr(a[3].toInt()).orEmpty(), a[4])
                 null
             },
         )
@@ -419,7 +448,7 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
 
     fun scalarLong(db: Int, sql: String): Long = scalar(db, sql, { exports.sqlite3ColumnInt64(it, 0) }, 0L)
     fun scalarText(db: Int, sql: String): String =
-        scalar(db, sql, { mem.readCString(exports.sqlite3ColumnText(it, 0)) }, "")
+        scalar(db, sql, { strs.cstr(exports.sqlite3ColumnText(it, 0)).orEmpty() }, "")
 
     override fun close() {
         wasiLock.write { wasi.close() }   // in-flight I/O 전부와 배타
@@ -429,6 +458,8 @@ class JvmVfsRuntime(preopens: Map<String, Path> = emptyMap()) : AutoCloseable {
         private const val INITIAL_PAGES = 512
         private const val MAX_PAGES = 32768
         private const val ARENA_BYTES = 8 * 1024 * 1024
+        /** memsys5 최소 할당 단위 — 작은 할당은 lookaside 가 받으므로 64B 면 제어 바이트 오버헤드 ~1.5%. */
+        private const val FIXED_HEAP_MIN_ALLOC = 64
 
         /** 생성자 별칭 (기존 호출부 호환). */
         fun open(preopens: Map<String, Path> = emptyMap()) = JvmVfsRuntime(preopens)
@@ -602,3 +633,21 @@ class SpawnWorkerHandle(
 
 /** WASI preview1 errno: EIO */
 private const val WASI_EIO = 29L
+
+/** 파일명 ↔ 작은 정수 id (1부터). 이름 수가 유한한 파일(메인 DB/WAL)만 등록된다 — 읽기는 락 없이 배열 조회. */
+internal class FileNameTable {
+    private val ids = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    @Volatile private var names: Array<String?> = arrayOfNulls(16)
+    private var next = 1
+
+    fun intern(name: String): Int = ids[name] ?: synchronized(this) {
+        ids[name] ?: next++.also { id ->
+            if (id >= names.size) names = names.copyOf(names.size * 2)
+            names[id] = name
+            ids[name] = id          // 배열에 넣은 뒤 공개 → name(id) 가 항상 채워진 칸을 본다
+        }
+    }
+
+    fun name(id: Int): String = names[id] ?: error("미등록 파일 id=$id")
+}
+

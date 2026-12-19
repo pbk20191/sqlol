@@ -5,7 +5,7 @@ import run.endive.runtime.WasmArray
 import run.endive.runtime.WasmExternRef
 import run.endive.runtime.WasmI31Ref
 import run.endive.runtime.WasmStruct
-import java.lang.invoke.MethodHandles
+import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
@@ -48,18 +48,13 @@ internal class GcBridge(private val x: JvmVfsModule_ModuleExports) {
 
     /**
      * 스트리밍 — 같은 wasm step 루프에 호스트 싱크(import `host.sink`)를 typed function ref 로 꽂는다
-     * (call_ref). 싱크는 같은 스레드에서 동기 호출되므로 스레드 로컬로 라우팅한다.
+     * (call_ref). 소비자 [f] 는 `gc_stream` 의 컨텍스트 인자(externref)로 wasm 에 넘어가고, 행마다 싱크의 첫
+     * 인자로 그대로 돌아온다 — C 콜백의 `void *pArg` 와 같은 방식이라 ThreadLocal·전역 레지스트리가 없고,
+     * 재진입(싱크 안에서 같은 커넥션으로 또 forEach)도 각 호출이 자기 컨텍스트를 들고 다닌다.
      * [f] 가 false 를 반환하면 중단. @return rc (101=DONE, 100=중단, 그 외 오류).
      */
-    fun forEach(st: Int, f: (Array<Any?>) -> Boolean): Int {
-        check(SINK.get() == null) { "forEach 재진입" }
-        SINK.set { r -> if (f(decodeRow(r))) 0 else 1 }
-        try {
-            return x.gcStream(st)
-        } finally {
-            SINK.remove()
-        }
-    }
+    fun forEach(st: Int, f: (Array<Any?>) -> Boolean): Int =
+        x.gcStream(st, RowSink { r -> if (f(decodeRow(r))) 0 else 1 })
 
     /** UDF/UDAF 인자 argv → 디코드된 값 배열 (wasm 1회 호출로 전 인자). */
     fun args(argc: Int, argv: Int): Array<Any?> = decodeRow(x.gcArgs(argc, argv))
@@ -106,24 +101,29 @@ internal class GcBridge(private val x: JvmVfsModule_ModuleExports) {
         /** 모든 브리지의 externref 테이블에 남은 객체 수 합 — 누적기 누수 검사용. */
         fun totalLiveObjects(): Int = synchronized(ALL) { ALL.sumOf { it.liveObjects() } }
 
-        private val SINK = ThreadLocal<((Any?) -> Int)?>()
+        /** `gc_stream` 컨텍스트로 wasm 을 왕복하는 소비자. */
+        internal fun interface RowSink {
+            fun accept(row: Any?): Int
+        }
 
-        /** import `host.sink` 본체 — [forEach] 가 건 스레드 로컬 싱크로 행 1개 전달. 반환 비0 = 중단. */
-        internal fun dispatchSink(row: Any?): Int =
-            (SINK.get() ?: error("gc_stream 밖에서 host.sink 호출"))(row)
-
-        private val LONG_LE = MethodHandles.byteArrayViewVarHandle(LongArray::class.java, ByteOrder.LITTLE_ENDIAN)
+        /** import `host.sink` 본체 — 컨텍스트(= [forEach] 가 넘긴 [RowSink])로 행 1개 전달. 반환 비0 = 중단. */
+        internal fun dispatchSink(ctx: Any?, row: Any?): Int =
+            (unwrapExtern(ctx) as? RowSink ?: error("host.sink 컨텍스트가 RowSink 가 아님: $ctx")).accept(row)
 
         private fun unwrapExtern(o: Any?): Any? = if (o is WasmExternRef && o.isObjectRef) o.objectValue() else o
 
-        /** $words(8바이트/원소 LE 패킹) → 정확히 [len] 바이트. */
+        /**
+         * $words(8바이트/원소 LE 패킹) → 정확히 [len] 바이트. endive [WasmArray] 는 원소를 `long[]` 로 들고
+         * [WasmArray.elements] 로 그 배열을 그대로 내준다 → 원소별 `get(i)` 호출 대신 LongBuffer 벌크 복사 1회 (§18).
+         */
         fun bytes(w: WasmArray, len: Int): ByteArray {
             val out = ByteArray(len)
             val full = len ushr 3
-            for (i in 0 until full) LONG_LE.set(out, i shl 3, w.get(i))
+            val el = w.elements()
+            ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).asLongBuffer().put(el, 0, full)
             val rem = len and 7
             if (rem != 0) {
-                val tail = w.get(full)
+                val tail = el[full]
                 val base = full shl 3
                 for (k in 0 until rem) out[base + k] = (tail ushr (k shl 3)).toByte()
             }

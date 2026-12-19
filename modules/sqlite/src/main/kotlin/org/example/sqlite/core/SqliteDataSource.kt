@@ -41,7 +41,7 @@ class SqliteDataSource @JvmOverloads constructor(
     @Volatile private var closed = false
 
     init {
-        when (val h = openRuntime(hostDir, fileName, options.tempStore)) {
+        when (val h = openRuntime(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0)) {
             is RuntimeHandle -> {
                 rt = h.rt
                 guestPath = h.guestPath
@@ -70,6 +70,12 @@ class SqliteDataSource @JvmOverloads constructor(
      * 곧 지금까지의 최고 수위다.
      */
     fun linearMemoryBytes(): Long = rt.mem.pages().toLong() * 65536
+
+    /** SQLite C 힙 사용량 (바이트). [SqliteOptions.fixedHeapMiB] 를 준 런타임에서만 집계된다 (아니면 0). */
+    fun cHeapUsedBytes(): Long = rt.cHeapUsed()
+
+    /** SQLite C 힙 최고 사용량 (바이트) — 고정 풀 크기를 정할 때 참고. [cHeapUsedBytes] 와 같은 조건. */
+    fun cHeapHighwaterBytes(): Long = rt.cHeapHighwater()
 
     /** 런타임 공유 JVM 힙 페이지 캐시 (통계/진단). */
     val pageCache: JvmPageCache get() = rt.pageCache
@@ -137,7 +143,12 @@ class SqliteDataSource @JvmOverloads constructor(
          */
         @InternalRuntimeApi
         @JvmOverloads
-        fun openRuntime(hostDir: Path, fileName: String, tempStore: TempStore = TempStore.DISK): IRuntimeHandle {
+        fun openRuntime(
+            hostDir: Path,
+            fileName: String,
+            tempStore: TempStore = TempStore.DISK,
+            fixedHeapMiB: Int = 0,
+        ): IRuntimeHandle {
             val ownerLock = DbOwnerLock.acquire(hostDir, fileName)
             var tmpFs: java.nio.file.FileSystem? = null
             try {
@@ -145,7 +156,7 @@ class SqliteDataSource @JvmOverloads constructor(
                     TempStore.DISK -> hostDir.resolve(".tmp").also { Files.createDirectories(it) }
                     TempStore.JVM_HEAP -> heapTmpDir().also { tmpFs = it.fileSystem }
                 }
-                val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp))
+                val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), fixedHeapMiB * 1024 * 1024)
                 val guestPath = "/db/$fileName"
                 val init = rt.openDb(guestPath)
                 rt.exec(init, "PRAGMA journal_mode=WAL")

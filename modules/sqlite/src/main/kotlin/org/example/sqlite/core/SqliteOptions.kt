@@ -20,13 +20,19 @@ enum class TempStore {
  *   페이지 캐시와 sorter 의 메모리 내 버퍼가 이 값을 따르므로, 작게 잡으면 그만큼 일찍 [tempStore] 로 스필한다.
  * @param jvmPageCache 메인 DB/WAL 읽기를 JVM 힙 공유 캐시([JvmPageCache], SoftReference)로 받는다.
  *   [cacheSizeKiB] 를 작게 잡아도 미스가 파일 I/O 대신 JVM 힙 memcpy 로 채워진다.
+ * @param fixedHeapMiB SQLite C 힙을 이 크기(MiB)의 고정 풀(memsys5)로 (BUILD.md §17). null = dlmalloc (기존).
+ *   모든 커넥션의 SQLite 할당이 시작 때 한 번 잡은 풀 안에서 돌아 선형 메모리가 더 커지지 않는다.
+ *   풀의 3/4 에서 soft heap limit 이 걸려 페이지 캐시가 스스로 줄고, 그 미스는 [jvmPageCache] 가 받는다.
+ *   주의: 한 번에 풀의 절반 이상인 할당(예: 풀만 한 BLOB 하나)은 SQLITE_NOMEM 이 된다.
  */
 data class SqliteOptions @JvmOverloads constructor(
     val tempStore: TempStore = TempStore.DISK,
     val cacheSizeKiB: Int? = null,
     val jvmPageCache: Boolean = true,
+    val fixedHeapMiB: Int? = null,
 ) {
     init {
         require(cacheSizeKiB == null || cacheSizeKiB > 0) { "cacheSizeKiB must be > 0" }
+        require(fixedHeapMiB == null || fixedHeapMiB in 1..1024) { "fixedHeapMiB must be in 1..1024" }
     }
 }

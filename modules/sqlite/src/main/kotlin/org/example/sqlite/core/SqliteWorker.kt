@@ -115,6 +115,9 @@ internal class SqliteWorker private constructor(
         guestPath: String,
         openFlags: Int = OPEN_DEFAULT,
     ) {
+        /** String ↔ C 문자열 (endive 페이지 직접 접근, §18). */
+        val str = LinearStrings(mem)
+
         private val pp = x.malloc(4)        // stmt/db 포인터 out-슬롯
         private var buf = x.malloc(SQL_BUF) // sql cstr — 부족 시 2배 성장 (DBMetaData 류 5KB+ SQL)
         private var bufCap = SQL_BUF
@@ -136,8 +139,7 @@ internal class SqliteWorker private constructor(
                 bufCap = maxOf(b.size + 1, bufCap * 2)
                 buf = x.malloc(bufCap)
             }
-            mem.write(buf, b)
-            mem.writeByte(buf + b.size, 0)
+            str.write(buf, b, nulTerminate = true)
             return buf
         }
 
@@ -197,12 +199,12 @@ internal class SqliteWorker private constructor(
             is String -> {
                 val b = v.toByteArray(Charsets.UTF_8)
                 val p = scratch(b.size)
-                mem.write(p, b)
+                str.write(p, b)
                 x.sqlite3BindText(st, i, p, b.size, SQLITE_TRANSIENT)
             }
             is ByteArray -> {
                 val p = scratch(v.size)
-                mem.write(p, v)
+                str.write(p, v)
                 x.sqlite3BindBlob(st, i, p, v.size, SQLITE_TRANSIENT)
             }
             else -> throw IllegalArgumentException("바인딩 불가 타입: ${v?.let { it::class.simpleName }} (인덱스 $i)")
@@ -241,7 +243,7 @@ internal class SqliteWorker private constructor(
 
         /** step 1회 + 첫 행 첫 컬럼 캡처 — [query]/[runUser] 공용 (행 없으면 0L/""). */
         private fun stepCapture(st: Int): SqlResult = when (val src = x.sqlite3Step(st)) {
-            SQLITE_ROW -> SqlResult(0, x.sqlite3ColumnInt64(st, 0), mem.readCString(x.sqlite3ColumnText(st, 0)))
+            SQLITE_ROW -> SqlResult(0, x.sqlite3ColumnInt64(st, 0), str.cstr(x.sqlite3ColumnText(st, 0)).orEmpty())
             SQLITE_DONE -> SqlResult(0, 0L, "")
             else -> SqlResult(src, 0L, errmsg(src))
         }
@@ -261,7 +263,7 @@ internal class SqliteWorker private constructor(
 
         /** rc!=0 일 때 진단 메시지 (정상 경로 비용 0). */
         fun errmsg(rc: Int): String =
-            if (rc == 0) "" else runCatching { mem.readCString(x.sqlite3Errmsg(db)) }.getOrDefault("?")
+            if (rc == 0) "" else runCatching { str.cstr(x.sqlite3Errmsg(db)).orEmpty() }.getOrDefault("?")
 
         /**
          * 일시적 rc 는 재시도: BUSY(5) = 락 경합, PROTOCOL(15) = WAL 락 프로토콜 내부 재시도(~100회) 고갈 —
@@ -286,7 +288,7 @@ internal class SqliteWorker private constructor(
          */
         private fun decodeRows(st: Int): List<SqliteRow>? {
             val n = x.sqlite3ColumnCount(st)
-            val cols = List(n) { mem.readCString(x.sqlite3ColumnName(st, it)) }
+            val cols = List(n) { str.cstr(x.sqlite3ColumnName(st, it)).orEmpty() }
             val rows = ArrayList<SqliteRow>()
             while (true) {
                 when (val src = x.sqlite3Step(st)) {
@@ -295,8 +297,8 @@ internal class SqliteWorker private constructor(
                             TYPE_INTEGER -> x.sqlite3ColumnInt64(st, i)
                             TYPE_FLOAT -> x.sqlite3ColumnDouble(st, i)
                             // column_bytes 는 column_text/blob **뒤에** 호출 (sqlite 규약 — 변환 후 길이)
-                            TYPE_TEXT -> mem.readString(x.sqlite3ColumnText(st, i), x.sqlite3ColumnBytes(st, i))
-                            TYPE_BLOB -> mem.readBytes(x.sqlite3ColumnBlob(st, i), x.sqlite3ColumnBytes(st, i))
+                            TYPE_TEXT -> str.packed(x.jvmColumnText(st, i)).orEmpty()
+                            TYPE_BLOB -> str.bytes(x.sqlite3ColumnBlob(st, i), x.sqlite3ColumnBytes(st, i))
                             else -> null   // TYPE_NULL
                         }
                     })
@@ -362,7 +364,7 @@ internal class SqliteWorker private constructor(
         }
 
         private fun columnNames(st: Int): List<String> =
-            List(x.sqlite3ColumnCount(st)) { mem.readCString(x.sqlite3ColumnName(st, it)) }
+            List(x.sqlite3ColumnCount(st)) { str.cstr(x.sqlite3ColumnName(st, it)).orEmpty() }
 
         /** 다중 행/열 SELECT — LRU 캐시 stmt + 바인딩 + 전 행 materialize. 오류는 예외 (rc 채널 없음). */
         fun queryRows(sql: String, params: List<Any?> = emptyList()): List<SqliteRow> = retryBusy(sql) {

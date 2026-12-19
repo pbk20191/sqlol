@@ -103,6 +103,25 @@ class CallbackEnv internal constructor(
      */
     internal val gc: GcBridge by lazy { GcBridge(x) }
 
+    /** String ↔ C 문자열 (§18). */
+    private val str = LinearStrings(mem)
+
+    /**
+     * 집계 그룹별 상태 — `sqlite3_aggregate_context` 4바이트엔 핸들만, 객체는 [gc] 브리지의 externref
+     * 테이블이 쥔다 (JDBC `Function.Aggregate` 의 그룹별 clone 보관용; 람다 UDAF 는 [LambdaUdf] 가 직접 씀).
+     * [takeAggregateState] 가 슬롯을 비우면 그 객체는 JVM GC 대상이 된다.
+     */
+    fun aggregateState(ctx: Int): Any? = gc.aggGet(ctx)
+
+    /** 그룹 상태 저장. false = aggregate context 할당 실패 (SQLITE_NOMEM). */
+    fun setAggregateState(ctx: Int, state: Any): Boolean = gc.aggSet(ctx, state)
+
+    /** 그룹 상태를 꺼내고 슬롯 반납 (xFinal 용). */
+    fun takeAggregateState(ctx: Int): Any? = gc.aggTake(ctx)
+
+    /** 이 인스턴스의 브리지 externref 테이블에 살아 있는 객체 수 (진단·테스트용). */
+    fun liveBridgeObjects(): Int = gc.liveObjects()
+
     /** sqlite3_user_data(ctx) — 레지스트리 키. */
     fun userData(ctx: Int): Int = x.sqlite3UserData(ctx)
 
@@ -110,13 +129,12 @@ class CallbackEnv internal constructor(
     fun deref(p: Int): Int = mem.readInt(p)
 
     fun valueText(v: Int): String? {
-        val p = x.sqlite3ValueText(v)
-        return if (p == 0) null else mem.readString(p, x.sqlite3ValueBytes(v))
+        return str.packed(x.jvmValueText(v))
     }
 
     fun valueBlob(v: Int): ByteArray? {
         val p = x.sqlite3ValueBlob(v)
-        return if (p == 0) null else mem.readBytes(p, x.sqlite3ValueBytes(v))
+        return if (p == 0) null else str.bytes(p, x.sqlite3ValueBytes(v))
     }
 
     fun valueDouble(v: Int): Double = x.sqlite3ValueDouble(v)
@@ -146,7 +164,7 @@ class CallbackEnv internal constructor(
     private inline fun withScratch(b: ByteArray, f: (Int, Int) -> Unit) {
         val p = x.malloc(maxOf(b.size, 1))
         try {
-            mem.write(p, b)
+            str.write(p, b)
             f(p, b.size)
         } finally {
             x.free(p)

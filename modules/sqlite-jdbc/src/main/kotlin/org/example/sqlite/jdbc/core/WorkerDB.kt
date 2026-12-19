@@ -359,22 +359,38 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
         return env().deref(f.getValueArg(arg).toInt())
     }
 
-    /** xerial Function → JvmCallbacks.Udf 어댑터 (WasmDB 디스패치와 동일: context/value/args 주입).  */
+    /**
+     * xerial Function → JvmCallbacks.Udf 어댑터 (WasmDB 디스패치와 동일: context/value/args 주입).
+     *
+     * 집계/윈도우([Function.Aggregate])는 **그룹(aggregate context)마다 등록 인스턴스의 clone** 을 쓴다
+     * (xerial 네이티브 드라이버와 같은 의미). clone 은 WasmGC 브리지의 externref 테이블이 쥐고
+     * `sqlite3_aggregate_context` 4바이트엔 핸들만 둔다 — xFinal 에서 슬롯을 비우면 JVM GC 가 회수한다.
+     * SQLite 는 할당된 aggregate context 마다 (오류·reset·finalize 경로 포함) xFinal 을 반드시 부르므로
+     * 슬롯이 새지 않는다. 이전엔 등록 인스턴스 하나를 모든 그룹·모든 실행이 공유해서, GROUP BY 의 두 번째
+     * 그룹이나 같은 쿼리의 두 번째 실행이 앞의 누적값을 이어받았다.
+     */
     private inner class UdfAdapter(private val f: Function) : Udf {
-        fun invoke(
+        private fun invoke(
+            target: Function,
             env: CallbackEnv,
             ctx: Int,
             argc: Int,
             argv: Int,
-            call: Runnable
+            call: () -> Unit
         ) {
             val prev = activeEnv
             activeEnv = env
-            f.setContext(ctx.toLong())
-            f.setValue(argv.toLong())
-            f.setArgs(argc)
+            target.setContext(ctx.toLong())
+            target.setValue(argv.toLong())
+            target.setArgs(argc)
             try {
-                call.run()
+                call()
+            } catch (t: Throwable) {
+                // 예외를 wasm 프레임 밖으로 던지면 sqlite3_step 이 db 뮤텍스를 쥔 채 스택이 풀리고,
+                // 할당된 aggregate context 의 xFinal 도 불리지 않아 브리지 슬롯(=그룹 인스턴스)이 샌다.
+                // → 람다 UDF 와 같이 sqlite3_result_error 로 바꿔 그 문장만 SQL 오류로 끝낸다 (xerial 과 같은 결과).
+                if (t is VirtualMachineError) throw t
+                env.resultError(ctx, t.message ?: t.javaClass.name)
             } finally {
                 // UDF 가 던져도 stale env 를 남기지 않는다 — 콜백 밖 value_*/result_* 접근은
                 // env() 의 "실행 중 아님" SQLException 으로 떨어져야 한다 (쓰레기 deref 방지).
@@ -384,44 +400,43 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
             }
         }
 
-        override fun xFunc(env: CallbackEnv, ctx: Int, argc: Int, argv: Int) {
-            invoke(env, ctx, argc, argv) {
-                f.xFunc()
+        private fun fresh(): Function.Aggregate = (f as Function.Aggregate).clone() as Function.Aggregate
+
+        /** 이 그룹의 누적 인스턴스 — 없으면 clone 해서 브리지 슬롯에 둔다. */
+        private fun groupState(env: CallbackEnv, ctx: Int): Function.Aggregate? {
+            (env.aggregateState(ctx) as Function.Aggregate?)?.let { return it }
+            val agg = fresh()
+            if (!env.setAggregateState(ctx, agg)) {
+                env.resultError(ctx, "out of memory (aggregate_context)")
+                return null
             }
+            return agg
+        }
+
+        override fun xFunc(env: CallbackEnv, ctx: Int, argc: Int, argv: Int) {
+            invoke(f, env, ctx, argc, argv) { f.xFunc() }
         }
 
         override fun xStep(env: CallbackEnv, ctx: Int, argc: Int, argv: Int) {
-            invoke(env, ctx, argc, argv, Runnable {
-                (f as Function.Aggregate).xStep()
-            })
+            val agg = groupState(env, ctx) ?: return
+            invoke(agg, env, ctx, argc, argv) { agg.xStep() }
         }
 
         override fun xFinal(env: CallbackEnv, ctx: Int) {
-            val prev = activeEnv
-            activeEnv = env
-            f.setContext(ctx.toLong())
-            try {
-                (f as Function.Aggregate).xFinal()
-            } finally {
-                activeEnv = prev
-            }
+            // 슬롯을 먼저 비운다 — xFinal 이 던져도 externref 루트는 이미 풀려 있다.
+            // 행이 0개인 그룹(예: 빈 테이블)은 슬롯이 없으므로 새 clone 으로 xFinal (xerial 과 동일).
+            val agg = (env.takeAggregateState(ctx) as Function.Aggregate?) ?: fresh()
+            invoke(agg, env, ctx, 0, 0) { agg.xFinal() }
         }
 
         override fun xValue(env: CallbackEnv, ctx: Int) {
-            val prev = activeEnv
-            activeEnv = env
-            f.setContext(ctx.toLong())
-            try {
-                (f as Function.Window).xValue()
-            } finally {
-                activeEnv = prev
-            }
+            val agg = (env.aggregateState(ctx) as Function.Window?) ?: (fresh() as Function.Window)
+            invoke(agg, env, ctx, 0, 0) { agg.xValue() }
         }
 
         override fun xInverse(env: CallbackEnv, ctx: Int, argc: Int, argv: Int) {
-            invoke(env, ctx, argc, argv, Runnable {
-                (f as Function.Window).xInverse()
-            })
+            val agg = groupState(env, ctx) as Function.Window? ?: return
+            invoke(agg, env, ctx, argc, argv) { agg.xInverse() }
         }
     }
 

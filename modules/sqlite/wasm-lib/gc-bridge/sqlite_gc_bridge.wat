@@ -24,8 +24,10 @@
     (type $real (struct (field f64)))
     (type $row (array (mut anyref)))          ;; 원소: i31 | $int | $real | $text | $blob | null
     (type $rowvec (array (mut (ref null $row))))
-    ;; 행 싱크 — typed function reference 로 넘기는 콜백 시그니처 (call_ref 대상, 테이블/서명검사 없음)
-    (type $sink (func (param anyref) (result i32))))
+    ;; 행 싱크 — typed function reference 로 넘기는 콜백 시그니처 (call_ref 대상, 테이블/서명검사 없음).
+    ;; 첫 인자 = 호출자 컨텍스트(externref) — C 의 `void *pArg` 콜백 패턴 (sqlite3_exec 의 4번째 인자와 같은 역할).
+    ;; 호스트 싱크는 이 컨텍스트로 소비자 객체를 직접 받는다 → ThreadLocal/전역 레지스트리 없음.
+    (type $sink (func (param externref) (param anyref) (result i32))))
 
   (import "sqlite" "memory" (memory $heap 512 32768 shared))
 
@@ -176,19 +178,19 @@
   ;; ---------------------------------------------------------------- 행 구동 (typed function refs)
   ;; step 루프 1개를 모든 소비자가 공유: 소비자는 (ref $sink) 로 꽂힌다 → call_ref.
   ;; 반환: 101=DONE, 100=싱크가 중단 요청, 그 외 = sqlite 오류 rc (호출측이 reset/재시도).
-  (func $drive (param $st i32) (param $sink (ref $sink)) (result i32)
+  (func $drive (param $st i32) (param $sink (ref $sink)) (param $ctx externref) (result i32)
     (local $rc i32)
     (loop $l
       (local.set $rc (call $step (local.get $st)))
       (if (i32.eq (local.get $rc) (i32.const 100))
         (then
-          (if (call_ref $sink (call $row_of (local.get $st)) (local.get $sink))
+          (if (call_ref $sink (local.get $ctx) (call $row_of (local.get $st)) (local.get $sink))
             (then (return (i32.const 100))))
           (br $l))))
     (local.get $rc))
 
   ;; 내부 싱크: 행을 $acc 에 누적 (2배 성장)
-  (func $collect_sink (type $sink) (param $r anyref) (result i32)
+  (func $collect_sink (type $sink) (param $ctx externref) (param $r anyref) (result i32)
     (local $a (ref null $rowvec)) (local $b (ref $rowvec))
     (local.set $a (global.get $acc))
     (if (i32.ge_u (global.get $accn) (array.len (ref.as_non_null (local.get $a))))
@@ -206,7 +208,7 @@
   (func (export "gc_collect") (param $st i32) (result i32)
     (global.set $acc (array.new $rowvec (ref.null $row) (i32.const 16)))
     (global.set $accn (i32.const 0))
-    (call $drive (local.get $st) (ref.func $collect_sink)))
+    (call $drive (local.get $st) (ref.func $collect_sink) (ref.null extern)))
 
   ;; collect() 결과를 정확한 길이로 잘라 넘기고 누적기를 비운다 (GC 루트 해제)
   (func (export "gc_take") (result (ref $rowvec))
@@ -217,9 +219,9 @@
     (global.set $accn (i32.const 0))
     (local.get $out))
 
-  ;; 스트리밍: 같은 drive 루프에 호스트 import 를 함수 참조로 꽂는다
-  (func (export "gc_stream") (param $st i32) (result i32)
-    (call $drive (local.get $st) (ref.func $host_sink)))
+  ;; 스트리밍: 같은 drive 루프에 호스트 import 를 함수 참조로 꽂는다. $ctx 는 행마다 싱크에 그대로 돌려준다.
+  (func (export "gc_stream") (param $st i32) (param $ctx externref) (result i32)
+    (call $drive (local.get $st) (ref.func $host_sink) (local.get $ctx)))
 
   ;; ---------------------------------------------------------------- externref 핸들 테이블
   ;; 핸들 = 슬롯+1 (0 = NULL 과 겹치지 않게). free-list 는 $priv (memory 1) 에 둔다.
