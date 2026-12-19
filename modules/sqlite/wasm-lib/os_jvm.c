@@ -22,6 +22,10 @@ VFSIMPORT("shm_lock")       extern int  jvm_shm_lock(int conn, int id, const cha
 VFSIMPORT("shm_unmap")      extern int  jvm_shm_unmap(int conn, int id, const char *z, int deleteFlag);
 /* 커넥션별 메모리 모드(BUILD.md §21) 전용: wal-index 사본을 JVM 원본과 맞춘다. 공유 메모리 기본 모드에선 안 불린다. */
 VFSIMPORT("shm_barrier")    extern void jvm_shm_barrier(int conn, int id, const char *z);
+/* 메인 DB 파일(자기 것이든 ATTACH 든) 소유권 (BUILD.md §24): JVM 안에서 한 파일은 런타임 하나만 연다.
+ * open_main 0 = 허락, 아니면 SQLite rc (다른 런타임/프로세스가 소유 → SQLITE_CANTOPEN). 허락받은 핸들은 close 때 close_main. */
+VFSIMPORT("open_main")      extern int  jvm_open_main(const char *z);
+VFSIMPORT("close_main")     extern void jvm_close_main(const char *z);
 
 /* --- JVM 힙 페이지 캐시 (§16) ---------------------------------------------------------------
  * 메인 DB / WAL 파일의 읽기를 JVM 힙(런타임 공유, SoftReference)에 write-through 로 미러링한다.
@@ -49,6 +53,7 @@ typedef struct JvmFile {
     sqlite3_file *real;             /* 위임 대상 파일 핸들 */
     int pcId;                       /* JVM 페이지 캐시 id (0 = 캐시 안 함) */
     int nameId;                     /* JVM intern 파일명 id (0 = 안 함 → zName 으로) */
+    int ownsMain;                   /* open_main 이 허락한 메인 DB 핸들 → close 때 close_main */
     char zName[1024];               /* 락/shm 키 */
 } JvmFile;
 
@@ -57,7 +62,11 @@ typedef struct JvmFile {
 #define NID(f)  (((JvmFile *)(f))->nameId)
 #define CONN(f) ((int)(intptr_t)(f))     /* 커넥션 식별자 = 파일 핸들 포인터 */
 
-static int    jClose(sqlite3_file *f){ int rc=REAL(f)->pMethods->xClose(REAL(f)); sqlite3_free(REAL(f)); return rc; }
+static int    jClose(sqlite3_file *f){
+    int rc=REAL(f)->pMethods->xClose(REAL(f)); sqlite3_free(REAL(f));
+    if(((JvmFile *)f)->ownsMain) jvm_close_main(((JvmFile *)f)->zName);
+    return rc;
+}
 #define PCID(f) (((JvmFile *)(f))->pcId)
 static int    jRead(sqlite3_file *f,void *b,int n,sqlite3_int64 o){
     int id=PCID(f);
@@ -117,11 +126,17 @@ static const sqlite3_io_methods JVM_IO = {
 static int jOpen(sqlite3_vfs *v,const char *zName,sqlite3_file *pFile,int flags,int *pOut){
     JvmFile *p=(JvmFile *)pFile;
     memset(p,0,sizeof(JvmFile));
+    int isMain = zName && (flags & SQLITE_OPEN_MAIN_DB) && !(flags & SQLITE_OPEN_DELETEONCLOSE);
+    if(isMain){
+        int orc=jvm_open_main(zName);
+        if(orc!=SQLITE_OK) return orc;
+    }
     p->real=(sqlite3_file *)sqlite3_malloc(gOrig->szOsFile);
-    if(!p->real) return SQLITE_NOMEM;
+    if(!p->real){ if(isMain) jvm_close_main(zName); return SQLITE_NOMEM; }
     int rc=gOrig->xOpen(gOrig,zName,p->real,flags,pOut);
-    if(rc!=SQLITE_OK){ sqlite3_free(p->real); return rc; }
+    if(rc!=SQLITE_OK){ sqlite3_free(p->real); if(isMain) jvm_close_main(zName); return rc; }
     if(zName) strncpy(p->zName,zName,sizeof(p->zName)-1);
+    p->ownsMain=isMain;
     if(zName && (flags & (SQLITE_OPEN_MAIN_DB|SQLITE_OPEN_WAL)) && !(flags & SQLITE_OPEN_DELETEONCLOSE)){
         p->pcId=jvm_pc_open(p->zName,(flags & SQLITE_OPEN_WAL)?2:1);
         p->nameId=jvm_name_id(p->zName);   /* 이름 수가 유한한 파일만 intern (임시 파일 이름은 매번 새로움) */

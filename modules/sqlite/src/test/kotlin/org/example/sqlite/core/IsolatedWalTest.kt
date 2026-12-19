@@ -131,4 +131,22 @@ class IsolatedWalTest {
             }
         }
     }
+
+    @Test
+    fun `커넥션별 메모리 묶음이 연 파일은 다른 DataSource 가 ATTACH 하거나 따로 열 수 없다 (§24)`() {
+        val dir = Files.createTempDirectory("isoatt")
+        IsolatedWalGroup(dir, "b.db").use { g ->
+            g.connect().use { a -> g.connect().use { b ->   // 같은 묶음의 두 런타임은 같은 소유자라 함께 연다
+                assertEquals(0, a.exec("CREATE TABLE t(x)"))
+                assertEquals(0, b.exec("INSERT INTO t VALUES (1)"))
+            } }
+            kotlin.test.assertFailsWith<IllegalStateException> { SqliteDataSource(dir, "b.db") }
+            SqliteDataSource(dir, "a.db").use { ds ->
+                ds.getConnection().use { c ->
+                    kotlin.test.assertFailsWith<IllegalStateException> { c.execute("ATTACH '/db/b.db' AS b") }
+                }
+            }
+        }
+        SqliteDataSource(dir, "b.db").use { ds -> ds.getConnection().use { assertEquals(1L, it.queryLong("SELECT count(*) FROM t")) } }
+    }
 }

@@ -22,6 +22,11 @@ class IsolatedWalBenchTest {
         fun queryLong(sql: String): Long
     }
 
+    private companion object {
+        /** §25 비교용: `-Dsqlol.mem=BYTE_ARRAY` (기본 DIRECT_BUFFER). */
+        val benchMem: LinearMemory = System.getProperty("sqlol.mem")?.let { LinearMemory.valueOf(it) } ?: LinearMemory.DIRECT_BUFFER
+    }
+
     private interface Mode : AutoCloseable {
         val name: String
         fun connect(): Conn
@@ -31,7 +36,7 @@ class IsolatedWalBenchTest {
 
     private class SharedMode(dir: java.nio.file.Path) : Mode {
         override val name = "공유"
-        private val h = SqliteDataSource.openRuntimeHandle(dir, "b.db")
+        private val h = SqliteDataSource.openRuntimeHandle(dir, "b.db", linearMemory = benchMem)
         override fun connect(): Conn {
             val w = h.rt.newWorker(h.guestPath)
             return object : Conn {
@@ -49,7 +54,7 @@ class IsolatedWalBenchTest {
 
     private class IsoMode(dir: java.nio.file.Path) : Mode {
         override val name = "커넥션별"
-        val g = IsolatedWalGroup(dir, "b.db")
+        val g = IsolatedWalGroup(dir, "b.db", linearMemory = benchMem)
         private val byConn = HashMap<Conn, IsolatedWalGroup.Connection>()
         override fun connect(): Conn {
             val c = g.connect()

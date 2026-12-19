@@ -58,7 +58,7 @@ import kotlin.concurrent.write
  *   writer)가 굶는 것을 막는다. 플랫폼 스레드에선 콜백만 불리고 양보하지 않는다. 0 = 끔.
  */
 class JvmVfsRuntime internal constructor(
-    preopens: Map<String, Path>,
+    private val preopens: Map<String, Path>,
     val fixedHeapBytes: Int,
     guestThreads: Executor?,
     val yieldEveryOps: Int,
@@ -67,6 +67,7 @@ class JvmVfsRuntime internal constructor(
      * 아니면 커넥션별 메모리 모드(§21): 이 런타임이 커넥션 하나이고, 락·wal-index 원본·페이지 캐시만 [shared] 로 나눈다.
      */
     private val shared: SharedVfs?,
+    val linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
 ) : AutoCloseable {
 
     @JvmOverloads
@@ -75,7 +76,27 @@ class JvmVfsRuntime internal constructor(
         fixedHeapBytes: Int = 0,
         guestThreads: Executor? = null,
         yieldEveryOps: Int = 0,
-    ) : this(preopens, fixedHeapBytes, guestThreads, yieldEveryOps, null)
+        linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
+    ) : this(preopens, fixedHeapBytes, guestThreads, yieldEveryOps, null, linearMemory)
+
+    /**
+     * §24 파일 소유자 — 기본 모드는 이 런타임, 커넥션별 메모리 모드는 같은 파일을 나눠 여는 런타임 묶음([SharedVfs]).
+     */
+    private val fileOwner: Any get() = shared ?: this
+    /**
+     * guest 경로 → 호스트 실제 경로 (가장 긴 preopen 접두사 기준). preopen 밖이면 null (WASI 가 어차피 못 연다).
+     * §24 소유권 키 — guest 경로는 런타임마다 매핑이 달라 같은 파일을 가리키는지 알 수 없다.
+     */
+    internal fun hostPathOf(guest: String): Path? {
+        var best: Map.Entry<String, Path>? = null
+        for (e in preopens) {
+            val g = e.key.trimEnd('/')
+            if ((guest == g || guest.startsWith("$g/")) && (best == null || g.length > best.key.trimEnd('/').length)) best = e
+        }
+        val b = best ?: return null
+        val rest = guest.removePrefix(b.key.trimEnd('/')).trimStart('/')
+        return (if (rest.isEmpty()) b.value else b.value.resolve(rest)).toAbsolutePath().normalize()
+    }
 
     /** progress handler 로 실제 양보한 횟수 (진단·측정). */
     val vtYields = java.util.concurrent.atomic.LongAdder()
@@ -85,10 +106,16 @@ class JvmVfsRuntime internal constructor(
     private fun conn(raw: Long): Long = connTag or (raw and 0xffffffffL)
 
     /**
-     * 공유 linear memory — [ByteArrayMemory] 는 벌크가 원래 절대 인덱스(`System.arraycopy`)라
-     * position 상태가 없어 동시 접근 안전 (§9.1 함정 3 — ByteBufferMemory 한정 레이스라 래퍼 불필요).
+     * 공유 linear memory (§25). 기본 [DirectBufferMemory] — 절대 인덱스 벌크 + VarHandle 원자 연산.
+     * [ByteArrayMemory] 도 벌크는 안전하지만 JDK 22+ 에선 byte[] 뷰 VarHandle 이 int/long 원자 연산을 지원하지 않아
+     * 원자 연산(= SQLite 뮤텍스)이 전부 주소별 모니터로 간다. endive ByteBufferMemory 는 벌크가 공유 position 을 써서 쓰지 않는다.
      */
-    val mem: Memory = ByteArrayMemory(MemoryLimits(if (shared == null) INITIAL_PAGES else ISOLATED_INITIAL_PAGES, MAX_PAGES, true))
+    val mem: Memory = MemoryLimits(if (shared == null) INITIAL_PAGES else ISOLATED_INITIAL_PAGES, MAX_PAGES, true).let {
+        when (linearMemory) {
+            LinearMemory.BYTE_ARRAY -> ByteArrayMemory(it)
+            LinearMemory.DIRECT_BUFFER -> DirectBufferMemory(it)   // §25
+        }
+    }
 
     /** VFS 파일명 intern 표 (os_jvm.c `vfs.name_id`) — 락/shm 호출은 이름 대신 id 로 들어온다. */
     private val fileNames = FileNameTable()
@@ -245,6 +272,8 @@ class JvmVfsRuntime internal constructor(
         fun key(id: Long, z: Long): String = if (id != 0L) fileNames.name(id.toInt()) else cstr(null, z)
         val vfsImports = arrayOf(
             hf("name_id", 1) { i, a -> fileNames.intern(cstr(i, a[0])).toLong() },
+            // §24 메인 DB 소유권 — 같은 파일을 두 런타임(묶음)이 열지 못하게 (ATTACH 포함)
+            hf("open_main", 1) { i, a -> hostPathOf(cstr(i, a[0]))?.let { HostFileOwners.open(it, fileOwner) }?.toLong() ?: 0L },
             hf("lock", 4) { _, a -> locks.lock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
             hf("unlock", 4) { _, a -> locks.unlock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
             hf("check_reserved", 3) { _, a -> locks.checkReserved(conn(a[0]), key(a[1], a[2])).toLong() },
@@ -416,6 +445,9 @@ class JvmVfsRuntime internal constructor(
             .addFunction(threadSpawn)
             .addFunction(*vfsImports)
             .addFunction(shmBarrier)
+            .addFunction(HostFunction("vfs", "close_main", listOf(ValType.I32), emptyList<ValType>()) { i, a ->
+                hostPathOf(mem.cstr(a[0].toInt()).orEmpty())?.let { HostFileOwners.close(it, fileOwner) }; null
+            })
             .addFunction(*pageCacheImports)
             .addFunction(gcSink, udfHost, envHost)
             .addFunction(*callbackImports)

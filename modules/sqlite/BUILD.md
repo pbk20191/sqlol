@@ -1287,3 +1287,57 @@ SQLite 전역 상태·C 힙·WASI fd 표가 커넥션마다 따로라 여러 프
   - 공유 모드가 N=0 에서도 안 멈춘 건 writer 가 JVM 쪽에서 park 할 일이 적어서로 보인다 (커넥션별 모드는 wal-index 동기화 락에서 park). 추정.
 - 비용 (10만 행 스캔 쿼리 1건, 단일 스레드): 플랫폼 스레드는 N 과 무관 (870ms 안팎 — 콜백 비용이 잡음 수준). 가상 스레드는 경합이 없어도
   yield 자체 비용이 있어 N=1000 약 +7%, N=100 약 +35%. → 가상 스레드로 동시 부하를 돌린다면 N=1000 전후를 권장.
+
+
+## §24. ATTACH 안전 — JVM 전역 파일 소유권, 허용 디렉터리, 재진입 오류 (2026-12-19)
+
+- 문제: 런타임(= 공유 메모리 1개)마다 wal-index 와 잠금 테이블이 따로라, 다른 런타임이 연 파일을 ATTACH 하면 두 런타임이 서로의
+  잠금을 못 본다. 재현(이전 코드): a.db·b.db 같은 디렉터리, dsB 를 연 채 A 가 `ATTACH '/db/b.db'`, 양쪽이 각각 300행 쓰기 →
+  오류 없이 끝났는데 최종 count 300, integrity ok. **300행이 조용히 사라짐.**
+- 선택: 런타임 사이 wal-index 공유는 공유 메모리 모드에선 불가(§21 의 복제 동기화가 있어야 함). 대신 "한 JVM 안에서 한 파일은 한 런타임만"
+  을 ATTACH 까지 강제한다.
+  - `HostFileOwners`(JVM 전역, 키 = 호스트 절대 경로 normalize): 런타임은 자기 메인 파일을 pin. VFS `jOpen` 이 메인 DB 를 열 때
+    `vfs.open_main` import → 다른 런타임 소유면 `SQLITE_CANTOPEN` (즉시 "unable to open database"; BUSY 면 busy_timeout 동안 헛재시도),
+    처음 보는 파일이면 그 파일의 `DbOwnerLock`(다른 프로세스 배제)까지 잡고 이 런타임 소유로 등록. 같은 런타임 안 여러 커넥션은 refcount.
+    `jClose` → `vfs.close_main` 에서 0 이 되면 해제. DELETEONCLOSE(임시) 파일은 제외.
+  - 결과: 다른 DataSource 가 연 파일은 ATTACH 실패, ATTACH 해 둔 동안엔 그 파일로 `SqliteDataSource` 를 만들 수 없음(DbOwnerLock).
+- `SqliteOptions(attachDirs = listOf(dir))`: 그 디렉터리를 guest 경로 = 호스트 절대 경로로 preopen → `ATTACH '/abs/dir/x.db' AS x`.
+  기본은 DB 파일 디렉터리(`/db`)만.
+- 같은 커넥션 재진입(UDF·콜백 안에서 같은 커넥션으로 SQL): 오류로 막으려 했으나 JDBC 회귀 테스트(P0)가 이 패턴을 합법으로 쓰고 SQLite 도 허용한다.
+  대신 안전하게 만들었다. 이전 코드는 문장 캐시를 그대로 공유해 같은 SQL 재귀에서 바깥 stmt 를 안쪽이 reset → `bind rc=21 (MISUSE)`,
+  또 안쪽이 LRU(64) 를 밀어내면 step 중인 바깥 stmt 를 finalize (use-after-free) 할 수 있었다.
+  지금은 `Session.lease/release`: step 중인 stmt 는 빌린 표시, 같은 SQL 재진입은 캐시 밖 임시 stmt, 빌린 동안 밀려난 stmt 는 반납 때 finalize.
+- 테스트 `AttachSafetyTest` 4건: 같은 디렉터리 거절 + B 정상 / attachDirs 로 4 커넥션 ATTACH + 그동안 B 단독 열기 거절 + 4 스레드 × 200 동시 쓰기
+  → 다시 연 B 에 800행·distinct 800·integrity ok / 허용 안 한 디렉터리 거절 / 재진입(같은 SQL 재귀 fact(10), 바깥 행 순회 중 고유 SQL 150개로 캐시 밀어내기) 결과 정확.
+- 한계: 같은 프로세스의 다른 클래스로더·다른 JVM 은 `DbOwnerLock` 파일 잠금으로만 막는다. 런타임 사이 실제 공유가 필요하면 §21 의 SharedVfs 를 전역화해야 한다.
+
+
+## §25. linear memory 구현 — DirectBufferMemory 기본 (2026-12-19)
+
+- 발견 1 (endive `ByteBufferMemory`): 벌크 `write`/`readBytes` 가 `position(off); put/get(...)` 상대 연산. position 이 페이지(버퍼)마다
+  하나라 두 스레드가 같은 페이지에 벌크 접근하면 서로의 위치로 쓴다. 8 스레드가 페이지 0 의 서로 다른 64바이트 구간에 쓰기·읽기 2만 회 →
+  **800회 엇갈림** (`DirectBufferMemoryTest`). 원자 연산도 구현이 없어 `Memory` 기본값(`synchronized (lock(addr))`).
+- 발견 2 (endive `ByteArrayMemory`, 지금까지의 기본): JDK 22+ 에서 `MethodHandles.byteArrayViewVarHandle(int[]/long[]/short[])` 은
+  원자 접근 모드(getVolatile, CAS, getAndAdd …)를 **지원하지 않는다** (JDK 25 실측: isAccessModeSupported=false, 호출 시 UnsupportedOperationException).
+  그래서 ByteArrayMemory 의 int/long 원자 연산은 전부 `synchronized (waitStates.computeIfAbsent(addr, …))` — 주소 박싱 + CHM 조회 + 모니터,
+  그리고 원자 연산을 한 번이라도 한 주소마다 WaitState 가 영구히 남는다. SQLite 는 스레드 모드라 malloc·pcache·뮤텍스마다 원자 연산을 한다.
+  힙 `ByteBuffer` 도 원자 접근이 안 된다 ("Atomic access not supported for heap buffer"). direct ByteBuffer 는 된다 (정렬 필요).
+- `DirectBufferMemory` (Java, `org.example.sqlite.core`): 64KiB direct ByteBuffer 페이지. 모든 접근 절대 인덱스
+  (`put/get(int, byte[], int, int)`, `put(int, ByteBuffer, int, int)` = memmove, `getInt(off)`). 원자 = `byteBufferViewVarHandle` int/long,
+  byte/short = 감싸는 정렬 int 에 CAS 루프. wait/notify = 주소별 ReentrantLock+Condition (wait 하는 주소만). grow 는 페이지 추가 (복사 없음).
+  `SqliteOptions(linearMemory = DIRECT_BUFFER | BYTE_ARRAY)`, **기본 DIRECT_BUFFER**.
+- 측정 (4코어, JDK 25, 힙 2g, `MemoryBackendBenchTest`, `-Dsqlol.bench=true -Dsqlol.benchHeap=2g`):
+  | 부하 | BYTE_ARRAY | DIRECT_BUFFER |
+  |---|---|---|
+  | 10만 행, 8 커넥션 동시 (스캔 LIKE + ORDER BY + GROUP BY, 쿼리 48) | 32.6s, GC 499ms/143회, 힙 217MiB | **12.9s**, GC 100ms/19회, 힙 57MiB (+direct 20MiB) |
+  | 24 커넥션 (쿼리 216) | 168.5s, GC 2307ms/665회 | **63.6s**, GC 394ms/48회 (+direct 105MiB) |
+  | 64 커넥션 (쿼리 576) | 499.3s, GC 4876ms/2477회, 힙 500MiB | **173.2s**, GC 1093ms/91회, 힙 60MiB (+direct 333MiB) |
+  | 30만 행 큰 인메모리 정렬 (linear 32→79MiB grow) | 24.8s / 25.4s, GC 192·244회 | **9.2s / 8.8s**, GC 3회 |
+  | 마이크로: 순차 int 쓰기+읽기 16MiB×8 | **74ms** | 114ms |
+  | 마이크로: 4KiB 벌크 쓰기+읽기 256MiB×2 | **54ms** | 86ms |
+  | 마이크로: 원자 증가 8M (8 스레드 경합) | 720ms | **171ms** |
+  | 마이크로: grow 1페이지 × 4096 | 81ms | 83ms |
+  - 순수 메모리 접근은 byte[] 가 1.5배쯤 빠르지만, 실제 부하는 원자 연산(모니터)이 지배해 DIRECT_BUFFER 가 2.6~2.9배 빠르다.
+  - grow 비용: 둘 다 페이지 배열이라 큰 배열 복사가 없다 (같음).
+  - 앞 절(§21~§23)의 처리량 숫자는 BYTE_ARRAY 기준이었다.
+- 주의: direct 메모리는 `-XX:MaxDirectMemorySize`(기본 = 최대 힙) 한도 안. 런타임을 닫아도 GC 가 Cleaner 를 돌려야 반환된다.

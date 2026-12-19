@@ -20,9 +20,13 @@ internal class IsolatedWalGroup(
     private val fileName: String,
     /** §23 가상 스레드 양보 간격 (0 = 끔). */
     private val yieldEveryOps: Int = 0,
+    /** §25 linear memory 구현 (커넥션마다 하나). */
+    private val linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
 ) : AutoCloseable {
     val shared = SharedVfs()
     private val ownerLock = DbOwnerLock.acquire(hostDir, fileName)
+    /** §24 이 묶음의 런타임들은 같은 파일을 한 소유자(shared)로 연다 — 다른 DataSource 의 ATTACH 는 거절. */
+    private val mainFile = hostDir.resolve(fileName).also { HostFileOwners.pin(it, shared) }
     private val tmp: Path = hostDir.resolve(".tmp").also { Files.createDirectories(it) }
     private val open = ConcurrentHashMap.newKeySet<Connection>()
     private val closed = AtomicBoolean(false)
@@ -30,19 +34,19 @@ internal class IsolatedWalGroup(
 
     init {
         try {
-            JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), 0, null, 0, shared).use { rt ->   // 파일 선-생성 + WAL 영속화
+            JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), 0, null, 0, shared, linearMemory).use { rt ->   // 파일 선-생성 + WAL 영속화
                 val db = rt.openDb(guestPath)
                 rt.exec(db, "PRAGMA journal_mode=WAL")
                 rt.closeDb(db)
             }
         } catch (t: Throwable) {
-            ownerLock.close(); throw t
+            HostFileOwners.unpin(mainFile, shared); ownerLock.close(); throw t
         }
     }
 
     fun connect(): Connection {
         check(!closed.get()) { "group closed" }
-        val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), 0, null, yieldEveryOps, shared)
+        val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), 0, null, yieldEveryOps, shared, linearMemory)
         try {
             // 기본 모드와 같은 실행 경로: 워커(child 인스턴스 + 그 WAL 커넥션, busy_timeout=5000)를 쓴다.
             // 다른 점은 그 워커가 기대는 메모리가 이 커넥션 전용이라는 것뿐.
@@ -87,6 +91,7 @@ internal class IsolatedWalGroup(
         try {
             open.toList().forEach { runCatching { it.close() } }
         } finally {
+            HostFileOwners.unpin(mainFile, shared)
             ownerLock.close()
         }
     }

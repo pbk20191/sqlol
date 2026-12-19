@@ -1,6 +1,16 @@
 package org.example.sqlite.core
 
 /** 임시 파일(sorter 스필, 임시 테이블/인덱스, VACUUM, statement 저널)을 어디에 둘지. */
+/**
+ * linear memory 구현 (§25). 둘 다 64KiB 페이지 배열이라 grow 는 기존 내용을 복사하지 않는다.
+ * - [DIRECT_BUFFER] (기본): [DirectBufferMemory] — 힙 밖 direct ByteBuffer 페이지, 절대 인덱스 벌크, 원자 연산 VarHandle.
+ *   힙 밖이라 `-XX:MaxDirectMemorySize`(기본 = 최대 힙) 안에 들어야 하고, 런타임을 닫은 뒤 GC 가 돌아야 반환된다.
+ * - [BYTE_ARRAY]: endive `ByteArrayMemory` — JVM 힙 `byte[]` 페이지. 순차 접근은 조금 빠르지만 JDK 22+ 에선
+ *   int/long 원자 연산이 주소별 모니터라 SQLite 뮤텍스가 많은 부하에서 2.6~2.9배 느리다.
+ *   (endive `ByteBufferMemory` 는 벌크가 공유 position 을 써서 병렬 접근 시 오염되므로 쓰지 않는다.)
+ */
+enum class LinearMemory { BYTE_ARRAY, DIRECT_BUFFER }
+
 enum class TempStore {
     /** `<hostDir>/.tmp` 디스크 디렉터리 (기존 동작). */
     DISK,
@@ -29,6 +39,9 @@ enum class TempStore {
  *   돌 수 있어야 한다 (caller-runs·꽉 찬 고정 풀은 교착). 워커 커넥션 자체는 스레드를 쓰지 않는다 (§22).
  * @param yieldEveryOps 0 보다 크면 SQLite VM 명령 이 개수마다, 호출 스레드가 가상 스레드일 때 `Thread.yield()` (§23).
  *   가상 스레드 여러 개가 쿼리를 쉬지 않고 돌릴 때 다른 가상 스레드가 캐리어를 못 얻어 굶는 것을 막는다. 0 = 끔.
+ * @param attachDirs `ATTACH` 를 허용할 호스트 디렉터리 (§24). guest 경로가 호스트 절대 경로와 같아서
+ *   `ATTACH '/abs/dir/other.db' AS o` 처럼 쓴다. 기본은 DB 파일이 있는 디렉터리(guest `/db`)만. 붙인 파일도 소유권을 거치므로
+ *   다른 DataSource 가 연 파일은 ATTACH 가 실패하고(SQLITE_BUSY), ATTACH 해 둔 동안엔 그 파일을 따로 열 수 없다.
  */
 data class SqliteOptions @JvmOverloads constructor(
     val tempStore: TempStore = TempStore.DISK,
@@ -37,6 +50,8 @@ data class SqliteOptions @JvmOverloads constructor(
     val fixedHeapMiB: Int? = null,
     val guestThreads: java.util.concurrent.Executor? = null,
     val yieldEveryOps: Int = 0,
+    val attachDirs: List<java.nio.file.Path> = emptyList(),
+    val linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
 ) {
     init {
         require(cacheSizeKiB == null || cacheSizeKiB > 0) { "cacheSizeKiB must be > 0" }
