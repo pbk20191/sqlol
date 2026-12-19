@@ -34,7 +34,7 @@ class SqliteDataSource @JvmOverloads constructor(
 ) : AutoCloseable {
 
     private val handle: RuntimeHandle =
-        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0)
+        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads)
     internal val rt: JvmVfsRuntime get() = handle.rt
     private val connections = ConcurrentHashMap.newKeySet<SqliteConnection>()
     private val closed = AtomicBoolean(false)
@@ -142,13 +142,15 @@ class SqliteDataSource @JvmOverloads constructor(
             fileName: String,
             tempStore: TempStore = TempStore.DISK,
             fixedHeapMiB: Int = 0,
-        ): IRuntimeHandle = openRuntimeHandle(hostDir, fileName, tempStore, fixedHeapMiB)
+            guestThreads: java.util.concurrent.Executor? = null,
+        ): IRuntimeHandle = openRuntimeHandle(hostDir, fileName, tempStore, fixedHeapMiB, guestThreads)
 
         internal fun openRuntimeHandle(
             hostDir: Path,
             fileName: String,
             tempStore: TempStore = TempStore.DISK,
             fixedHeapMiB: Int = 0,
+            guestThreads: java.util.concurrent.Executor? = null,
         ): RuntimeHandle {
             val ownerLock = DbOwnerLock.acquire(hostDir, fileName)
             var tmpFs: java.nio.file.FileSystem? = null
@@ -157,7 +159,7 @@ class SqliteDataSource @JvmOverloads constructor(
                     TempStore.DISK -> hostDir.resolve(".tmp").also { Files.createDirectories(it) }
                     TempStore.JVM_HEAP -> heapTmpDir().also { tmpFs = it.fileSystem }
                 }
-                val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), fixedHeapMiB * 1024 * 1024)
+                val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), fixedHeapMiB * 1024 * 1024, guestThreads)
                 try {
                     val guestPath = "/db/$fileName"
                     val init = rt.openDb(guestPath)

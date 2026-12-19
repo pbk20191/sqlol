@@ -24,12 +24,16 @@ enum class TempStore {
  *   모든 커넥션의 SQLite 할당이 시작 때 한 번 잡은 풀 안에서 돌아 선형 메모리가 더 커지지 않는다.
  *   풀의 3/4 에서 soft heap limit 이 걸려 페이지 캐시가 스스로 줄고, 그 미스는 [jvmPageCache] 가 받는다.
  *   주의: 한 번에 풀의 절반 이상인 할당(예: 풀만 한 BLOB 하나)은 SQLITE_NOMEM 이 된다.
+ * @param guestThreads SQLite 가 스스로 만드는 스레드(`PRAGMA threads` 의 정렬 보조 스레드)를 돌릴 실행기 —
+ *   bring your own thread. null = 런타임이 가상 스레드로 돌린다. 넘긴 실행기는 닫지 않는다. 작업이 끝까지 동시에
+ *   돌 수 있어야 한다 (caller-runs·꽉 찬 고정 풀은 교착). 워커 커넥션 자체는 스레드를 쓰지 않는다 (§22).
  */
 data class SqliteOptions @JvmOverloads constructor(
     val tempStore: TempStore = TempStore.DISK,
     val cacheSizeKiB: Int? = null,
     val jvmPageCache: Boolean = true,
     val fixedHeapMiB: Int? = null,
+    val guestThreads: java.util.concurrent.Executor? = null,
 ) {
     init {
         require(cacheSizeKiB == null || cacheSizeKiB > 0) { "cacheSizeKiB must be > 0" }
