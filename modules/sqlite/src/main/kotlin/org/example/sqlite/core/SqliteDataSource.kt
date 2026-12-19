@@ -391,6 +391,13 @@ class SqliteConnection internal constructor(
         check(rc == 0) { "create module rc=$rc: $name" }
     }
 
+    /**
+     * 람다 테이블 값 함수 (§30): `SELECT * FROM name(arg1, arg2)`. [columns] = 출력 컬럼, [params] = 인자 (순서대로,
+     * 기본값이 있으면 생략 가능). [fn] 은 filter 마다 불려 행을 만든다 — 이 커넥션의 워커 스레드에서.
+     */
+    fun createTableFunction(name: String, columns: List<String>, params: List<TableParam>, fn: SqlTableFunction) =
+        createModule(name, TableFunctionModule(name, columns, params, fn), eponymousOnly = true)
+
     /** 모듈 제거. 이미 연결된 테이블은 커넥션이 놓을 때까지 남는다 (SQLite 시맨틱). */
     fun dropModule(name: String) {
         val rc = submitTask { s -> s.dropModule(name) }
