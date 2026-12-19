@@ -1,6 +1,16 @@
 package org.example.sqlite.core
 
 /** 임시 파일(sorter 스필, 임시 테이블/인덱스, VACUUM, statement 저널)을 어디에 둘지. */
+/**
+ * linear memory 구현 (§25). 둘 다 64KiB 페이지 배열이라 grow 는 기존 내용을 복사하지 않는다.
+ * - [DIRECT_BUFFER] (기본): [DirectBufferMemory] — 힙 밖 direct ByteBuffer 페이지, 절대 인덱스 벌크, 원자 연산 VarHandle.
+ *   힙 밖이라 `-XX:MaxDirectMemorySize`(기본 = 최대 힙) 안에 들어야 하고, 런타임을 닫은 뒤 GC 가 돌아야 반환된다.
+ * - [BYTE_ARRAY]: endive `ByteArrayMemory` — JVM 힙 `byte[]` 페이지. 순차 접근은 조금 빠르지만 JDK 22+ 에선
+ *   int/long 원자 연산이 주소별 모니터라 SQLite 뮤텍스가 많은 부하에서 2.6~2.9배 느리다.
+ *   (endive `ByteBufferMemory` 는 벌크가 공유 position 을 써서 병렬 접근 시 오염되므로 쓰지 않는다.)
+ */
+enum class LinearMemory { BYTE_ARRAY, DIRECT_BUFFER }
+
 enum class TempStore {
     /** `<hostDir>/.tmp` 디스크 디렉터리 (기존 동작). */
     DISK,
@@ -41,6 +51,7 @@ data class SqliteOptions @JvmOverloads constructor(
     val guestThreads: java.util.concurrent.Executor? = null,
     val yieldEveryOps: Int = 0,
     val attachDirs: List<java.nio.file.Path> = emptyList(),
+    val linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
 ) {
     init {
         require(cacheSizeKiB == null || cacheSizeKiB > 0) { "cacheSizeKiB must be > 0" }

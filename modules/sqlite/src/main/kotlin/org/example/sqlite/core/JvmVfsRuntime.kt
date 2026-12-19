@@ -62,6 +62,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
     val fixedHeapBytes: Int = 0,
     guestThreads: Executor? = null,
     val yieldEveryOps: Int = 0,
+    val linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
 ) : AutoCloseable {
 
     /**
@@ -83,10 +84,16 @@ class JvmVfsRuntime @JvmOverloads constructor(
     val vtYields = java.util.concurrent.atomic.LongAdder()
 
     /**
-     * 공유 linear memory — [ByteArrayMemory] 는 벌크가 원래 절대 인덱스(`System.arraycopy`)라
-     * position 상태가 없어 동시 접근 안전 (§9.1 함정 3 — ByteBufferMemory 한정 레이스라 래퍼 불필요).
+     * 공유 linear memory (§25). 기본 [DirectBufferMemory] — 절대 인덱스 벌크 + VarHandle 원자 연산.
+     * [ByteArrayMemory] 도 벌크는 안전하지만 JDK 22+ 에선 byte[] 뷰 VarHandle 이 int/long 원자 연산을 지원하지 않아
+     * 원자 연산(= SQLite 뮤텍스)이 전부 주소별 모니터로 간다. endive ByteBufferMemory 는 벌크가 공유 position 을 써서 쓰지 않는다.
      */
-    val mem: Memory = ByteArrayMemory(MemoryLimits(INITIAL_PAGES, MAX_PAGES, true))
+    val mem: Memory = MemoryLimits(INITIAL_PAGES, MAX_PAGES, true).let {
+        when (linearMemory) {
+            LinearMemory.BYTE_ARRAY -> ByteArrayMemory(it)
+            LinearMemory.DIRECT_BUFFER -> DirectBufferMemory(it)   // §25
+        }
+    }
 
     /** VFS 파일명 intern 표 (os_jvm.c `vfs.name_id`) — 락/shm 호출은 이름 대신 id 로 들어온다. */
     private val fileNames = FileNameTable()
