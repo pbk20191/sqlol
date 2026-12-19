@@ -1,6 +1,5 @@
 package org.example.sqlite.core
 
-import run.endive.runtime.ByteArrayMemory
 import run.endive.runtime.ByteBufferMemory
 import run.endive.runtime.Memory
 import run.endive.wasm.types.MemoryLimits
@@ -9,9 +8,11 @@ import java.util.concurrent.CyclicBarrier
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import run.endive.runtime.WasmRuntimeException
 
-/** §25 DirectBufferMemory — 병렬 벌크 접근, 좁은 원자 연산, 실제 DB 실행. */
-class DirectBufferMemoryTest {
+/** §25/§29 linear memory (NioBufferMemory, SegmentMemory) — 병렬 벌크 접근, 좁은 원자 연산, 실제 DB 실행. */
+class NioBufferMemoryTest {
     private fun lim() = MemoryLimits(4, 64, true)
 
     /** 8 스레드가 **같은 페이지**의 서로 다른 구간에 벌크 쓰기·읽기를 반복 — 엇갈린 바이트 수. */
@@ -40,21 +41,43 @@ class DirectBufferMemoryTest {
     }
 
     @Test
-    fun `병렬 벌크 접근 - endive ByteBufferMemory 는 섞이고 DirectBufferMemory·ByteArrayMemory 는 정확`() {
+    fun `병렬 벌크 접근 - endive ByteBufferMemory 는 섞이고 NioBufferMemory·SegmentMemory 는 정확`() {
         val endiveBuf = bulkRace(ByteBufferMemory(lim()))
-        val direct = bulkRace(DirectBufferMemory(lim()))
-        val array = bulkRace(ByteArrayMemory(lim()))
-        val heap = bulkRace(HeapMemory(lim()))
-        println("[bulk-race] 엇갈림 — endive ByteBufferMemory=$endiveBuf DirectBufferMemory=$direct ByteArrayMemory=$array HeapMemory=$heap")
-        assertEquals(0, direct)
-        assertEquals(0, heap)
-        assertEquals(0, array)
+        val nio = bulkRace(NioBufferMemory(lim()))
+        val seg = bulkRace(SegmentMemory(lim()))
+        println("[bulk-race] 엇갈림 — endive ByteBufferMemory=$endiveBuf NioBufferMemory=$nio SegmentMemory=$seg")
+        assertEquals(0, nio)
+        assertEquals(0, seg)
     }
 
     @Test
     fun `좁은 원자 연산과 int 원자 연산이 서로 이웃 바이트를 깨지 않는다`() {
-        narrowAtomics(DirectBufferMemory(lim()))
-        narrowAtomics(HeapMemory(lim()))
+        narrowAtomics(NioBufferMemory(lim()))
+        narrowAtomics(SegmentMemory(lim()))
+    }
+
+    @Test
+    fun `SegmentMemory - 어긋난 원자 연산과 경계 밖 접근은 wasm trap, 페이지 경계 걸친 일반 접근은 LE`() {
+        for (m in listOf<Memory>(SegmentMemory(lim()), NioBufferMemory(lim()))) {
+            assertFailsWith<WasmRuntimeException> { m.atomicAddInt(2, 1) }
+            assertFailsWith<WasmRuntimeException> { m.atomicCmpxchgLong(4, 0, 1) }
+            assertFailsWith<WasmRuntimeException> { m.atomicAddShort(1, 1) }
+            assertFailsWith<WasmRuntimeException> { m.readInt(4 * 65536 - 2) }
+            assertFailsWith<WasmRuntimeException> { m.read(4 * 65536) }
+            assertFailsWith<WasmRuntimeException> { m.atomicReadInt(4 * 65536) }
+            m.writeLong(65536 - 3, 0x0807060504030201L)          // 페이지 0/1 경계 걸침
+            assertEquals(0x0807060504030201L, m.readLong(65536 - 3))
+            assertEquals(0x04.toByte(), m.read(65536))
+            m.writeI32(13, 0x11223344)                              // 정렬 안 된 일반 쓰기
+            assertEquals(0x44.toByte(), m.read(13))
+            assertEquals(0x11223344, m.readInt(13))
+            m.atomicWriteInt(16, -2)
+            assertEquals(-2, m.readInt(16))
+            assertEquals(4, m.grow(2)); assertEquals(6, m.pages())
+            m.fill(7, 65536 * 4 + 10, 65536 * 6)
+            assertEquals(7.toByte(), m.read(65536 * 6 - 1))
+            assertEquals(0.toByte(), m.read(65536 * 4 + 9))
+        }
     }
 
     private fun narrowAtomics(m: Memory) {
@@ -84,9 +107,26 @@ class DirectBufferMemoryTest {
     }
 
     @Test
-    fun `DirectBufferMemory·HeapMemory 로 실제 DB - 동시 쓰기 4 스레드 후 무결성`() {
+    fun `DIRECT_BUFFER·HEAP 로 실제 DB - 동시 쓰기 4 스레드 후 무결성`() {
         realDb(LinearMemory.DIRECT_BUFFER)
         realDb(LinearMemory.HEAP)
+    }
+
+    @Test
+    fun `NioBufferMemory HEAP 페이지 - 원자 미지원 JVM 에선 공유 거부, 비공유는 일반 접근으로 동작`() {
+        println("[NioBufferMemory] ${NioBufferMemory.capabilities()}")
+        val nonShared = NioBufferMemory(MemoryLimits(4, 64, false), NioBufferMemory.Pages.HEAP)
+        assertEquals(7, nonShared.atomicAddInt(8, 3).let { nonShared.atomicAddInt(8, 4) + 4 })
+        assertEquals(2.toByte(), nonShared.atomicCmpxchgByte(9, 0, 2).let { nonShared.atomicReadByte(9) })
+        assertEquals(0x207L, nonShared.atomicReadLong(8))
+        assertFailsWith<WasmRuntimeException> { nonShared.atomicAddInt(10, 1) }
+        if (NioBufferMemory.HEAP_ATOMICS) {
+            val shared = NioBufferMemory(lim(), NioBufferMemory.Pages.HEAP)
+            assertEquals(0, bulkRace(shared))
+            narrowAtomics(shared)
+        } else {
+            assertFailsWith<UnsupportedOperationException> { NioBufferMemory(lim(), NioBufferMemory.Pages.HEAP) }
+        }
     }
 
     private fun realDb(kind: LinearMemory) {

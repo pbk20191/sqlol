@@ -23,7 +23,7 @@ class IsolatedWalBenchTest {
     }
 
     private companion object {
-        /** §25/§26 비교용: `-Dsqlol.mem=BYTE_ARRAY|DIRECT_BUFFER|HEAP` (기본 DIRECT_BUFFER, 두 모드 모두에 적용). */
+        /** §25/§26 비교용: `-Dsqlol.mem=DIRECT_BUFFER|HEAP` (기본 DIRECT_BUFFER, 두 모드 모두에 적용). */
         val benchMem: LinearMemory = System.getProperty("sqlol.mem")?.let { LinearMemory.valueOf(it) } ?: LinearMemory.DIRECT_BUFFER
     }
 

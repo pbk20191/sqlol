@@ -31,7 +31,7 @@ class FixedHeapTest {
     /** 커넥션마다: 전체 스캔 합계 + 정렬(키 순 상위 1개) — 페이지 캐시와 sorter 를 같이 압박. */
     private fun workload(ds: SqliteDataSource, conns: Int, expect: Long, minKey: String) {
         val cs = List(conns) { ds.getConnection() }
-        val pool = Executors.newFixedThreadPool(conns)
+        val pool = Executors.newFixedThreadPool(conns, Thread.ofVirtual().factory())
         try {
             repeat(2) {
                 cs.map { c ->
@@ -71,8 +71,8 @@ class FixedHeapTest {
         org.junit.jupiter.api.Assumptions.assumeTrue(MemoryMode.default() == MemoryMode.SHARED)
         val rows = 8_000; val conns = 24
         val heapTmp = TempStore.JVM_HEAP
-        val d = run(SqliteOptions(tempStore = heapTmp), rows, conns)
-        val f = run(SqliteOptions(tempStore = heapTmp, fixedHeapMiB = 8), rows, conns)
+        val d = run(SqliteOptions(tempStore = heapTmp, yieldEveryOps = 1000), rows, conns)
+        val f = run(SqliteOptions(tempStore = heapTmp, fixedHeapMiB = 8, yieldEveryOps = 1000), rows, conns)
         println("linear memory (MiB, 시작→적재 후→부하 후): dlmalloc ${d.start / mib}→${d.beforeLoad / mib}→${d.after / mib} (${d.note}) | " +
             "memsys5 8MiB ${f.start / mib}→${f.beforeLoad / mib}→${f.after / mib} (${f.note})")
         assertTrue(d.after - d.start >= 16 * mib, "대조군이 커지지 않음 — 데이터/커넥션이 작다")
@@ -108,7 +108,7 @@ class FixedHeapTest {
                     "INSERT INTO acct SELECT x, 1000, randomblob(1500) FROM c")
             }
             val total = 2000L * 1000
-            val pool = Executors.newFixedThreadPool(6)
+            val pool = Executors.newFixedThreadPool(6, Thread.ofVirtual().factory())
             try {
                 val writers = (0 until 2).map { w ->
                     pool.submit(Callable {

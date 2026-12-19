@@ -1314,15 +1314,15 @@ SQLite 전역 상태·C 힙·WASI fd 표가 커넥션마다 따로라 여러 프
 
 ## §25. linear memory 구현 — DirectBufferMemory 기본 (2026-12-19)
 
-- 발견 1 (endive `ByteBufferMemory`): 벌크 `write`/`readBytes` 가 `position(off); put/get(...)` 상대 연산. position 이 페이지(버퍼)마다
+- 발견 1 (endive `ByteBufferMemory`): 벌크 `write`/`readBytes` 가 `position(off); put/get(...)` 상대 연산. position 이 페이지 (버퍼)마다
   하나라 두 스레드가 같은 페이지에 벌크 접근하면 서로의 위치로 쓴다. 8 스레드가 페이지 0 의 서로 다른 64바이트 구간에 쓰기·읽기 2만 회 →
-  **800회 엇갈림** (`DirectBufferMemoryTest`). 원자 연산도 구현이 없어 `Memory` 기본값(`synchronized (lock(addr))`).
+  **800회 엇갈림** (`NioBufferMemoryTest`). 원자 연산도 구현이 없어 `Memory` 기본값 (`synchronized (lock(addr))`).
 - 발견 2 (endive `ByteArrayMemory`, 지금까지의 기본): JDK 22+ 에서 `MethodHandles.byteArrayViewVarHandle(int[]/long[]/short[])` 은
   원자 접근 모드(getVolatile, CAS, getAndAdd …)를 **지원하지 않는다** (JDK 25 실측: isAccessModeSupported=false, 호출 시 UnsupportedOperationException).
   그래서 ByteArrayMemory 의 int/long 원자 연산은 전부 `synchronized (waitStates.computeIfAbsent(addr, …))` — 주소 박싱 + CHM 조회 + 모니터,
   그리고 원자 연산을 한 번이라도 한 주소마다 WaitState 가 영구히 남는다. SQLite 는 스레드 모드라 malloc·pcache·뮤텍스마다 원자 연산을 한다.
   힙 `ByteBuffer` 도 원자 접근이 안 된다 ("Atomic access not supported for heap buffer"). direct ByteBuffer 는 된다 (정렬 필요).
-- `DirectBufferMemory` (Java, `org.example.sqlite.core`): 64KiB direct ByteBuffer 페이지. 모든 접근 절대 인덱스
+- `NioBufferMemory` (Java, `org.example.sqlite.core`): 64KiB direct ByteBuffer 페이지. 모든 접근 절대 인덱스
   (`put/get(int, byte[], int, int)`, `put(int, ByteBuffer, int, int)` = memmove, `getInt(off)`). 원자 = `byteBufferViewVarHandle` int/long,
   byte/short = 감싸는 정렬 int 에 CAS 루프. wait/notify = 주소별 ReentrantLock+Condition (wait 하는 주소만). grow 는 페이지 추가 (복사 없음).
   `SqliteOptions(linearMemory = DIRECT_BUFFER | BYTE_ARRAY)`, **기본 DIRECT_BUFFER**.
@@ -1517,3 +1517,33 @@ endive 를 1.1.0 으로 올렸다 (코드 변경 없음, 전체 테스트·주�
   런타임 컴파일로 내장 함수와 같은 속도가 나온다.
 - 서드파티 실물 확장(sqlite-vec 등)은 여전히 (a) 정적 링크가 맞다 — 장벽 1·2 가 그대로라서.
 - 앱 전용 로직은 계속 (c) Java 확장.
+
+## §29. linear memory 정리 — NioBufferMemory(direct) + SegmentMemory(heap) 둘만 (2026-12-19, per-conn-memory)
+
+**왜 힙 원자 연산이 막혔나** — JDK 22+ (JDK-8318966) 에서 heap `ByteBuffer`/`byte[]` 뷰 VarHandle 의 원자 접근이 제거됐다
+(배열 원소 정렬 보장이 1 이라서). JDK 21 에선 정렬만 맞으면 된다 (Corretto 21 실측: getAndAdd/CAS OK, 23 은 "Atomic access not supported for heap buffer").
+`MemorySegment.ofArray(byte[])` 도 정렬 1 이라 `JAVA_INT` 원자 접근이 alignment 오류. **`ofArray(long[])` 는 8바이트 정렬이라 int/long 원자 접근이 된다.**
+`ofArray(long[]).asByteBuffer()` 는 UnsupportedOperationException ("Not an address to an heap-allocated byte array") — ByteBuffer 로 되돌릴 수 없다.
+세그먼트 VarHandle 은 byte/short 원자 RMW, `*_UNALIGNED` 레이아웃의 RMW 를 지원하지 않는다 → 좁은 원자 연산은 감싸는 int 에 CAS.
+
+**구현 (LinearMemory 5개 → 2개)**
+| 옵션 | 클래스 | 페이지 | 최저 JVM |
+|---|---|---|---|
+| `DIRECT_BUFFER` (공유 모드 기본) | `NioBufferMemory` (구 DirectBufferMemory) | direct ByteBuffer | **11** |
+| `HEAP` (커넥션별 모드 기본) | `SegmentMemory` (신규) | `long[]` MemorySegment | 22 |
+- 제거: `BYTE_ARRAY`(endive ByteArrayMemory), §26 `HeapMemory`(줄무늬 락), `HEAP_BUFFER`, off-heap SegmentMemory (direct ByteBuffer 와 같은 일).
+- `NioBufferMemory` 는 `src/compat/java` 소스셋에서 `--release 11` 로 따로 컴파일 (모듈 나머지는 25). 생성자 옵션 `Pages.DIRECT | HEAP`.
+  - 절대 벌크 `get/put(int, byte[], …)` (13+), `put(int, ByteBuffer, …)` (16+) 는 `MethodHandles.publicLookup()` 으로 클래스 초기화 때 찾아
+    `static final` (invokeExact). 없으면 호출마다 `duplicate()` 뷰 — 공유 position 없음. JDK 25 마이크로벤치에서 직접 호출 대비 손해 없음.
+  - `Pages.HEAP` + 공유 메모리는 heap 원자 접근이 되는 JVM(11~21)에서만, 22+ 면 생성 시 UnsupportedOperationException.
+    비공유면 원자 연산 = 일반 접근 (스레드 하나). `capabilities()` 로 고른 경로 확인.
+  - JDK 11/17/21/23/27 독립 하네스 (8스레드 벌크 경합, 좁은/넓은 원자 경합, 페이지 걸친 겹침 copy·fill·LE, trap) 전부 통과.
+- 두 구현 모두 어긋난 원자 연산은 `WasmRuntimeException("unaligned atomic")`, `lock(int)` 은 도달 불가 (Memory 기본 원자 연산만 부르는데 전부 덮음).
+
+**측정** (`MemoryBackendBenchTest`, 동시 커넥션 스캔+정렬+GROUP BY, JDK 25, 1회)
+| | DIRECT_BUFFER | 구 HEAP(줄무늬) | SegmentMemory | off-heap Segment |
+|---|---|---|---|---|
+| C=8 | 5.95s | 6.51s | 5.97s | 5.82s |
+| C=24 | 25.3s | 26.7s | 24.9s | 25.4s |
+| C=64 | 64.8s, GC 1053ms/133회 | 129.7s, GC 1705ms/734회 | 67.1s, **GC 435ms/55회** | 68.1s |
+- 마이크로: 경합 원자 증가 8M 은 줄무늬 락(72ms)이 CAS(347~446ms)보다 빠르지만, 실부하(C=64)에선 SegmentMemory 가 2배 빠르다.

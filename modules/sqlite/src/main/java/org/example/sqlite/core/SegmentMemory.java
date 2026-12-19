@@ -3,12 +3,13 @@ package org.example.sqlite.core;
 import static java.lang.Math.min;
 import static run.endive.runtime.ConstantEvaluators.computeConstantValue;
 
-import java.lang.invoke.MethodHandles;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import run.endive.runtime.Instance;
 import run.endive.runtime.Memory;
@@ -22,37 +23,52 @@ import run.endive.wasm.types.MemoryLimits;
 import run.endive.wasm.types.PassiveDataSegment;
 
 /**
- * 힙 byte[] linear memory, 원자 연산은 주소 구간별 j.u.c 락 (BUILD §26).
+ * JVM 힙 linear memory — 페이지 = {@code long[]} 를 감싼 MemorySegment, 원자 연산 락 없음 (JDK 22+).
+ * 힙 밖이 필요하면 {@link NioBufferMemory} (direct ByteBuffer 가 같은 일을 한다 — 별도 off-heap 세그먼트 구현은 두지 않는다).
  *
- * <p>JDK 22+ 에선 byte[] 뷰 VarHandle 이 int/long 원자 접근을 지원하지 않고(endive ByteArrayMemory 가 주소별 모니터로 가는 이유),
- * 힙 ByteBuffer 도 원자 접근이 막혀 있다. 그래서 원자 연산만 64개 {@link ReentrantLock} 줄무늬(8바이트 블록 단위)로 감싼다.
- * 같은 8바이트 안의 byte/short/int/long 원자 연산은 같은 락이라 서로 원자적이다. 일반 읽기·쓰기는 락 없이 byte[] 뷰 VarHandle.
+ * <p>JDK 22+ 에서 힙 원자 접근이 막히는 이유는 정렬이다: {@code byte[]} 힙 세그먼트의 최대 정렬은 1 이라
+ * {@code JAVA_INT}/{@code JAVA_LONG} 원자 접근이 "incompatible with alignment constraint" 로 거부되고,
+ * 힙 ByteBuffer 는 아예 "Atomic access not supported for heap buffer". {@code long[]} 로 만든 힙 세그먼트는
+ * 8바이트 정렬이 보장되므로 int/long 원자 연산이 락 없이 VarHandle 로 된다.
+ * {@code ofArray(long[]).asByteBuffer()} 는 UnsupportedOperationException 이라 ByteBuffer 로 되돌리지 않는다.
  *
- * <p>커넥션별 메모리 모드(§21)처럼 한 메모리를 사실상 한 스레드가 쓰면 락은 경합 없는 CAS 한 번이다.
- * 페이지가 JVM 힙에 있으니 런타임을 닫으면 GC 가 바로 가져간다 (direct 메모리처럼 Cleaner 를 기다리지 않는다).
+ * <ul>
+ *   <li>일반 읽기·쓰기 = {@code *_UNALIGNED} LE 레이아웃 (wasm 은 정렬 안 된 load/store 허용).</li>
+ *   <li>원자 = 정렬 {@code JAVA_INT}/{@code JAVA_LONG} LE VarHandle. 어긋난 주소는 직접 검사해 trap.
+ *       byte/short 원자 RMW 는 세그먼트 VarHandle 이 지원하지 않아 감싸는 정렬 int 에 CAS 루프.</li>
+ *   <li>벌크 = {@link MemorySegment#copy} (같은 세그먼트 겹침은 memmove), fill = {@link MemorySegment#fill}.</li>
+ *   <li>grow 는 페이지를 덧붙이기만 한다. wait/notify 는 주소별 ReentrantLock+Condition.</li>
+ * </ul>
+ * 바이트 순서는 항상 LE 레이아웃으로만 접근한다 — 바탕 {@code long[]} 를 long 으로 직접 읽지 말 것.
  */
-public final class HeapMemory implements Memory {
+public final class SegmentMemory implements Memory {
     private static final int PAGE_SHIFT = 16;
     private static final int PAGE_MASK = PAGE_SIZE - 1;
-    private static final VarHandle SHORT = MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.LITTLE_ENDIAN);
-    private static final VarHandle INT = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
-    private static final VarHandle LONG = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
-    private static final int STRIPES = 64; // 2의 거듭제곱
+    private static final ByteOrder LE = ByteOrder.LITTLE_ENDIAN;
+
+    private static final ValueLayout.OfByte U8 = ValueLayout.JAVA_BYTE;
+    private static final ValueLayout.OfShort U16 = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(LE);
+    private static final ValueLayout.OfInt U32 = ValueLayout.JAVA_INT_UNALIGNED.withOrder(LE);
+    private static final ValueLayout.OfLong U64 = ValueLayout.JAVA_LONG_UNALIGNED.withOrder(LE);
+    /** 좌표 (MemorySegment, long offset). */
+    private static final VarHandle INT = ValueLayout.JAVA_INT.withOrder(LE).varHandle();
+    private static final VarHandle LONG = ValueLayout.JAVA_LONG.withOrder(LE).varHandle();
 
     private final MemoryLimits limits;
-    private final byte[][] pages;
+    private final MemorySegment[] pages;
     private volatile int nPages;
     private final ReentrantLock growLock = new ReentrantLock();
-    private final ReentrantLock[] stripes = new ReentrantLock[STRIPES];
     private DataSegment[] dataSegments;
 
-    public HeapMemory(MemoryLimits limits) {
+    public SegmentMemory(MemoryLimits limits) {
         this.limits = limits;
-        this.pages = new byte[min(limits.maximumPages(), RUNTIME_MAX_PAGES)][];
-        for (int i = 0; i < limits.initialPages(); i++) pages[i] = new byte[PAGE_SIZE];
+        this.pages = new MemorySegment[min(limits.maximumPages(), RUNTIME_MAX_PAGES)];
+        for (int i = 0; i < limits.initialPages(); i++) pages[i] = newPage();
         this.nPages = limits.initialPages();
-        for (int i = 0; i < STRIPES; i++) stripes[i] = new ReentrantLock();
     }
+
+    /** JVM 힙 {@code long[]} 페이지 (8바이트 정렬) — GC 가 회수, 원자 연산 락 없음. */
+    private static MemorySegment newPage() { return MemorySegment.ofArray(new long[PAGE_SIZE / Long.BYTES]); }
 
     // ---- 크기 ----
 
@@ -68,7 +84,7 @@ public final class HeapMemory implements Memory {
         try {
             int prev = nPages, n = prev + size;
             if (n > maximumPages() || n < prev) return -1;
-            for (int i = prev; i < n; i++) pages[i] = new byte[PAGE_SIZE];
+            for (int i = prev; i < n; i++) pages[i] = newPage();
             nPages = n; // volatile 발행
             return prev;
         } finally {
@@ -118,15 +134,12 @@ public final class HeapMemory implements Memory {
                 + " but limit is: " + sizeInBytes() + " and size: " + size);
     }
 
-    /**
-     * 경계 검사 없이 페이지 — 할당 안 된 페이지 칸은 null 이라(페이지는 한번 만들면 바뀌지 않음) 호출측 접근이
-     * NPE/AIOOBE 로 떨어지고 [wrap] 이 wasm 의 out of bounds 로 바꾼다 (핫패스에서 volatile nPages 읽기 제거).
-     */
-    private byte[] page(int addr) { return pages[addr >>> PAGE_SHIFT]; }
-
     private RuntimeException wrap(RuntimeException e, int addr, int size) {
         return (e instanceof IndexOutOfBoundsException || e instanceof NullPointerException) ? oob(addr, size) : e;
     }
+
+    /** 경계 검사 없이 — 할당 안 된 칸은 null 이라 NPE/IOOBE 를 [wrap] 이 out of bounds 로 바꾼다. */
+    private MemorySegment page(int addr) { return pages[addr >>> PAGE_SHIFT]; }
 
     // ---- 벌크 ----
 
@@ -136,7 +149,7 @@ public final class HeapMemory implements Memory {
         checkBounds(addr, size);
         while (size > 0) {
             int po = addr & PAGE_MASK, chunk = min(size, PAGE_SIZE - po);
-            System.arraycopy(data, offset, pages[addr >>> PAGE_SHIFT], po, chunk);
+            MemorySegment.copy(data, offset, pages[addr >>> PAGE_SHIFT], U8, po, chunk);
             addr += chunk; offset += chunk; size -= chunk;
         }
     }
@@ -148,7 +161,7 @@ public final class HeapMemory implements Memory {
         int d = 0;
         while (len > 0) {
             int po = addr & PAGE_MASK, chunk = min(len, PAGE_SIZE - po);
-            System.arraycopy(pages[addr >>> PAGE_SHIFT], po, out, d, chunk);
+            MemorySegment.copy(pages[addr >>> PAGE_SHIFT], U8, po, out, d, chunk);
             addr += chunk; d += chunk; len -= chunk;
         }
         return out;
@@ -163,7 +176,8 @@ public final class HeapMemory implements Memory {
         checkBounds(addr, rem);
         while (rem > 0) {
             int po = addr & PAGE_MASK, chunk = min(rem, PAGE_SIZE - po);
-            java.util.Arrays.fill(pages[addr >>> PAGE_SHIFT], po, po + chunk, value);
+            MemorySegment p = pages[addr >>> PAGE_SHIFT];
+            (po == 0 && chunk == PAGE_SIZE ? p : p.asSlice(po, chunk)).fill(value);
             addr += chunk; rem -= chunk;
         }
     }
@@ -173,18 +187,19 @@ public final class HeapMemory implements Memory {
         checkBounds(dest, size);
         checkBounds(src, size);
         if (dest > src && dest < src + size) {
+            // 겹침, dest 가 뒤: 뒤에서부터 페이지 단위 조각
             dest += size; src += size;
             while (size > 0) {
                 int da = (dest & PAGE_MASK) == 0 ? PAGE_SIZE : dest & PAGE_MASK;
                 int sa = (src & PAGE_MASK) == 0 ? PAGE_SIZE : src & PAGE_MASK;
                 int chunk = min(size, min(da, sa));
                 dest -= chunk; src -= chunk; size -= chunk;
-                System.arraycopy(pages[src >>> PAGE_SHIFT], src & PAGE_MASK, pages[dest >>> PAGE_SHIFT], dest & PAGE_MASK, chunk);
+                MemorySegment.copy(pages[src >>> PAGE_SHIFT], src & PAGE_MASK, pages[dest >>> PAGE_SHIFT], dest & PAGE_MASK, chunk);
             }
         } else {
             while (size > 0) {
                 int chunk = min(size, PAGE_SIZE - Math.max(dest & PAGE_MASK, src & PAGE_MASK));
-                System.arraycopy(pages[src >>> PAGE_SHIFT], src & PAGE_MASK, pages[dest >>> PAGE_SHIFT], dest & PAGE_MASK, chunk);
+                MemorySegment.copy(pages[src >>> PAGE_SHIFT], src & PAGE_MASK, pages[dest >>> PAGE_SHIFT], dest & PAGE_MASK, chunk);
                 dest += chunk; src += chunk; size -= chunk;
             }
         }
@@ -194,25 +209,29 @@ public final class HeapMemory implements Memory {
 
     @Override
     public byte read(int addr) {
-        try { return page(addr)[addr & PAGE_MASK]; } catch (RuntimeException e) { throw wrap(e, addr, 1); }
+        try { return page(addr).get(U8, addr & PAGE_MASK); } catch (RuntimeException e) { throw wrap(e, addr, 1); }
     }
 
     @Override
     public void writeByte(int addr, byte data) {
-        try { page(addr)[addr & PAGE_MASK] = data; } catch (RuntimeException e) { throw wrap(e, addr, 1); }
+        try { page(addr).set(U8, addr & PAGE_MASK, data); } catch (RuntimeException e) { throw wrap(e, addr, 1); }
     }
 
     @Override
     public short readShort(int addr) {
         int off = addr & PAGE_MASK;
-        if (off + 2 <= PAGE_SIZE) try { return (short) SHORT.get(page(addr), off); } catch (RuntimeException e) { throw wrap(e, addr, 2); }
+        if (off + 2 <= PAGE_SIZE) {
+            try { return page(addr).get(U16, off); } catch (RuntimeException e) { throw wrap(e, addr, 2); }
+        }
         return (short) ((read(addr) & 0xFF) | (read(addr + 1) << 8));
     }
 
     @Override
     public void writeShort(int addr, short data) {
         int off = addr & PAGE_MASK;
-        if (off + 2 <= PAGE_SIZE) { try { SHORT.set(page(addr), off, data); return; } catch (RuntimeException e) { throw wrap(e, addr, 2); } }
+        if (off + 2 <= PAGE_SIZE) {
+            try { page(addr).set(U16, off, data); return; } catch (RuntimeException e) { throw wrap(e, addr, 2); }
+        }
         checkBounds(addr, 2);
         writeByte(addr, (byte) data);
         writeByte(addr + 1, (byte) (data >>> 8));
@@ -223,7 +242,9 @@ public final class HeapMemory implements Memory {
     @Override
     public int readInt(int addr) {
         int off = addr & PAGE_MASK;
-        if (off + 4 <= PAGE_SIZE) try { return (int) INT.get(page(addr), off); } catch (RuntimeException e) { throw wrap(e, addr, 4); }
+        if (off + 4 <= PAGE_SIZE) {
+            try { return page(addr).get(U32, off); } catch (RuntimeException e) { throw wrap(e, addr, 4); }
+        }
         checkBounds(addr, 4);
         int v = 0;
         for (int i = 3; i >= 0; i--) v = (v << 8) | (read(addr + i) & 0xFF);
@@ -233,7 +254,9 @@ public final class HeapMemory implements Memory {
     @Override
     public void writeI32(int addr, int data) {
         int off = addr & PAGE_MASK;
-        if (off + 4 <= PAGE_SIZE) { try { INT.set(page(addr), off, data); return; } catch (RuntimeException e) { throw wrap(e, addr, 4); } }
+        if (off + 4 <= PAGE_SIZE) {
+            try { page(addr).set(U32, off, data); return; } catch (RuntimeException e) { throw wrap(e, addr, 4); }
+        }
         checkBounds(addr, 4);
         for (int i = 0; i < 4; i++) writeByte(addr + i, (byte) (data >>> (8 * i)));
     }
@@ -241,7 +264,9 @@ public final class HeapMemory implements Memory {
     @Override
     public long readLong(int addr) {
         int off = addr & PAGE_MASK;
-        if (off + 8 <= PAGE_SIZE) try { return (long) LONG.get(page(addr), off); } catch (RuntimeException e) { throw wrap(e, addr, 8); }
+        if (off + 8 <= PAGE_SIZE) {
+            try { return page(addr).get(U64, off); } catch (RuntimeException e) { throw wrap(e, addr, 8); }
+        }
         checkBounds(addr, 8);
         long v = 0;
         for (int i = 7; i >= 0; i--) v = (v << 8) | (read(addr + i) & 0xFFL);
@@ -251,7 +276,9 @@ public final class HeapMemory implements Memory {
     @Override
     public void writeLong(int addr, long data) {
         int off = addr & PAGE_MASK;
-        if (off + 8 <= PAGE_SIZE) { try { LONG.set(page(addr), off, data); return; } catch (RuntimeException e) { throw wrap(e, addr, 8); } }
+        if (off + 8 <= PAGE_SIZE) {
+            try { page(addr).set(U64, off, data); return; } catch (RuntimeException e) { throw wrap(e, addr, 8); }
+        }
         checkBounds(addr, 8);
         for (int i = 0; i < 8; i++) writeByte(addr + i, (byte) (data >>> (8 * i)));
     }
@@ -263,108 +290,96 @@ public final class HeapMemory implements Memory {
     @Override public double readDouble(int addr) { return Double.longBitsToDouble(readLong(addr)); }
     @Override public long readF64(int addr) { return readLong(addr); }
 
-    // ---- 원자 연산: 8바이트 블록 단위 줄무늬 락. 읽기는 락 + 일반 읽기, 쓰기·RMW 는 락 안에서 읽고 쓴다. ----
-    // wasm 원자 연산은 자연 정렬 필수 → 접근 전체가 한 8바이트 블록 안이라 락 하나로 충분.
+    // ---- 원자 연산: int/long = 정렬 VarHandle, byte/short = 감싸는 int 에 CAS ----
+    // wasm 원자 연산은 자연 정렬 필수(어긋나면 trap). 페이지가 64KiB 라 페이지 안 정렬 = 전역 정렬.
 
     @Override public void atomicFence() { VarHandle.fullFence(); }
 
-    private ReentrantLock stripe(int a) { return stripes[(a >>> 3) & (STRIPES - 1)]; }
-
-    private void checkAligned(int a, int size) {
-        if ((a & (size - 1)) != 0) throw new WasmRuntimeException("unaligned atomic");
-        checkBounds(a, size);
+    /** 경계 + 정렬 검사 후 페이지. 정렬되어 있으면 원자 접근은 페이지 경계를 넘지 않는다. */
+    private MemorySegment apage(int addr, int size) {
+        if (addr < 0 || (long) addr + size > sizeInBytes()) throw oob(addr, size);
+        if ((addr & (size - 1)) != 0) throw new WasmRuntimeException("unaligned atomic");
+        return pages[addr >>> PAGE_SHIFT];
     }
 
-    /** 정수 원자 연산 공통 (width 바이트 1/2/4/8). op: 0 add 1 and 2 or 3 xor 4 xchg 5 load 6 store. @return 이전 값 (부호 없는 width) */
-    private long rmw(int a, int width, long operand, int op) {
-        checkAligned(a, width);
-        ReentrantLock l = stripe(a);
-        l.lock();
-        try {
-            long old = load(a, width);
-            if (op == 5) return old;
-            long nv = switch (op) {
+    private static long po(int a) { return a & PAGE_MASK; }
+
+    @Override public int atomicReadInt(int a) { return (int) INT.getVolatile(apage(a, 4), po(a)); }
+    @Override public long atomicReadLong(int a) { return (long) LONG.getVolatile(apage(a, 8), po(a)); }
+    @Override public void atomicWriteInt(int a, int v) { INT.setVolatile(apage(a, 4), po(a), v); }
+    @Override public void atomicWriteLong(int a, long v) { LONG.setVolatile(apage(a, 8), po(a), v); }
+    @Override public int atomicAddInt(int a, int d) { return (int) INT.getAndAdd(apage(a, 4), po(a), d); }
+    @Override public long atomicAddLong(int a, long d) { return (long) LONG.getAndAdd(apage(a, 8), po(a), d); }
+    @Override public int atomicAndInt(int a, int m) { return (int) INT.getAndBitwiseAnd(apage(a, 4), po(a), m); }
+    @Override public long atomicAndLong(int a, long m) { return (long) LONG.getAndBitwiseAnd(apage(a, 8), po(a), m); }
+    @Override public int atomicOrInt(int a, int m) { return (int) INT.getAndBitwiseOr(apage(a, 4), po(a), m); }
+    @Override public long atomicOrLong(int a, long m) { return (long) LONG.getAndBitwiseOr(apage(a, 8), po(a), m); }
+    @Override public int atomicXorInt(int a, int m) { return (int) INT.getAndBitwiseXor(apage(a, 4), po(a), m); }
+    @Override public long atomicXorLong(int a, long m) { return (long) LONG.getAndBitwiseXor(apage(a, 8), po(a), m); }
+    @Override public int atomicXchgInt(int a, int v) { return (int) INT.getAndSet(apage(a, 4), po(a), v); }
+    @Override public long atomicXchgLong(int a, long v) { return (long) LONG.getAndSet(apage(a, 8), po(a), v); }
+    @Override public int atomicCmpxchgInt(int a, int e, int r) { return (int) INT.compareAndExchange(apage(a, 4), po(a), e, r); }
+    @Override public long atomicCmpxchgLong(int a, long e, long r) { return (long) LONG.compareAndExchange(apage(a, 8), po(a), e, r); }
+
+    /** 좁은(byte/short) 원자 RMW — 감싸는 정렬 int 에 CAS 루프. op: 0 add, 1 and, 2 or, 3 xor, 4 xchg. @return 이전 값(부호 없는 width 비트) */
+    private int narrowRmw(int a, int width, int operand, int op) {
+        MemorySegment p = apage(a, width >>> 3);
+        int off = a & PAGE_MASK, shift = (off & 3) * 8;
+        long word = off & ~3;
+        int mask = (width == 8 ? 0xFF : 0xFFFF) << shift;
+        while (true) {
+            int cur = (int) INT.getVolatile(p, word);
+            int old = (cur & mask) >>> shift;
+            int nv = switch (op) {
                 case 0 -> old + operand;
                 case 1 -> old & operand;
                 case 2 -> old | operand;
                 case 3 -> old ^ operand;
                 default -> operand;
             };
-            store(a, width, nv);
-            return old;
-        } finally {
-            l.unlock();
+            int next = (cur & ~mask) | ((nv << shift) & mask);
+            if ((int) INT.compareAndExchange(p, word, cur, next) == cur) return old;
         }
     }
 
-    private long cmpxchg(int a, int width, long expected, long replacement) {
-        checkAligned(a, width);
-        long mask = width == 8 ? -1L : (1L << (width * 8)) - 1;
-        ReentrantLock l = stripe(a);
-        l.lock();
-        try {
-            long old = load(a, width);
-            if (old == (expected & mask)) store(a, width, replacement);
-            return old;
-        } finally {
-            l.unlock();
+    private int narrowCmpxchg(int a, int width, int expected, int replacement) {
+        MemorySegment p = apage(a, width >>> 3);
+        int off = a & PAGE_MASK, shift = (off & 3) * 8;
+        long word = off & ~3;
+        int m = width == 8 ? 0xFF : 0xFFFF, mask = m << shift;
+        expected &= m;
+        while (true) {
+            int cur = (int) INT.getVolatile(p, word);
+            int old = (cur & mask) >>> shift;
+            if (old != expected) return old;
+            int next = (cur & ~mask) | ((replacement & m) << shift);
+            if ((int) INT.compareAndExchange(p, word, cur, next) == cur) return old;
         }
     }
 
-    private long load(int a, int width) {
-        byte[] p = pages[a >>> PAGE_SHIFT];
+    private int narrowRead(int a, int width) {
+        MemorySegment p = apage(a, width >>> 3);
         int off = a & PAGE_MASK;
-        return switch (width) {
-            case 1 -> p[off] & 0xFFL;
-            case 2 -> (short) SHORT.get(p, off) & 0xFFFFL;
-            case 4 -> (int) INT.get(p, off) & 0xFFFFFFFFL;
-            default -> (long) LONG.get(p, off);
-        };
+        int cur = (int) INT.getVolatile(p, (long) (off & ~3));
+        return (cur >>> ((off & 3) * 8)) & (width == 8 ? 0xFF : 0xFFFF);
     }
 
-    private void store(int a, int width, long v) {
-        byte[] p = pages[a >>> PAGE_SHIFT];
-        int off = a & PAGE_MASK;
-        switch (width) {
-            case 1 -> p[off] = (byte) v;
-            case 2 -> SHORT.set(p, off, (short) v);
-            case 4 -> INT.set(p, off, (int) v);
-            default -> LONG.set(p, off, v);
-        }
-    }
-
-    @Override public byte atomicReadByte(int a) { return (byte) rmw(a, 1, 0, 5); }
-    @Override public short atomicReadShort(int a) { return (short) rmw(a, 2, 0, 5); }
-    @Override public int atomicReadInt(int a) { return (int) rmw(a, 4, 0, 5); }
-    @Override public long atomicReadLong(int a) { return rmw(a, 8, 0, 5); }
-    @Override public void atomicWriteByte(int a, byte v) { rmw(a, 1, v, 6); }
-    @Override public void atomicWriteShort(int a, short v) { rmw(a, 2, v, 6); }
-    @Override public void atomicWriteInt(int a, int v) { rmw(a, 4, v, 6); }
-    @Override public void atomicWriteLong(int a, long v) { rmw(a, 8, v, 6); }
-    @Override public byte atomicAddByte(int a, byte d) { return (byte) rmw(a, 1, d, 0); }
-    @Override public short atomicAddShort(int a, short d) { return (short) rmw(a, 2, d, 0); }
-    @Override public int atomicAddInt(int a, int d) { return (int) rmw(a, 4, d, 0); }
-    @Override public long atomicAddLong(int a, long d) { return rmw(a, 8, d, 0); }
-    @Override public byte atomicAndByte(int a, byte m) { return (byte) rmw(a, 1, m, 1); }
-    @Override public short atomicAndShort(int a, short m) { return (short) rmw(a, 2, m, 1); }
-    @Override public int atomicAndInt(int a, int m) { return (int) rmw(a, 4, m, 1); }
-    @Override public long atomicAndLong(int a, long m) { return rmw(a, 8, m, 1); }
-    @Override public byte atomicOrByte(int a, byte m) { return (byte) rmw(a, 1, m, 2); }
-    @Override public short atomicOrShort(int a, short m) { return (short) rmw(a, 2, m, 2); }
-    @Override public int atomicOrInt(int a, int m) { return (int) rmw(a, 4, m, 2); }
-    @Override public long atomicOrLong(int a, long m) { return rmw(a, 8, m, 2); }
-    @Override public byte atomicXorByte(int a, byte m) { return (byte) rmw(a, 1, m, 3); }
-    @Override public short atomicXorShort(int a, short m) { return (short) rmw(a, 2, m, 3); }
-    @Override public int atomicXorInt(int a, int m) { return (int) rmw(a, 4, m, 3); }
-    @Override public long atomicXorLong(int a, long m) { return rmw(a, 8, m, 3); }
-    @Override public byte atomicXchgByte(int a, byte v) { return (byte) rmw(a, 1, v, 4); }
-    @Override public short atomicXchgShort(int a, short v) { return (short) rmw(a, 2, v, 4); }
-    @Override public int atomicXchgInt(int a, int v) { return (int) rmw(a, 4, v, 4); }
-    @Override public long atomicXchgLong(int a, long v) { return rmw(a, 8, v, 4); }
-    @Override public byte atomicCmpxchgByte(int a, byte e, byte r) { return (byte) cmpxchg(a, 1, e, r); }
-    @Override public short atomicCmpxchgShort(int a, short e, short r) { return (short) cmpxchg(a, 2, e, r); }
-    @Override public int atomicCmpxchgInt(int a, int e, int r) { return (int) cmpxchg(a, 4, e, r); }
-    @Override public long atomicCmpxchgLong(int a, long e, long r) { return cmpxchg(a, 8, e, r); }
+    @Override public byte atomicReadByte(int a) { return (byte) narrowRead(a, 8); }
+    @Override public short atomicReadShort(int a) { return (short) narrowRead(a, 16); }
+    @Override public void atomicWriteByte(int a, byte v) { narrowRmw(a, 8, v, 4); }
+    @Override public void atomicWriteShort(int a, short v) { narrowRmw(a, 16, v, 4); }
+    @Override public byte atomicAddByte(int a, byte d) { return (byte) narrowRmw(a, 8, d, 0); }
+    @Override public short atomicAddShort(int a, short d) { return (short) narrowRmw(a, 16, d, 0); }
+    @Override public byte atomicAndByte(int a, byte m) { return (byte) narrowRmw(a, 8, m, 1); }
+    @Override public short atomicAndShort(int a, short m) { return (short) narrowRmw(a, 16, m, 1); }
+    @Override public byte atomicOrByte(int a, byte m) { return (byte) narrowRmw(a, 8, m, 2); }
+    @Override public short atomicOrShort(int a, short m) { return (short) narrowRmw(a, 16, m, 2); }
+    @Override public byte atomicXorByte(int a, byte m) { return (byte) narrowRmw(a, 8, m, 3); }
+    @Override public short atomicXorShort(int a, short m) { return (short) narrowRmw(a, 16, m, 3); }
+    @Override public byte atomicXchgByte(int a, byte v) { return (byte) narrowRmw(a, 8, v, 4); }
+    @Override public short atomicXchgShort(int a, short v) { return (short) narrowRmw(a, 16, v, 4); }
+    @Override public byte atomicCmpxchgByte(int a, byte e, byte r) { return (byte) narrowCmpxchg(a, 8, e, r); }
+    @Override public short atomicCmpxchgShort(int a, short e, short r) { return (short) narrowCmpxchg(a, 16, e, r); }
 
     // ---- wait / notify (memory.atomic.wait32/64, notify) ----
 
@@ -377,8 +392,17 @@ public final class HeapMemory implements Memory {
 
     private final ConcurrentHashMap<Integer, WaitState> waitStates = new ConcurrentHashMap<>();
 
+    /** Memory 의 기본 원자 연산(synchronized (lock(addr)))만 부르는데 전부 위에서 덮었다 — 도달 불가. */
     @Override
-    public Object lock(int address) { throw new UnsupportedOperationException(); }
+    public Lock lock(int address) {
+//        throw new UnsupportedOperationException();
+
+        if (!shared()) {
+            throw new UnsupportedOperationException();
+        }
+        return this.waitStates.computeIfAbsent(address, (k) -> new WaitState()).lock;
+
+    }
 
     @Override public int atomicWait(int addr, int expected, long timeout) { return await(addr, () -> atomicReadInt(addr) == expected, timeout); }
     @Override public int atomicWait(int addr, long expected, long timeout) { return await(addr, () -> atomicReadLong(addr) == expected, timeout); }

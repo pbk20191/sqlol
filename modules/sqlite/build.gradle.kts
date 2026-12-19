@@ -134,6 +134,31 @@ sourceSets {
     }
 }
 
+// 최저 JVM 을 낮춘 ByteBuffer linear memory (NioBufferMemory, Pages.DIRECT/HEAP) — 모듈 나머지(JDK 25)와 따로
+// --release 11 (= endive 최저) 로 컴파일. JDK 13/16+ 절대 벌크 API 는 MethodHandle 로 런타임에 찾는다.
+val compat: SourceSet by sourceSets.creating {
+    java.srcDir("src/compat/java")
+}
+dependencies {
+    "compatImplementation"("run.endive:runtime:1.1.0")
+}
+tasks.named<JavaCompile>("compileCompatJava") {
+    options.release.set(11)
+}
+sourceSets {
+    named("main") {
+        compileClasspath += compat.output
+        runtimeClasspath += compat.output
+    }
+    named("test") {
+        compileClasspath += compat.output
+        runtimeClasspath += compat.output
+    }
+}
+tasks.named<Jar>("jar") {
+    from(compat.output)
+}
+
 kotlin {
     sourceSets {
 

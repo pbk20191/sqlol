@@ -26,7 +26,6 @@ import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ThreadLocalRandom
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.locks.ReentrantReadWriteLock
@@ -113,15 +112,12 @@ class JvmVfsRuntime internal constructor(
     private fun conn(raw: Long): Long = connTag or (raw and 0xffffffffL)
 
     /**
-     * 공유 linear memory (§25). 기본 [DirectBufferMemory] — 절대 인덱스 벌크 + VarHandle 원자 연산.
-     * [ByteArrayMemory] 도 벌크는 안전하지만 JDK 22+ 에선 byte[] 뷰 VarHandle 이 int/long 원자 연산을 지원하지 않아
-     * 원자 연산(= SQLite 뮤텍스)이 전부 주소별 모니터로 간다. endive ByteBufferMemory 는 벌크가 공유 position 을 써서 쓰지 않는다.
+     * linear memory (§25, §29) — [LinearMemory] 참고. 둘 다 절대 인덱스 벌크 + 락 없는 VarHandle 원자 연산.
      */
     val mem: Memory = MemoryLimits(if (shared == null) INITIAL_PAGES else ISOLATED_INITIAL_PAGES, MAX_PAGES, !singleThreaded).let {
         when (linearMemory) {
-            LinearMemory.BYTE_ARRAY -> ByteArrayMemory(it)
-            LinearMemory.DIRECT_BUFFER -> DirectBufferMemory(it)   // §25
-            LinearMemory.HEAP -> HeapMemory(it)                    // §26
+            LinearMemory.DIRECT_BUFFER -> NioBufferMemory(it)
+            LinearMemory.HEAP -> SegmentMemory(it)
         }
     }
 

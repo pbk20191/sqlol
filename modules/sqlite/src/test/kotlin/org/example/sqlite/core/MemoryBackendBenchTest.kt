@@ -1,7 +1,6 @@
 package org.example.sqlite.core
 
 import org.junit.jupiter.api.Assumptions.assumeTrue
-import run.endive.runtime.ByteArrayMemory
 import run.endive.runtime.Memory
 import run.endive.wasm.types.MemoryLimits
 import java.lang.management.BufferPoolMXBean
@@ -12,7 +11,7 @@ import kotlin.concurrent.thread
 import kotlin.test.Test
 
 /**
- * §25 ByteArrayMemory vs DirectBufferMemory — 극한 부하 비교. `-Dsqlol.bench=true -Dsqlol.benchHeap=2g`.
+ * §25/§29 linear memory 구현 비교 (DIRECT_BUFFER = NioBufferMemory, HEAP = SegmentMemory) — 극한 부하. `-Dsqlol.bench=true -Dsqlol.benchHeap=2g`.
  * 지표: 시간, GC 누적 시간·횟수, 힙/힙 밖(direct) 사용량, linear memory 크기.
  */
 class MemoryBackendBenchTest {
@@ -95,9 +94,8 @@ class MemoryBackendBenchTest {
     fun `메모리 연산 마이크로`() {
         assumeTrue(System.getProperty("sqlol.bench") == "true")
         val impls: List<Pair<String, () -> Memory>> = listOf(
-            "BYTE_ARRAY" to { ByteArrayMemory(MemoryLimits(256, 8192, true)) },
-            "DIRECT_BUFFER" to { DirectBufferMemory(MemoryLimits(256, 8192, true)) },
-            "HEAP" to { HeapMemory(MemoryLimits(256, 8192, true)) },
+            "DIRECT_BUFFER" to { NioBufferMemory(MemoryLimits(256, 8192, true)) },
+            "HEAP" to { SegmentMemory(MemoryLimits(256, 8192, true)) },
         )
         repeat(2) { pass ->
             for ((name, mk) in impls) {
