@@ -17,6 +17,7 @@ import run.endive.runtime.CallResult
 import run.endive.wasi.WasiOptions
 import run.endive.wasi.WasiPreview1
 import com.example.wasm.JvmVfsModule
+import com.example.wasm.JvmVfsModuleSt
 import com.example.wasm.JvmVfsModule_ModuleExports
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
@@ -68,6 +69,12 @@ class JvmVfsRuntime internal constructor(
      */
     private val shared: SharedVfs?,
     val linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
+    /**
+     * §27 스레드 없는 전문화 모듈(`sqlite3-jvm-st.wasm`: THREADSAFE=0, 비공유 메모리, 원자 연산 없음)로 돈다.
+     * 커넥션은 child 없이 main 인스턴스에서 직접 실행되고, main 을 만지는 모든 호출이 [mainLock] 하나로 직렬화된다.
+     * 커넥션별 메모리 모드 전용 (이 메모리를 다른 스레드가 동시에 만질 일이 없어야 한다).
+     */
+    val singleThreaded: Boolean = false,
 ) : AutoCloseable {
 
     @JvmOverloads
@@ -110,7 +117,7 @@ class JvmVfsRuntime internal constructor(
      * [ByteArrayMemory] 도 벌크는 안전하지만 JDK 22+ 에선 byte[] 뷰 VarHandle 이 int/long 원자 연산을 지원하지 않아
      * 원자 연산(= SQLite 뮤텍스)이 전부 주소별 모니터로 간다. endive ByteBufferMemory 는 벌크가 공유 position 을 써서 쓰지 않는다.
      */
-    val mem: Memory = MemoryLimits(if (shared == null) INITIAL_PAGES else ISOLATED_INITIAL_PAGES, MAX_PAGES, true).let {
+    val mem: Memory = MemoryLimits(if (shared == null) INITIAL_PAGES else ISOLATED_INITIAL_PAGES, MAX_PAGES, !singleThreaded).let {
         when (linearMemory) {
             LinearMemory.BYTE_ARRAY -> ByteArrayMemory(it)
             LinearMemory.DIRECT_BUFFER -> DirectBufferMemory(it)   // §25
@@ -125,7 +132,7 @@ class JvmVfsRuntime internal constructor(
      * main 인스턴스 export 의 유일한 입구 — 인스턴스는 `__stack_pointer` 가 하나라 동시 진입 시 스택이 충돌한다.
      * main 을 만지는 모든 공개 경로(malloc/free/셋업 C API/spawn/interrupt/진단)가 이 락을 지난다.
      */
-    private val mainLock = ReentrantLock()
+    internal val mainLock = ReentrantLock()
 
     /**
      * 워커 spawn 직렬화 (§9: 동시 open/WAL 초기화/memory.grow 경합 금지) — 런타임의 **유일한** spawn 경로
@@ -184,7 +191,7 @@ class JvmVfsRuntime internal constructor(
         )
         .build()
 
-    private val module = JvmVfsModule.load()
+    private val module = if (singleThreaded) JvmVfsModuleSt.load() else JvmVfsModule.load()
 
     /** 함수 인덱스 공간에서 `wasi.thread-spawn` 의 인덱스 (import 가 0..N-1 선점) — 테이블 ref 대상. */
     private val spawnFuncIdx: Int = run {
@@ -197,7 +204,7 @@ class JvmVfsRuntime internal constructor(
                 fi++
             }
         }
-        error("thread-spawn import 못 찾음")
+        if (singleThreaded) -1 else error("thread-spawn import 못 찾음")
     }
 
     private val spawnHandle = SpawnWorkerHandle(delegatedSpawns, spawnFuncIdx, { importValues }, guestThreads) { t, e ->
@@ -213,7 +220,7 @@ class JvmVfsRuntime internal constructor(
     private val importValues: ImportValues = store.toImportValues()
 
     val main: Instance = Instance.builder(module)
-        .withMachineFactory(JvmVfsModule::create)
+        .withMachineFactory { i -> if (singleThreaded) JvmVfsModuleSt.create(i) else JvmVfsModule.create(i) }
         .withImportValues(importValues)
         .withStart(false).withInitialize(true).build()
 
@@ -237,6 +244,9 @@ class JvmVfsRuntime internal constructor(
         arena.capacity = arenaBytes
         if (shared != null) exports.jvmSetShmSync(1)
     }
+
+    /** `sqlite3.u1.isInterrupted` 오프셋 — 전문화 모듈에서 export 호출 없이 취소 플래그를 세운다 ([interruptDb]). */
+    private val interruptOffset: Int = exports.jvmDbInterruptOffset()
 
     /** SQLite C 힙 사용량 / 최고 수위 (바이트). [fixedHeapBytes] 가 0 이면 MEMSTATUS=0 빌드라 둘 다 0. */
     fun cHeapUsed(): Long = mainLock.withLock { exports.sqlite3MemoryUsed() }
@@ -530,8 +540,15 @@ class JvmVfsRuntime internal constructor(
      * 실행 중 문장 중단 — `sqlite3_interrupt` 는 "다른 스레드에서 호출해도 안전"이 문서화된 API
      * (db 구조체에 플래그만 씀). 실행 중인 문장은 SQLITE_INTERRUPT(9)로 중단되고, 문장이 없으면 no-op.
      */
-    fun interruptDb(dbPtr: Int): Unit = mainLock.withLock {
-        exports.sqlite3Interrupt(dbPtr)
+    fun interruptDb(dbPtr: Int) {
+        if (singleThreaded) {
+            // 실행 중인 문장이 mainLock 과 인스턴스의 __stack_pointer 를 쥐고 있다 → export 를 부르지 않고 플래그만 쓴다.
+            // (스레드 없는 빌드의 AtomicLoad 는 일반 load — fence 로 바로 보이게.)
+            mem.writeI32(dbPtr + interruptOffset, 1)
+            java.lang.invoke.VarHandle.fullFence()
+            return
+        }
+        mainLock.withLock { exports.sqlite3Interrupt(dbPtr) }
     }
 
     fun malloc(n: Int): Int = mainLock.withLock { exports.malloc(n) }
@@ -590,7 +607,8 @@ class JvmVfsRuntime internal constructor(
      * DataSource·WAL 풀·JDBC 포트 모두 여기로 온다.
      */
     internal fun newWorker(guestPath: String, flags: OpenFlags = OpenFlags.DEFAULT): SqliteWorker =
-        spawnLock.withLock { SqliteWorker.spawn(this, guestPath, flags) }
+        if (singleThreaded) SqliteWorker.direct(this, guestPath, flags)
+        else spawnLock.withLock { SqliteWorker.spawn(this, guestPath, flags) }
 
     /** 워커 커넥션에 양보 전용 progress handler 를 건다 (켜져 있을 때만). 사용자 handler 해제 때도 이걸로 되돌린다. */
     internal fun installYield(x: JvmVfsModule_ModuleExports, db: Int) {

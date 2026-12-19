@@ -14,6 +14,8 @@ class GuestThreadsTest {
 
     @Test
     fun `정렬 보조 스레드가 넘긴 실행기에서 돈다`() {
+        // 스레드 없는 전문화 모듈(§27)은 보조 스레드를 만들지 않는다
+        org.junit.jupiter.api.Assumptions.assumeFalse(MemoryMode.default().singleThreaded)
         val pool = Executors.newCachedThreadPool { r -> Thread(r, "my-guest").apply { isDaemon = true } }
         val used = AtomicInteger()
         val ran = AtomicInteger()

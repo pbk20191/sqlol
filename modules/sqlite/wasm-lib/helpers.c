@@ -9,13 +9,15 @@
  * keep-alive: sqlite3.c 가 참조하지 않는 심볼은 링커 GC 로 제거되어 --export-all 에도 안 잡힌다.
  *  - pthread_detach: JVM 발 워커 detached 전환 (§9.1 — 종료 동기화는 JVM Thread.join).
  */
-#include <pthread.h>
 #include <stdint.h>
 #include "sqlite3.h"
 
+#ifndef SQLOL_SINGLE_THREAD   /* 스레드 없는 전문화 빌드(§27)엔 pthread 가 필요 없다 */
+#include <pthread.h>
 __attribute__((used)) void *sqlite_jvm_keepalive[] = {
     (void *)&pthread_detach,
 };
+#endif
 
 #define JVM_IMPORT(name) __attribute__((__import_module__("env"), __import_name__(#name)))
 #define PTR_EXPORT(name) void *name##Ptr(void) { return (void *)&name; }

@@ -12,7 +12,7 @@ import kotlin.test.assertTrue
 
 /** §27 커넥션별 메모리 모드(DataSource 수준) — WAL 스트레스, 체크포인트, 크래시 복구, ATTACH, UDF/UDAF, 확장. */
 class PerConnectionModeTest {
-    private val opts = SqliteOptions(memoryMode = MemoryMode.PER_CONNECTION)
+    private val opts = SqliteOptions(memoryMode = MemoryMode.default().takeIf { it.perConnection } ?: MemoryMode.PER_CONNECTION)
 
     private fun SqliteConnection.retry(sql: String, vararg p: Any?) {
         repeat(200) {

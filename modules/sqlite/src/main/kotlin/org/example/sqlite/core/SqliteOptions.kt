@@ -19,10 +19,15 @@ enum class LinearMemory { BYTE_ARRAY, DIRECT_BUFFER, HEAP }
  * - [SHARED]: 런타임(메모리) 하나에 커넥션 여럿 — 커넥션마다 child 인스턴스.
  * - [PER_CONNECTION]: 커넥션마다 런타임(메모리) 하나. 락·wal-index 원본·페이지 캐시만 JVM 쪽에서 나눈다.
  *   커넥션을 닫으면 그 메모리가 통째로 사라진다.
+ * - [PER_CONNECTION_NO_THREADS]: [PER_CONNECTION] 과 같되 스레드 없는 전문화 모듈(§27, THREADSAFE=0·비공유 메모리·원자 연산 없음)로
+ *   커넥션을 main 인스턴스에서 직접 돌린다. SQLite 정렬 보조 스레드(`PRAGMA threads`)는 쓰지 않는다.
  * 기본값은 시스템 속성 `sqlol.memoryMode` (테스트 전체를 한 모드로 돌릴 때), 없으면 [SHARED].
  */
 enum class MemoryMode {
-    SHARED, PER_CONNECTION;
+    SHARED, PER_CONNECTION, PER_CONNECTION_NO_THREADS;
+
+    val perConnection: Boolean get() = this != SHARED
+    val singleThreaded: Boolean get() = this == PER_CONNECTION_NO_THREADS
 
     companion object {
         @JvmStatic

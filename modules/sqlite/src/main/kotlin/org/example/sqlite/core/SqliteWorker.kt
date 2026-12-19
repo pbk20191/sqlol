@@ -21,17 +21,18 @@ internal class SqlResult(val rc: Int, val long: Long, val text: String)
  */
 internal class SqliteWorker private constructor(
     private val rt: JvmVfsRuntime,
-    private val child: JvmVfsRuntime.ChildModule,
+    /** null = 스레드 없는 전문화 런타임(§27) — 커넥션이 main 인스턴스에서 직접 돈다. */
+    private val child: JvmVfsRuntime.ChildModule?,
     private val session: Session,
+    /**
+     * per-child 직렬화 — child 의 `__stack_pointer` 는 하나라 동시 진입 금지. 재진입 가능해야 한다: UDF/훅 콜백이
+     * step 안에서 같은 커넥션으로 SQL 을 다시 실행할 수 있다. 전문화 런타임에선 main 인스턴스의 [JvmVfsRuntime.mainLock].
+     */
+    private val lock: ReentrantLock = ReentrantLock(),
 ) {
     /** 워커 소유 sqlite3* — [JvmVfsRuntime.interruptDb] 의 대상 (락 없이 접근 가능 — 실행 중 취소용). */
     val dbPtr: Int get() = session.db
 
-    /**
-     * per-child 직렬화 — child 의 `__stack_pointer` 는 하나라 동시 진입 금지. 재진입 가능해야 한다: UDF/훅 콜백이
-     * step 안에서 같은 커넥션으로 SQL 을 다시 실행할 수 있다.
-     */
-    private val lock = ReentrantLock()
     private val closed = AtomicBoolean(false)
 
     val isClosed: Boolean get() = closed.get()
@@ -61,7 +62,7 @@ internal class SqliteWorker private constructor(
         try {
             if (!closed.compareAndSet(false, true)) return
             session.close()
-            rt.closeChild(child)
+            child?.let { rt.closeChild(it) }
         } finally {
             lock.unlock()
         }
@@ -78,21 +79,29 @@ internal class SqliteWorker private constructor(
         internal fun spawn(rt: JvmVfsRuntime, guestPath: String, openFlags: OpenFlags): SqliteWorker {
             val child = rt.spawnPthread()
             try {
-                val s = Session(child.exports, rt.mem, guestPath, openFlags)
-                try {
-                    s.exec("PRAGMA journal_mode=WAL")   // readonly/:memory: 면 거부돼도 무해 (rc 무시)
-                    // WAL 공식 권장 조합: NORMAL 은 커밋마다 fsync 하지 않고 checkpoint 에서만 sync.
-                    s.exec("PRAGMA synchronous=NORMAL")
-                    s.exec("PRAGMA busy_timeout=5000")
-                    rt.installYield(s.x, s.db)   // §23 (yieldEveryOps=0 이면 아무것도 안 건다)
-                    check(s.run("SELECT 1", isQuery = true).long == 1L) { "warmup 실패" }
-                } catch (t: Throwable) {
-                    s.close()
-                    throw t
-                }
-                return SqliteWorker(rt, child, s)
+                return SqliteWorker(rt, child, openSession(rt, child.exports, guestPath, openFlags))
             } catch (t: Throwable) {
                 runCatching { rt.closeChild(child) }
+                throw t
+            }
+        }
+
+        /** §27 스레드 없는 전문화 런타임: child 없이 main 인스턴스 위에 커넥션, 락은 main 의 것. */
+        internal fun direct(rt: JvmVfsRuntime, guestPath: String, openFlags: OpenFlags): SqliteWorker =
+            rt.mainLock.withLock { SqliteWorker(rt, null, openSession(rt, rt.exports, guestPath, openFlags), rt.mainLock) }
+
+        private fun openSession(rt: JvmVfsRuntime, x: JvmVfsModule_ModuleExports, guestPath: String, openFlags: OpenFlags): Session {
+            val s = Session(x, rt.mem, guestPath, openFlags)
+            try {
+                s.exec("PRAGMA journal_mode=WAL")   // readonly/:memory: 면 거부돼도 무해 (rc 무시)
+                // WAL 공식 권장 조합: NORMAL 은 커밋마다 fsync 하지 않고 checkpoint 에서만 sync.
+                s.exec("PRAGMA synchronous=NORMAL")
+                s.exec("PRAGMA busy_timeout=5000")
+                rt.installYield(s.x, s.db)   // §23 (yieldEveryOps=0 이면 아무것도 안 건다)
+                check(s.run("SELECT 1", isQuery = true).long == 1L) { "warmup 실패" }
+                return s
+            } catch (t: Throwable) {
+                s.close()
                 throw t
             }
         }
