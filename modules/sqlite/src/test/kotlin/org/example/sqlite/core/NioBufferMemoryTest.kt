@@ -113,6 +113,35 @@ class NioBufferMemoryTest {
     }
 
     @Test
+    fun `SegmentMemory C 문자열 - 페이지 안·페이지 걸침·메모리 끝·charset·endive 기본과 같은 결과`() {
+        val m = SegmentMemory(lim())
+        val dflt = object : Memory by m {}   // Kotlin 위임은 Java default 를 넘기지 않음 → endive 기본 readCString/writeCString
+        fun put(a: Int, s: String) { val b = s.toByteArray(); m.write(a, b, 0, b.size); m.writeByte(a + b.size, 0) }
+        val cases = listOf(1003 to "", 2001 to "a", 3005 to "héllo wörld ✓", 4096 to "x".repeat(1000),
+            65536 - 5 to "cross-page-string", 2 * 65536 - 1 to "z".repeat(70_000))   // 마지막: 페이지 둘을 넘음
+        for ((a, s) in cases) {
+            put(a, s)
+            assertEquals(s, m.readCString(a), "readCString @$a")
+            assertEquals(dflt.readCString(a), m.readCString(a), "endive 기본과 같음 @$a")
+            assertEquals(s, m.cstr(a), "CStrings.cstr @$a")
+        }
+        // 0 바이트 하나 기준 — UTF-16 도 endive 와 같은 의미 (세그먼트 경로를 타지 않음)
+        m.write(500, byteArrayOf(0x41, 0, 0x42, 0, 0, 0), 0, 6)
+        assertEquals(dflt.readCString(500, Charsets.UTF_16LE), m.readCString(500, Charsets.UTF_16LE))
+        // NUL 없이 메모리 끝 → trap
+        m.fill(1, 4 * 65536 - 16, 4 * 65536)
+        assertFailsWith<WasmRuntimeException> { m.readCString(4 * 65536 - 16) }
+        assertFailsWith<WasmRuntimeException> { m.readCString(4 * 65536) }
+        // 쓰기: setString 경로(페이지 안), 페이지 걸침, 비 ASCII, 메모리 끝 넘침
+        for ((a, s) in listOf(7000 to "plain ascii", 9000 to "한글 ✓ \uD83D\uDE00", 65536 - 3 to "spans pages", 0 to "")) {
+            m.writeCString(a, s)
+            assertEquals(s, m.readCString(a), "writeCString @$a")
+            assertEquals(0.toByte(), m.read(a + s.toByteArray().size), "NUL @$a")
+        }
+        assertFailsWith<WasmRuntimeException> { m.writeCString(4 * 65536 - 3, "abc") }
+    }
+
+    @Test
     fun `NioBufferMemory HEAP 페이지 - 원자 미지원 JVM 에선 공유 거부, 비공유는 일반 접근으로 동작`() {
         println("[NioBufferMemory] ${NioBufferMemory.capabilities()}")
         val nonShared = NioBufferMemory(MemoryLimits(4, 64, false), NioBufferMemory.Pages.HEAP)

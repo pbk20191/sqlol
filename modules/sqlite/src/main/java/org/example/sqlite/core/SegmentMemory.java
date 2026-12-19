@@ -7,6 +7,8 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
@@ -203,6 +205,76 @@ public final class SegmentMemory implements Memory {
                 dest += chunk; src += chunk; size -= chunk;
             }
         }
+    }
+
+    // ---- 문자열 (C 문자열은 MemorySegment 의 getString/setString 을 페이지 안에서) ----
+    // 길이를 아는 readString 은 기본(readBytes + new String)이 최선이다: 공개 API 로는 String 이 byte[] 를 복사 없이 넘겨받을 수 없고,
+    // JDK 25 에는 길이를 받는 getString 이 없다. 특화하는 건 NUL 종단 쪽:
+    //  - 읽기: endive 기본은 바이트마다 read(int) 로 NUL 을 찾는다 → 페이지 세그먼트 getString (JDK 의 SWAR strlen).
+    //  - 쓰기: endive 기본은 writeString(addr, s + "\0") (문자열 연결 + getBytes) → setString 은 ASCII 호환 String 이면
+    //    String 내부 바이트를 바로 복사한다 (할당 없음).
+    // getString/setString 의 종단자 폭은 charset 을 따른다 (UTF-16 이면 2바이트). endive 의미는 항상 0 바이트 하나라서
+    // 한 바이트 종단 charset 만 세그먼트 경로로 보내고 나머지는 strlen + 기본 경로.
+
+    private static final long LO = 0x0101010101010101L;
+    private static final long HI = 0x8080808080808080L;
+
+    /** 0 바이트 하나가 종단자인 charset 의 문자당 최대 바이트 수, 아니면 0. */
+    private static int maxBytesPerChar(Charset cs) {
+        if (cs == StandardCharsets.UTF_8) return 3; // 보충 문자 = char 2개 → 4바이트, char 당 3 이하
+        if (cs == StandardCharsets.US_ASCII || cs == StandardCharsets.ISO_8859_1) return 1;
+        return 0;
+    }
+
+    /**
+     * {@code addr} 의 NUL 종단 문자열 바이트 길이 (0 바이트 하나 기준). 페이지를 넘는 문자열·한 바이트 종단이 아닌 charset 용.
+     * {@code addr} 를 감싸는 정렬 8바이트 워드부터 SWAR 영바이트 검사 — 첫 워드의 {@code addr} 앞 바이트는 0xFF 로 덮어 무시.
+     * 정렬 워드는 페이지(64KiB)를 넘지 않는다. 메모리 끝까지 없으면 out of bounds.
+     */
+    private int strlen(int addr) {
+        int end = sizeInBytes();
+        if (addr < 0 || addr >= end) throw oob(addr, 1);
+        int w = addr & ~7;
+        long v = pages[w >>> PAGE_SHIFT].get(U64, w & PAGE_MASK) | ((1L << ((addr & 7) << 3)) - 1);
+        while (true) {
+            long z = (v - LO) & ~v & HI; // 가장 낮은 표시 바이트는 정확 (오탐은 진짜 0 보다 위 바이트에서만)
+            if (z != 0) return w + (Long.numberOfTrailingZeros(z) >>> 3) - addr;
+            w += 8;
+            if (w >= end) throw oob(addr, w - addr);
+            v = pages[w >>> PAGE_SHIFT].get(U64, w & PAGE_MASK);
+        }
+    }
+
+    @Override public String readCString(int addr) { return readCString(addr, StandardCharsets.UTF_8); }
+
+    @Override
+    public String readCString(int addr, Charset charset) {
+        if (maxBytesPerChar(charset) != 0 && addr >= 0 && addr < sizeInBytes()) {
+            try {
+                return pages[addr >>> PAGE_SHIFT].getString(addr & PAGE_MASK, charset);
+            } catch (IndexOutOfBoundsException pageEndBeforeNul) {
+                // 페이지 안에 NUL 이 없음 (페이지를 넘는 문자열) → 아래
+            }
+        }
+        int n = strlen(addr);
+        return n == 0 ? "" : new String(readBytes(addr, n), charset);
+    }
+
+    @Override public void writeCString(int addr, String str) { writeCString(addr, str, StandardCharsets.UTF_8); }
+
+    @Override
+    public void writeCString(int addr, String str, Charset charset) {
+        int k = maxBytesPerChar(charset);
+        int po = addr & PAGE_MASK;
+        // 최악 길이 + NUL 이 이 페이지·메모리 안에 확실히 들어갈 때만 — 쓰다가 경계에서 실패하는 부분 쓰기가 없다.
+        if (k != 0 && addr >= 0 && (long) str.length() * k + 1 <= PAGE_SIZE - po && addr < sizeInBytes()) {
+            pages[addr >>> PAGE_SHIFT].setString(po, str, charset);
+            return;
+        }
+        byte[] b = str.getBytes(charset);
+        checkBounds(addr, b.length + 1);
+        write(addr, b, 0, b.length);
+        writeByte(addr + b.length, (byte) 0);
     }
 
     // ---- 단일 값 (페이지 경계를 넘으면 바이트 조립) ----

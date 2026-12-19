@@ -1547,3 +1547,17 @@ endive 를 1.1.0 으로 올렸다 (코드 변경 없음, 전체 테스트·주�
 | C=24 | 25.3s | 26.7s | 24.9s | 25.4s |
 | C=64 | 64.8s, GC 1053ms/133회 | 129.7s, GC 1705ms/734회 | 67.1s, **GC 435ms/55회** | 68.1s |
 - 마이크로: 경합 원자 증가 8M 은 줄무늬 락(72ms)이 CAS(347~446ms)보다 빠르지만, 실부하(C=64)에선 SegmentMemory 가 2배 빠르다.
+
+**C 문자열 특화 (SegmentMemory)** — `readCString`/`writeCString` 을 페이지 세그먼트의 `getString`/`setString` 으로.
+- 길이를 아는 `readString` 은 특화하지 않는다: JDK 25 `getString` 도 내부가 `byte[]` 복사 + `new String` (javap 확인), 길이 받는 판은 없음.
+- 읽기: NUL 이 페이지 안이면 `getString` (JDK SWAR strlen), 페이지를 넘으면 IOOBE → 정렬 워드 SWAR `strlen` + readBytes.
+  `CStrings.cstr` 는 `SegmentMemory` 면 이 경로 (NioBufferMemory 는 기존 readLong SWAR).
+- 쓰기: 최악 길이(UTF-8 char 당 3) + NUL 이 페이지 안에 확실히 들어가면 `setString` — ASCII 호환 String 은 내부 바이트를 바로 복사 (할당 없음).
+  endive 기본은 `writeString(addr, s + "\0")` (연결 + getBytes).
+- 종단자 의미는 endive 와 같게 항상 0 바이트 하나: getString/setString 은 charset 따라 폭이 바뀌므로 UTF-8/ASCII/Latin-1 만 세그먼트 경로.
+
+| NUL 종단 읽기 (JDK 25, ns) | 7B | 24B | 100B | 1000B |
+|---|---|---|---|---|
+| endive 기본 (바이트마다 read) | 41.5 | 59.5 | 206 | 1227 |
+| CStrings cstrlen(readLong) + readString | 62.9 | 49.3 | 58.6 | 262 |
+| SegmentMemory.readCString | **12.6** | **15.1** | **23.0** | **128** |
