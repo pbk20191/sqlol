@@ -293,6 +293,16 @@ class SqliteConnection internal constructor(
      * `sqlite3_interrupt` 플래그를 세워, 진행 중 문장이 rc=9(SQLITE_INTERRUPT)로 즉시 풀린다.
      * 실행 중 문장이 없으면 no-op. 커넥션은 취소 후에도 계속 사용 가능.
      */
+    /**
+     * 런타임 로드 wasm 확장(§28 시제품)을 이 커넥션에 붙인다. SQL `load_extension()` 은 계속 막혀 있고 이 Java API 로만 붙는다.
+     * 확장은 이 커넥션의 메모리·sqlite3 API 를 그대로 쓸 수 있으니 네이티브 확장과 같은 신뢰가 필요하다.
+     */
+    fun loadExtension(ext: WasmExtension) {
+        check(!closed.get()) { "connection closed" }
+        val rc = worker.attachExtension(ext)
+        check(rc == 0) { "확장 ${ext.name} 초기화 rc=$rc" }
+    }
+
     fun cancel() {
         rt.interruptDb(worker.dbPtr)
     }

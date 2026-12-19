@@ -489,6 +489,8 @@ class JvmVfsRuntime internal constructor(
         val exports: JvmVfsModule_ModuleExports,
         internal val tid: Int,
         internal val args: Int,
+        /** child 인스턴스 자체 — 런타임 로드 확장(§28)을 이 child 의 테이블·export 에 묶을 때. */
+        internal val instance: Instance,
     )
 
     /**
@@ -519,7 +521,7 @@ class JvmVfsRuntime internal constructor(
         } catch (t: Throwable) {
             if (!t.isSuspend()) throw t
         }
-        return ChildModule(childExports, req.tid, req.args)
+        return ChildModule(childExports, req.tid, req.args, checkNotNull(req.instance))
     }
 
     private fun Throwable.isSuspend(): Boolean =
@@ -682,6 +684,7 @@ class SpawnWorkerHandle(
     /** route A — main 의 pthread_create 안: child 인스턴스만 만들어 [exports]/[tid]/[args] 에 돌려준다 (스레드 없음). */
     class Phase1 : SpawnPhase {
         var exports: JvmVfsModule_ModuleExports? = null
+        var instance: Instance? = null
         var tid = 0
         var args = 0
     }
@@ -775,7 +778,9 @@ class SpawnWorkerHandle(
                     // globals/table 초기화뿐, 공유메모리의 passive segment 적용은 1회 가드됨).
                     // route B(wasi_thread_start) 는 여기서 하지 않는다 — 아직 __tl_lock 안이다. spawnPthread 가
                     // pthread_create 리턴 뒤 같은 스레드에서 부른다.
-                    phase.exports = JvmVfsModule_ModuleExports(buildChild(instance))
+                    val child = buildChild(instance)
+                    phase.instance = child
+                    phase.exports = JvmVfsModule_ModuleExports(child)
                     phase.tid = threadCounter.getAndIncrement()
                     phase.args = v
                     longArrayOf(phase.tid.toLong())

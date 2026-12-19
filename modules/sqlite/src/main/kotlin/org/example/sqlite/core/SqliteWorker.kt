@@ -30,6 +30,21 @@ internal class SqliteWorker private constructor(
      */
     private val lock: ReentrantLock = ReentrantLock(),
 ) {
+    /**
+     * 런타임 로드 확장(§28)을 이 커넥션에 붙인다 — 이 child 의 테이블·sqlite3 export 에 묶은 확장 인스턴스를 만들고
+     * 진입점을 이 커넥션의 sqlite3* 로 부른다. 확장 인스턴스는 이 child 에서만 불린다 (그 child 의 락 아래).
+     */
+    internal fun attachExtension(ext: WasmExtension): Int = run { s ->
+        // 확장은 threads 타깃(shared memory import) 빌드 — 스레드 없는 전문화 모듈의 non-shared 메모리엔 못 붙는다
+        val c = checkNotNull(child) { "스레드 없는 전문화 모드(§27)에선 런타임 로드 확장을 아직 지원하지 않는다 (non-threads 확장 빌드 필요)" }
+        val a = ext.attach(c.instance, s.x, rt.mem, s.db)
+        if (a.staticData != 0) extStatic += a.staticData
+        a.rc
+    }
+
+    /** 붙인 확장들의 정적 데이터 블록 (공유 선형 메모리의 malloc) — db 를 닫은 뒤 free. [lock] 아래에서만. */
+    private val extStatic = ArrayList<Int>()
+
     /** 워커 소유 sqlite3* — [JvmVfsRuntime.interruptDb] 의 대상 (락 없이 접근 가능 — 실행 중 취소용). */
     val dbPtr: Int get() = session.db
 
@@ -62,6 +77,9 @@ internal class SqliteWorker private constructor(
         try {
             if (!closed.compareAndSet(false, true)) return
             session.close()
+            // 확장의 xDestroy 등은 sqlite3_close 안에서 끝났다 → 이제 정적 데이터를 돌려준다
+            extStatic.forEach { session.x.free(it) }
+            extStatic.clear()
             child?.let { rt.closeChild(it) }
         } finally {
             lock.unlock()
