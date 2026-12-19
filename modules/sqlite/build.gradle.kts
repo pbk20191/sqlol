@@ -10,7 +10,7 @@ buildscript {
     dependencies {
         // 이 스크립트가 직접 호출하는 Config/Generator 를 buildscript classpath 에만 올린다
         // (project classpath 에는 안 실림 — 아래 dependencies 블록과 무관, 공개 API 오염 없음).
-        classpath("run.endive:build-time-compiler:1.0.1")
+        classpath("run.endive:build-time-compiler:1.1.0")
     }
 }
 
@@ -33,8 +33,8 @@ kotlin {
 dependencies {
     // 라이브러리 공개 API에 endive 타입이 노출되지 않으므로 implementation 으로 충분
     // (2026-07 Chicory → endive: Bytecode Alliance 이관, com.dylibso.chicory → run.endive)
-    implementation("run.endive:runtime:1.0.1")
-    implementation("run.endive:wasi:1.0.1")
+    implementation("run.endive:runtime:1.1.0")
+    implementation("run.endive:wasi:1.1.0")
     // 임시 파일(sorter 스필·임시 테이블·VACUUM)을 JVM 힙에 두는 옵션 (TempStore.JVM_HEAP) —
     // WASI "/tmp" preopen 을 인메모리 NIO FileSystem 으로. 파일 내용 = 힙 블록, 삭제·close 시 GC 회수.
     implementation("com.google.jimfs:jimfs:1.3.0")
