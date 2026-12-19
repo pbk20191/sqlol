@@ -20,8 +20,10 @@ VFSIMPORT("check_reserved") extern int  jvm_check_reserved(int conn, int id, con
 VFSIMPORT("shm_map")        extern int  jvm_shm_map(int id, const char *z, int iRegion, int szRegion, int bExtend);
 VFSIMPORT("shm_lock")       extern int  jvm_shm_lock(int conn, int id, const char *z, int offset, int n, int flags);
 VFSIMPORT("shm_unmap")      extern int  jvm_shm_unmap(int conn, int id, const char *z, int deleteFlag);
+/* 커넥션별 메모리 모드(BUILD.md §21) 전용: wal-index 사본을 JVM 원본과 맞춘다. 공유 메모리 기본 모드에선 안 불린다. */
+VFSIMPORT("shm_barrier")    extern void jvm_shm_barrier(int conn, int id, const char *z);
 /* 메인 DB 파일(자기 것이든 ATTACH 든) 소유권 (BUILD.md §24): JVM 안에서 한 파일은 런타임 하나만 연다.
- * open_main 0 = 허락, 아니면 SQLite rc (다른 런타임/프로세스가 소유 → SQLITE_BUSY). 허락받은 핸들은 close 때 close_main. */
+ * open_main 0 = 허락, 아니면 SQLite rc (다른 런타임/프로세스가 소유 → SQLITE_CANTOPEN). 허락받은 핸들은 close 때 close_main. */
 VFSIMPORT("open_main")      extern int  jvm_open_main(const char *z);
 VFSIMPORT("close_main")     extern void jvm_close_main(const char *z);
 
@@ -103,7 +105,15 @@ static int    jShmMap(sqlite3_file *f,int iRegion,int szRegion,int bExtend,void 
     return ptr ? SQLITE_OK : (bExtend ? SQLITE_IOERR_SHMMAP : SQLITE_OK);
 }
 static int    jShmLock(sqlite3_file *f,int offset,int n,int flags){ return jvm_shm_lock(CONN(f),NID(f),NAME(f),offset,n,flags); }
-static void   jShmBarrier(sqlite3_file *f){ __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+static int    gShmSync = 0;            /* 1 = 커넥션별 메모리 모드: barrier 마다 JVM 이 wal-index 사본을 동기화 */
+static void   jShmBarrier(sqlite3_file *f){
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if(gShmSync) jvm_shm_barrier(CONN(f),NID(f),NAME(f));
+}
+
+/* install_jvm_vfs 전에 JVM 이 1회 호출 (커넥션별 메모리 모드에서만). */
+__attribute__((export_name("jvm_set_shm_sync")))
+void jvm_set_shm_sync(int on){ gShmSync=on; }
 static int    jShmUnmap(sqlite3_file *f,int deleteFlag){ return jvm_shm_unmap(CONN(f),NID(f),NAME(f),deleteFlag); }
 
 static const sqlite3_io_methods JVM_IO = {

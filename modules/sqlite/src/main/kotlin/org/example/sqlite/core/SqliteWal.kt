@@ -22,6 +22,8 @@ class SqliteWal private constructor(
     private val writer: SqliteWorker,
     private val readers: List<SqliteWorker>,
     private val readerPool: LinkedBlockingQueue<SqliteWorker>,
+    /** §27 커넥션별 메모리 모드에서 워커마다 만든 런타임 (공유 모드면 비어 있음). */
+    private val ownedRuntimes: List<JvmVfsRuntime> = emptyList(),
 ) : AutoCloseable {
 
     private fun <T> borrowReader(fn: (SqliteWorker) -> T): T {
@@ -63,6 +65,7 @@ class SqliteWal private constructor(
     }
 
     internal val rt: JvmVfsRuntime get() = handle.rt
+    internal fun runtimes(): List<JvmVfsRuntime> = handle.runtimes()
     private val closed = AtomicBoolean(false)
 
     /** 워커 종료(in-flight 호출은 per-child 락으로 자연 대기) → 런타임·소유 락·임시 저장소 반납. 멱등. */
@@ -72,6 +75,7 @@ class SqliteWal private constructor(
             writer.stop()
             readers.forEach { it.stop() }
         } finally {
+            ownedRuntimes.forEach { runCatching { it.close() } }
             handle.close()   // 정리 실패 시에도 소유권은 반납 (잔류 락 방지)
         }
     }
@@ -84,16 +88,22 @@ class SqliteWal private constructor(
         fun open(hostDir: Path, fileName: String, readers: Int = 3): SqliteWal {
             val h = SqliteDataSource.openRuntimeHandle(hostDir, fileName)
             val spawned = ArrayList<SqliteWorker>(readers + 1)
+            val owned = ArrayList<JvmVfsRuntime>()
             try {
                 // newWorker 가 런타임의 spawn 락으로 하나씩 만든다 (§9: 동시 open/WAL/memory.grow 경합 방지)
-                repeat(readers + 1) { spawned += h.rt.newWorker(h.guestPath) }
+                repeat(readers + 1) {
+                    val crt = h.connectionRuntime()
+                    if (crt !== h.rt) owned += crt
+                    spawned += crt.newWorker(h.guestPath)
+                }
             } catch (t: Throwable) {
                 spawned.forEach { runCatching { it.stop() } }
+                owned.forEach { runCatching { it.close() } }
                 h.close()
                 throw t
             }
             val readerWorkers = spawned.drop(1)
-            return SqliteWal(h, spawned[0], readerWorkers, LinkedBlockingQueue(readerWorkers))
+            return SqliteWal(h, spawned[0], readerWorkers, LinkedBlockingQueue(readerWorkers), owned)
         }
     }
 }

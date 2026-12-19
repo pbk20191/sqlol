@@ -34,7 +34,7 @@ class SqliteDataSource @JvmOverloads constructor(
 ) : AutoCloseable {
 
     private val handle: RuntimeHandle =
-        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads, options.yieldEveryOps, options.attachDirs, options.linearMemory, SqliteExtension.mask(options.extensions))
+        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads, options.yieldEveryOps, options.attachDirs, options.linearMemory, options.memoryMode, SqliteExtension.mask(options.extensions))
     internal val rt: JvmVfsRuntime get() = handle.rt
     private val connections = ConcurrentHashMap.newKeySet<SqliteConnection>()
     private val closed = AtomicBoolean(false)
@@ -46,7 +46,14 @@ class SqliteDataSource @JvmOverloads constructor(
     /** 커넥션 생성 — 워커를 그때그때 spawn (open+WAL+warmup 완료 후 반환). */
     fun getConnection(): SqliteConnection {
         check(!closed.get()) { "DataSource closed" }
-        val con = SqliteConnection(this, rt.newWorker(handle.guestPath))
+        // §27 커넥션별 메모리 모드면 커넥션마다 런타임 하나 (커넥션이 소유, close 때 함께 닫힘)
+        val crt = handle.connectionRuntime()
+        val con = try {
+            SqliteConnection(this, crt, crt.newWorker(handle.guestPath), ownsRuntime = crt !== rt)
+        } catch (t: Throwable) {
+            if (crt !== rt) runCatching { crt.close() }
+            throw t
+        }
         connections += con
         // close() 와 경합했으면 방금 만든 커넥션은 close() 의 스냅샷에 빠졌을 수 있다 → 직접 닫는다.
         if (closed.get()) { con.close(); error("DataSource closed") }
@@ -60,7 +67,10 @@ class SqliteDataSource @JvmOverloads constructor(
      * 공유 선형 메모리(모든 커넥션의 SQLite C 힙) 현재 크기 — wasm 메모리는 커지기만 하므로 이 값이
      * 곧 지금까지의 최고 수위다.
      */
-    fun linearMemoryBytes(): Long = rt.mem.pages().toLong() * 65536
+    fun linearMemoryBytes(): Long = handle.runtimes().sumOf { it.mem.pages().toLong() } * 65536
+
+    /** 이 DataSource 의 살아 있는 런타임 전부 (커넥션별 모드면 커넥션마다 하나) — 진단·측정. */
+    internal fun runtimes(): List<JvmVfsRuntime> = handle.runtimes()
 
     /** SQLite C 힙 사용량 (바이트). [SqliteOptions.fixedHeapMiB] 를 준 런타임에서만 집계된다 (아니면 0). */
     fun cHeapUsedBytes(): Long = rt.cHeapUsed()
@@ -90,6 +100,9 @@ class SqliteDataSource @JvmOverloads constructor(
      * core 밖에서 구현 불가(sealed)이고, 획득은 [openRuntime]/[openMemoryRuntime](opt-in)로만.
      */
     sealed interface IRuntimeHandle {
+        /** 이 핸들의 커넥션-메모리 관계 (§27). */
+        val memoryMode: MemoryMode
+
         /** 이 런타임 위에 워커 포트 1개 spawn — 같은 핸들의 포트들은 런타임을 공유한다. */
         fun spawnPort(readOnly: Boolean, release: Runnable): WorkerDbPort
 
@@ -109,18 +122,48 @@ class SqliteDataSource @JvmOverloads constructor(
         private val deleteTmpOnClose: Boolean,
         private val tmpFs: java.nio.file.FileSystem? = null,   // TempStore.JVM_HEAP 의 인메모리 FS
         private val mainFile: Path? = null,                    // §24 소유권 pin (null = :memory:)
+        /** §27 커넥션별 메모리 모드면 커넥션 런타임을 만드는 법 (null = 공유 모드, 모든 커넥션이 [rt]). */
+        private val perConnection: (() -> JvmVfsRuntime)? = null,
     ) : IRuntimeHandle {
         private val closed = AtomicBoolean(false)
 
-        override fun spawnPort(readOnly: Boolean, release: Runnable): WorkerDbPort =
-            WorkerDbPort.spawn(rt, guestPath, readOnly, hostTmp, release)
+        override val memoryMode: MemoryMode get() = when {
+            perConnection == null -> MemoryMode.SHARED
+            rt.singleThreaded -> MemoryMode.PER_CONNECTION_NO_THREADS
+            else -> MemoryMode.PER_CONNECTION
+        }
+
+        /** 새 커넥션이 쓸 런타임 — 공유 모드는 [rt], 커넥션별 모드는 새 런타임(호출측이 소유·close). */
+        internal fun connectionRuntime(): JvmVfsRuntime {
+            check(!closed.get()) { "runtime closed" }
+            val f = perConnection ?: return rt
+            return f().also { r -> connRuntimes += r; r.onClose = { connRuntimes -= r } }
+        }
+
+        private val connRuntimes = ConcurrentHashMap.newKeySet<JvmVfsRuntime>()
+
+        /** 지금 살아 있는 이 핸들의 런타임 전부 (기본 런타임 + 커넥션별 모드의 커넥션 런타임) — 진단·측정용. */
+        internal fun runtimes(): List<JvmVfsRuntime> = listOf(rt) + connRuntimes.filterNot { it.isClosed }
+
+        override fun spawnPort(readOnly: Boolean, release: Runnable): WorkerDbPort {
+            val crt = connectionRuntime()
+            if (crt === rt) return WorkerDbPort.spawn(rt, guestPath, readOnly, hostTmp, release)
+            return try {
+                WorkerDbPort.spawn(crt, guestPath, readOnly, hostTmp) {
+                    try { release.run() } finally { crt.close() }
+                }
+            } catch (t: Throwable) {
+                runCatching { crt.close() }
+                throw t
+            }
+        }
 
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
             try {
                 rt.close()
             } finally {
-                mainFile?.let { HostFileOwners.unpin(it, rt) }
+                mainFile?.let { HostFileOwners.unpin(it, rt.fileOwner) }
                 ownerLock?.close()
                 tmpFs?.let { runCatching { it.close() } }
                 if (deleteTmpOnClose && tmpFs == null) runCatching {
@@ -156,7 +199,8 @@ class SqliteDataSource @JvmOverloads constructor(
             guestThreads: java.util.concurrent.Executor? = null,
             yieldEveryOps: Int = 0,
             attachDirs: List<Path> = emptyList(),
-            linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
+            linearMemory: LinearMemory? = null,
+            memoryMode: MemoryMode = MemoryMode.default(),
             extensions: Int = SqliteExtension.mask(SqliteExtension.DEFAULT),
         ): RuntimeHandle {
             val ownerLock = DbOwnerLock.acquire(hostDir, fileName)
@@ -168,17 +212,23 @@ class SqliteDataSource @JvmOverloads constructor(
                 }
                 // ATTACH 허용 디렉터리 (§24): guest 경로 = 호스트 절대 경로 그대로 → `ATTACH '/abs/dir/x.db'` 가 그대로 통한다
                 val attach = attachDirs.associate { d -> d.toAbsolutePath().normalize().let { it.toString() to it } }
-                val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp) + attach, fixedHeapMiB * 1024 * 1024, guestThreads, yieldEveryOps, linearMemory, extensions)
+                val preopens = mapOf("/db" to hostDir, "/tmp" to tmp) + attach
+                val mem = linearMemory ?: memoryMode.defaultLinearMemory()
+                // §27 커넥션별: 모든 런타임이 같은 SharedVfs(락·wal-index 원본·페이지 캐시·파일 소유자)를 쓴다
+                val shared = if (memoryMode.perConnection) SharedVfs() else null
+                fun newRt() = JvmVfsRuntime(preopens, fixedHeapMiB * 1024 * 1024, guestThreads, yieldEveryOps, shared, mem, memoryMode.singleThreaded, extensions = extensions)
+                val rt = newRt()
                 val mainFile = hostDir.resolve(fileName)
                 try {
-                    HostFileOwners.pin(mainFile, rt)   // 이 런타임의 자기 파일 — 다른 런타임의 ATTACH 를 막는다
+                    HostFileOwners.pin(mainFile, rt.fileOwner)   // 이 런타임(묶음)의 자기 파일 — 다른 런타임의 ATTACH 를 막는다
                     val guestPath = "/db/$fileName"
                     val init = rt.openDb(guestPath)
                     rt.exec(init, "PRAGMA journal_mode=WAL")
                     rt.closeDb(init)
-                    return RuntimeHandle(rt, guestPath, tmp, ownerLock, deleteTmpOnClose = false, tmpFs = tmpFs, mainFile = mainFile)
+                    return RuntimeHandle(rt, guestPath, tmp, ownerLock, deleteTmpOnClose = false, tmpFs = tmpFs, mainFile = mainFile,
+                        perConnection = if (shared != null) ::newRt else null)
                 } catch (t: Throwable) {
-                    HostFileOwners.unpin(mainFile, rt)
+                    HostFileOwners.unpin(mainFile, rt.fileOwner)
                     runCatching { rt.close() }
                     throw t
                 }
@@ -205,11 +255,17 @@ class SqliteDataSource @JvmOverloads constructor(
 
         /** `:memory:` 런타임 — 워커별 사유 인메모리 DB. backup/restore 중계용 "/tmp" preopen. */
         @InternalRuntimeApi
-        fun openMemoryRuntime(): IRuntimeHandle {
+        fun openMemoryRuntime(): IRuntimeHandle = openMemoryRuntime(MemoryMode.default())
+
+        internal fun openMemoryRuntime(memoryMode: MemoryMode): IRuntimeHandle {
             val tmp = Files.createTempDirectory("sqlite-jvm-mem")
             try {
-                val rt = JvmVfsRuntime(mapOf("/tmp" to tmp))
-                return RuntimeHandle(rt, ":memory:", tmp, ownerLock = null, deleteTmpOnClose = true)
+                val shared = if (memoryMode.perConnection) SharedVfs() else null
+                val mem = memoryMode.defaultLinearMemory()
+                fun newRt() = JvmVfsRuntime(mapOf("/tmp" to tmp), 0, null, 0, shared, mem, memoryMode.singleThreaded)
+                val rt = newRt()
+                return RuntimeHandle(rt, ":memory:", tmp, ownerLock = null, deleteTmpOnClose = true,
+                    perConnection = if (shared != null) ::newRt else null)
             } catch (t: Throwable) {
                 runCatching { Files.deleteIfExists(tmp) }
                 throw t
@@ -224,7 +280,10 @@ class SqliteDataSource @JvmOverloads constructor(
  */
 class SqliteConnection internal constructor(
     private val ds: SqliteDataSource,
+    /** 이 커넥션의 런타임 — 공유 모드면 DataSource 의 것, 커넥션별 모드(§27)면 이 커넥션 전용. */
+    private val rt: JvmVfsRuntime,
     private val worker: SqliteWorker,
+    private val ownsRuntime: Boolean = false,
 ) : AutoCloseable {
 
     private val closed = AtomicBoolean(false)
@@ -246,7 +305,7 @@ class SqliteConnection internal constructor(
     }
 
     fun cancel() {
-        ds.rt.interruptDb(worker.dbPtr)
+        rt.interruptDb(worker.dbPtr)
     }
 
     /** ?-바인딩 prepared statement 생성 — stmt 는
@@ -337,7 +396,7 @@ class SqliteConnection internal constructor(
             window -> FunctionKind.WINDOW
             else -> FunctionKind.AGGREGATE
         }
-        val rc = submitTask { s -> s.createFunction(name, nArgs, flags, udf, kind, ds.rt.cbPtrs) }
+        val rc = submitTask { s -> s.createFunction(name, nArgs, flags, udf, kind, rt.cbPtrs) }
         check(rc == 0) { "create function rc=$rc: $name" }
     }
 
@@ -362,7 +421,11 @@ class SqliteConnection internal constructor(
         // 열린 stmt 는 닫힘 표시만 — 실제 finalize 는 워커 종료(Session.close)가 일괄 수행
         statements.forEach { it.markClosed() }
         statements.clear()
-        worker.stop()
-        ds.onConnectionClosed(this)
+        try {
+            worker.stop()
+        } finally {
+            if (ownsRuntime) runCatching { rt.close() }
+            ds.onConnectionClosed(this)
+        }
     }
 }

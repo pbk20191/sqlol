@@ -41,6 +41,8 @@ class JvmPageCacheTest {
 
     @Test
     fun `선형 메모리 - 커넥션 20개 동시 스캔, JVM 힙 캐시는 선형 메모리를 키우지 않는다`() {
+        // 공유 메모리가 커지는 것을 대조군으로 재는 테스트 — 커넥션별 모드(§27)는 커넥션을 닫을 때 메모리째 사라져 해당 없음
+        org.junit.jupiter.api.Assumptions.assumeTrue(MemoryMode.default() == MemoryMode.SHARED)
         val rows = 8_000; val conns = 20; val expect = rows * 4000L
         val (b0, b1) = SqliteDataSource(Files.createTempDirectory("pcoff"), "a.db",
             SqliteOptions(jvmPageCache = false)).use { ds ->

@@ -130,6 +130,7 @@ class SqliteWalTest {
 
     @Test
     fun `sorter 보조 스레드 (PRAGMA threads) — 하이브리드 spawn 위임`() {
+        org.junit.jupiter.api.Assumptions.assumeFalse(MemoryMode.default().singleThreaded)   // §27 스레드 없는 모듈
         val dir = Files.createTempDirectory("sqlitewal")
         SqliteWal.open(dir, "sort.db", readers = 1).use { db ->
             db.exec("CREATE TABLE t(v INTEGER)")
@@ -143,7 +144,7 @@ class SqliteWalTest {
             assertEquals(200_000L, db.queryLong("SELECT count(*) FROM t"))
             assertEquals("ok", db.queryText("PRAGMA integrity_check"))
             // child(writer 워커) 내부 pthread_create 가 하이브리드 디스패처를 거쳐 진짜 spawn 으로 위임됐는지
-            assertTrue(db.rt.delegatedSpawns.get() >= 1) {
+            assertTrue(db.runtimes().sumOf { it.delegatedSpawns.get() } >= 1) {
                 "sorter 보조 스레드 위임 0회 — threads pragma 가 무시됐거나 스필 미발생"
             }
         }

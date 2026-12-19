@@ -116,17 +116,18 @@ class JvmPthreadBootstrapSpikeTest {
         // (§18) 락/shm import 는 (…, id, z, …) — 스파이크는 name_id 를 0 으로 돌려 늘 z 문자열 경로를 쓴다
         val vfsImports = arrayOf(
             hf("name_id", 1) { _, _ -> 0L },
-            hf("lock", 4) { i, a -> locks.lock(a[0].toInt(), cstr(i, a[2]), a[3].toInt()).toLong() },
-            hf("unlock", 4) { i, a -> locks.unlock(a[0].toInt(), cstr(i, a[2]), a[3].toInt()).toLong() },
-            hf("check_reserved", 3) { i, a -> locks.checkReserved(a[0].toInt(), cstr(i, a[2])).toLong() },
+            hf("lock", 4) { i, a -> locks.lock(a[0], cstr(i, a[2]), a[3].toInt()).toLong() },
+            hf("unlock", 4) { i, a -> locks.unlock(a[0], cstr(i, a[2]), a[3].toInt()).toLong() },
+            hf("check_reserved", 3) { i, a -> locks.checkReserved(a[0], cstr(i, a[2])).toLong() },
             hf("shm_map", 5) { i, a -> arena.map(cstr(i, a[1]), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong() },
-            hf("shm_lock", 6) { i, a -> locks.shmLock(a[0].toInt(), cstr(i, a[2]), a[3].toInt(), a[4].toInt(), a[5].toInt()).toLong() },
+            hf("shm_lock", 6) { i, a -> locks.shmLock(a[0], cstr(i, a[2]), a[3].toInt(), a[4].toInt(), a[5].toInt()).toLong() },
             hf("shm_unmap", 4) { i, a ->
-                val n = cstr(i, a[2]); locks.shmUnmap(a[0].toInt(), n)
+                val n = cstr(i, a[2]); locks.shmUnmap(a[0], n)
                 if (a[3].toInt() != 0) arena.dropFile(n)
                 0L
             },
         )
+        val shmBarrier = HostFunction("vfs", "shm_barrier", List(3) { ValType.I32 }, emptyList<ValType>()) { _, _ -> null }
 
         val module = JvmVfsModule.load()
         // 함수 인덱스 공간에서 wasi.thread-spawn 의 인덱스 (import 가 0..N-1 을 선점)
@@ -225,7 +226,7 @@ class JvmPthreadBootstrapSpikeTest {
                 ImportValues.builder()
                     .addFunction(*lockedArray)
                     .addFunction(threadSpawn)
-                    .addFunction(*vfsImports)
+                    .addFunction(*vfsImports).addFunction(shmBarrier)
                     .addFunction(*cbStubs)
                     .addFunction(*extraStubs)
                     .addMemory(ImportMemory("env", "memory", mem))

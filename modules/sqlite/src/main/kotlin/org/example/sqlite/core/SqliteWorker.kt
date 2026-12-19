@@ -21,15 +21,23 @@ internal class SqlResult(val rc: Int, val long: Long, val text: String)
  */
 internal class SqliteWorker private constructor(
     private val rt: JvmVfsRuntime,
-    private val child: JvmVfsRuntime.ChildModule,
+    /** null = 스레드 없는 전문화 런타임(§27) — 커넥션이 main 인스턴스에서 직접 돈다. */
+    private val child: JvmVfsRuntime.ChildModule?,
     private val session: Session,
+    /**
+     * per-child 직렬화 — child 의 `__stack_pointer` 는 하나라 동시 진입 금지. 재진입 가능해야 한다: UDF/훅 콜백이
+     * step 안에서 같은 커넥션으로 SQL 을 다시 실행할 수 있다. 전문화 런타임에선 main 인스턴스의 [JvmVfsRuntime.mainLock].
+     */
+    private val lock: ReentrantLock = ReentrantLock(),
 ) {
     /**
      * 런타임 로드 확장(§28)을 이 커넥션에 붙인다 — 이 child 의 테이블·sqlite3 export 에 묶은 확장 인스턴스를 만들고
      * 진입점을 이 커넥션의 sqlite3* 로 부른다. 확장 인스턴스는 이 child 에서만 불린다 (그 child 의 락 아래).
      */
     internal fun attachExtension(ext: WasmExtension): Int = run { s ->
-        val a = ext.attach(child.instance, s.x, rt.mem, s.db)
+        // 확장은 threads 타깃(shared memory import) 빌드 — 스레드 없는 전문화 모듈의 non-shared 메모리엔 못 붙는다
+        val c = checkNotNull(child) { "스레드 없는 전문화 모드(§27)에선 런타임 로드 확장을 아직 지원하지 않는다 (non-threads 확장 빌드 필요)" }
+        val a = ext.attach(c.instance, s.x, rt.mem, s.db)
         if (a.staticData != 0) extStatic += a.staticData
         a.rc
     }
@@ -40,11 +48,6 @@ internal class SqliteWorker private constructor(
     /** 워커 소유 sqlite3* — [JvmVfsRuntime.interruptDb] 의 대상 (락 없이 접근 가능 — 실행 중 취소용). */
     val dbPtr: Int get() = session.db
 
-    /**
-     * per-child 직렬화 — child 의 `__stack_pointer` 는 하나라 동시 진입 금지. 재진입 가능해야 한다: UDF/훅 콜백이
-     * step 안에서 같은 커넥션으로 SQL 을 다시 실행할 수 있다.
-     */
-    private val lock = ReentrantLock()
     private val closed = AtomicBoolean(false)
 
     val isClosed: Boolean get() = closed.get()
@@ -77,7 +80,7 @@ internal class SqliteWorker private constructor(
             // 확장의 xDestroy 등은 sqlite3_close 안에서 끝났다 → 이제 정적 데이터를 돌려준다
             extStatic.forEach { session.x.free(it) }
             extStatic.clear()
-            rt.closeChild(child)
+            child?.let { rt.closeChild(it) }
         } finally {
             lock.unlock()
         }
@@ -94,22 +97,30 @@ internal class SqliteWorker private constructor(
         internal fun spawn(rt: JvmVfsRuntime, guestPath: String, openFlags: OpenFlags): SqliteWorker {
             val child = rt.spawnPthread()
             try {
-                val s = Session(child.exports, rt.mem, guestPath, openFlags)
-                try {
-                    s.exec("PRAGMA journal_mode=WAL")   // readonly/:memory: 면 거부돼도 무해 (rc 무시)
-                    // WAL 공식 권장 조합: NORMAL 은 커밋마다 fsync 하지 않고 checkpoint 에서만 sync.
-                    s.exec("PRAGMA synchronous=NORMAL")
-                    s.exec("PRAGMA busy_timeout=5000")
-                    rt.installYield(s.x, s.db)   // §23 (yieldEveryOps=0 이면 아무것도 안 건다)
-                    rt.installExtensions(s.x, s.db)   // §29 정적 링크 확장
-                    check(s.run("SELECT 1", isQuery = true).long == 1L) { "warmup 실패" }
-                } catch (t: Throwable) {
-                    s.close()
-                    throw t
-                }
-                return SqliteWorker(rt, child, s)
+                return SqliteWorker(rt, child, openSession(rt, child.exports, guestPath, openFlags))
             } catch (t: Throwable) {
                 runCatching { rt.closeChild(child) }
+                throw t
+            }
+        }
+
+        /** §27 스레드 없는 전문화 런타임: child 없이 main 인스턴스 위에 커넥션, 락은 main 의 것. */
+        internal fun direct(rt: JvmVfsRuntime, guestPath: String, openFlags: OpenFlags): SqliteWorker =
+            rt.mainLock.withLock { SqliteWorker(rt, null, openSession(rt, rt.exports, guestPath, openFlags), rt.mainLock) }
+
+        private fun openSession(rt: JvmVfsRuntime, x: JvmVfsModule_ModuleExports, guestPath: String, openFlags: OpenFlags): Session {
+            val s = Session(x, rt.mem, guestPath, openFlags)
+            try {
+                s.exec("PRAGMA journal_mode=WAL")   // readonly/:memory: 면 거부돼도 무해 (rc 무시)
+                // WAL 공식 권장 조합: NORMAL 은 커밋마다 fsync 하지 않고 checkpoint 에서만 sync.
+                s.exec("PRAGMA synchronous=NORMAL")
+                s.exec("PRAGMA busy_timeout=5000")
+                rt.installYield(s.x, s.db)   // §23 (yieldEveryOps=0 이면 아무것도 안 건다)
+                rt.installExtensions(s.x, s.db)   // §29 정적 링크 확장
+                check(s.run("SELECT 1", isQuery = true).long == 1L) { "warmup 실패" }
+                return s
+            } catch (t: Throwable) {
+                s.close()
                 throw t
             }
         }

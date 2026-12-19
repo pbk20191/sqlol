@@ -71,4 +71,19 @@ class StaticExtensionsTest {
         assertEquals(1L, c.queryLong("SELECT 'a' REGEXP 'a'"))
         assertFailsWith<IllegalStateException> { c.queryText("SELECT decimal_add('1','2')") }
     }
+
+    @Test
+    fun `속도 - 커넥션 열기 비용 (확장 전부 대 없음)`() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getProperty("sqlol.bench") == "true")
+        fun openMs(ext: Set<SqliteExtension>): Double =
+            SqliteDataSource(Files.createTempDirectory("sextb"), "b.db", SqliteOptions(extensions = ext)).use { ds ->
+                repeat(10) { ds.getConnection().close() }
+                val t = System.nanoTime(); repeat(40) { ds.getConnection().close() }
+                (System.nanoTime() - t) / 40e6
+            }
+        // 번갈아 5회씩, 최솟값 (JIT·디스크 잡음 제거)
+        val none = ArrayList<Double>(); val all = ArrayList<Double>()
+        repeat(5) { none += openMs(SqliteExtension.NONE); all += openMs(SqliteExtension.DEFAULT) }
+        println("[sext] ${MemoryMode.default()} 열기+닫기 최솟값 — 확장 없음 %.2fms, 기본 확장 %.2fms".format(none.min(), all.min()))
+    }
 }

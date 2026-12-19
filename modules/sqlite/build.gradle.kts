@@ -66,6 +66,11 @@ abstract class GenerateEndiveModules : DefaultTask() {
     @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)
     abstract val sqliteJvmWasm: org.gradle.api.file.RegularFileProperty
 
+    /** 커넥션별 메모리 모드 전문화 모듈 (스레드 없음, §27) — 같은 export 이름, 다른 AOT 머신. */
+    @get:org.gradle.api.tasks.InputFile
+    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)
+    abstract val sqliteJvmStWasm: org.gradle.api.file.RegularFileProperty
+
     @get:org.gradle.api.tasks.OutputDirectory
     abstract val outputClasses: org.gradle.api.file.DirectoryProperty
 
@@ -78,6 +83,7 @@ abstract class GenerateEndiveModules : DefaultTask() {
     @org.gradle.api.tasks.TaskAction
     fun generate() {
         generateOne(sqliteJvmWasm.asFile.get(), "com.example.wasm.JvmVfsModule")
+        generateOne(sqliteJvmStWasm.asFile.get(), "com.example.wasm.JvmVfsModuleSt")
     }
 
     private fun generateOne(wasmFile: File, name: String) {
@@ -104,6 +110,7 @@ val generateWasmAot by tasks.registering(GenerateEndiveModules::class) {
     description = "endive build-time-compiler 를 인프로세스로 실행해 wasm → Java/클래스 생성"
 
     sqliteJvmWasm.set(layout.projectDirectory.file("chicory-aot/sqlite3-jvm.wasm"))
+    sqliteJvmStWasm.set(layout.projectDirectory.file("chicory-aot/sqlite3-jvm-st.wasm"))
     outputClasses.set(generatedClassDir)
     outputSources.set(generatedJavaDir)
     outputResources.set(generatedResourcesDir)
@@ -155,7 +162,10 @@ tasks.test {
     useJUnitPlatform()
     // 수동 벤치 스위치 (예: StringCodecBenchTest) — `-Dsqlol.bench=true` 를 테스트 JVM 으로 전달
     System.getProperty("sqlol.bench")?.let { systemProperty("sqlol.bench", it) }
+    System.getProperty("sqlol.shmcheck")?.let { systemProperty("sqlol.shmcheck", it) }
+    System.getProperty("sqlol.mem")?.let { systemProperty("sqlol.mem", it) }
     // 벤치용 힙 (기본 테스트 JVM 512MiB) — 예: -Dsqlol.benchHeap=2g
     System.getProperty("sqlol.mems")?.let { systemProperty("sqlol.mems", it) }
+    System.getProperty("sqlol.memoryMode")?.let { systemProperty("sqlol.memoryMode", it) }
     System.getProperty("sqlol.benchHeap")?.let { maxHeapSize = it }
 }

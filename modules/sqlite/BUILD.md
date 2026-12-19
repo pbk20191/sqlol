@@ -1183,6 +1183,61 @@ close 플래그는 전부 `AtomicBoolean.compareAndSet` (SqliteWorker/WorkerDbPo
 - Store 는 import 레지스트리일 뿐 인스턴스 풀링·스레드 안전은 없다 (javap 확인). 커넥션별 메모리 같은 변형은 이 Store 를 복사해 메모리만 바꾸는 식으로 붙인다.
 
 
+## §21. 시제품 — 커넥션별 선형 메모리 + 다중 커넥션 WAL (브랜치 `per-conn-memory`, 2026-12-19)
+
+기본 경로(공유 memory 0 하나)는 그대로 두고, 옵션으로 **커넥션마다 자기 `JvmVfsRuntime`(= 자기 memory 0)** 을 쓰는 모드를 붙였다.
+SQLite 전역 상태·C 힙·WASI fd 표가 커넥션마다 따로라 여러 프로세스가 한 파일을 여는 것과 같고, 공유하는 건 `SharedVfs` 하나:
+파일·shm 락(`JvmVfsLocks`, conn 키 = 런타임 번호 << 32 | 파일 핸들), wal-index 원본(`ShmHub`), JVM 힙 페이지 캐시.
+진입점: `IsolatedWalGroup(dir, file).connect()` (internal, 시제품).
+
+### wal-index 공유 방식 — 원래 안에서 바꾼 것
+- 처음 안(Binaryen/WAT 로 wal.c 의 load/store 를 주소 범위 검사 후 memory 1 로 돌리기)은 쓰지 않았다. wal.c 는 amalgamation 안에서
+  인라인되어 함수 경계로 잡히지 않고, 헤더 복사가 memcpy/`memory.copy` 를 거치며, 범위 검사는 모듈 전체 접근에 비용을 붙인다.
+- 대신 **사본 + 원본 동기화(release consistency)**: xShmMap 은 자기 메모리의 작은 arena(512KiB)에 사본을 주고, JVM 힙의 원본과
+  shm 락을 잡은 직후(당기기)·풀기 직전(밀기)·`xShmBarrier`(os_jvm.c 가 이 모드에서만 `vfs.shm_barrier` 호출) 때 맞춘다.
+  wal.c 의 wal-index 쓰기는 전부 배타 shm 슬롯 아래이고(헤더·해시 = WRITE, read mark = 그 READ 슬롯, nBackfill = CKPT),
+  락 없이 읽는 헤더는 두 벌 비교 + 락 잡은 뒤 재확인이라 이 규율로 실제 공유 메모리와 같은 결과가 난다. `-Dsqlol.shmcheck=true` 로
+  "배타 슬롯 없이 사본이 바뀐 적" 을 검사 — 4w+4r 부하에서 0건.
+- 3-way 병합: twin(마지막 동기화 내용) 대비 사본이 다른 바이트 = 내가 쓴 것 → 원본, 원본이 다른 바이트 = 남이 쓴 것 → 사본.
+  배타 슬롯을 쥔 적이 있을 때만 사본을 훑고, 원본 버전이 그대로면 아무것도 안 한다 (sync 의 60~99% 가 이 빠른 길).
+- C 쪽: `jvm_set_shm_sync` export + `vfs.shm_barrier` import. 모듈 최소 메모리 32MiB → 4MiB (커넥션마다 32MiB 를 미리 잡지 않게,
+  기본 모드는 여전히 512 페이지로 만든다).
+
+### 측정 (`IsolatedWalBenchTest`, `-Dsqlol.bench=true`, 4코어, 플랫폼 스레드, 둘 다 같은 워커 경로·busy_timeout=5000)
+| 부하 | 공유 메모리 | 커넥션별 |
+|------|------------|---------|
+| 1 writer × 2000 tx | 3798 tx/s | 3603 tx/s (-5%) |
+| 4 writer × 500 + 4 reader | 쓰기 381~449 tx/s, 읽기 402~483 q/s | 쓰기 946~1136 tx/s, 읽기 2005~2530 q/s |
+| 1 writer × 1000 + 8 reader | 쓰기 530~753, 읽기 302~332 | 쓰기 832~835, 읽기 2243~2248 |
+| 단일 커넥션 점 조회 | 474 µs/건 | 468 µs/건 (둘 다 매번 다른 SQL 이라 prepare 가 지배) |
+- 동기화 비용: 실제로 비교·복사한 sync 1회 = 락 안 7~15µs (대기 포함 10~18µs). writer tx 당 약 3회 → tx 당 30~45µs.
+  읽기는 대부분 건너뜀. 4w+4r 전체에서 sync 락 안 합계 143~172ms / 벽시계 1.8~2.1s. 밀기 ~84KiB, 당기기 ~250KiB.
+- 동시 부하에서 커넥션별이 2.5~7배 빠른 이유는 **추정**: 공유 모드는 한 프로세스라 libc malloc·SQLite 전역 뮤텍스(memsys/pcache)와
+  endive 의 atomic wait(1.0.1 의 늦은 notify 유실 #107 — dummy_wip 기록)를 같이 탄다. 미확인.
+- 메모리: 커넥션당 선형 메모리 4MiB(정렬 등으로 커지면 그만큼) + 인스턴스·WASI 약 0.7MiB. 8 커넥션 32MiB vs 공유 40MiB.
+
+### 메모리 회수 (선형 메모리는 줄지 않는다)
+- 커넥션별 모드는 **커넥션을 닫으면 그 메모리가 통째로 GC** 된다: 큰 정렬(cache_size 64MiB) 뒤 선형 4→68→4MiB, 힙 124→57MiB.
+  공유 모드는 40→102→102MiB, 힙 156→156MiB (런타임이 살아 있는 한 최고 수위 유지). → 회수 = 커넥션 재활용 정책
+  (예: 풀이 메모리가 큰 커넥션을 닫고 새로 연다). 추가 비용 0.
+- 검토만 한 것:
+  - `memory.discard` 제안: endive `Memory` 인터페이스·opcode 에 없음 (1.0.1 jar 확인), wasi-sdk 도 안 낸다.
+  - madvise 류 해제 import: AOT 코드가 `Memory` **인터페이스**로 메모리를 부른다(`invokeinterface Memory.readInt` 등, 생성 클래스 javap)
+    → 직접 만든 `Memory` 구현을 import 메모리로 넘길 수 있다. 64KiB 페이지를 공유 0-페이지로 바꾸고 쓰기 때 CAS 로 새로 만드는 방식이면
+    읽기 비용 0, 쓰기마다 참조 비교 1회. 해제 시점은 SQLite 할당기 래퍼(SQLITE_CONFIG_MALLOC)의 xFree 에서 **free 전에**(재사용 경합 방지)
+    청크 안쪽 페이지만. 단점: `ByteArrayMemory` 가 final 이라 atomics·wait/notify·grow·초기화까지 약 400~500줄을 새로 써야 하고
+    (wait/notify 도 모니터 없이), 공유 모드에서 이 이득을 노리는 경우에만 의미가 있다. 이번엔 만들지 않음.
+  - 인스턴스 재생성: 커넥션별 모드에선 위의 "닫고 새로 열기" 가 곧 이것.
+
+### 함정 (발견·수정)
+- **가상 스레드 캐리어 굶주림**: JDK 25 는 가상 스레드를 시간으로 선점하지 않는다. 테스트의 reader 가상 스레드 4개가 SQL 을 쉬지 않고
+  연달아 돌리면(wasm 실행은 순수 계산이라 블로킹이 없다) 4코어 캐리어를 다 차지하고, JVM 락이나 busy handler 에서 잠깐 park 한 writer
+  가상 스레드가 다시 올라갈 캐리어가 없어 30초 BUSY·무한 대기. 진단: 멈춘 동안 reader 조회 수는 계속 늘고 writer 만 멈춘다
+  (스레드 덤프의 "atomic read" 는 VDBE 가 매 단계 읽는 interrupt 플래그였다 — 락 스핀이 아님). 모니터 고정 문제도 아니다
+  (JEP 491, 우리 코드엔 모니터 없음). 처음엔 사본이 오래돼서라고 의심했지만 "건너뛰기 끔"(늘 당기기)에서도 똑같이 재현 → 사본 문제가 아님.
+  테스트를 플랫폼 스레드로 바꿔 해결. 기본 모드도 같은 성질 (계산이 긴 작업 > 캐리어 수일 때) — 처방은 플랫폼 스레드,
+  캐리어 수 늘리기, 문장 사이 `Thread.yield()`.
+- `ShmArena` 에 용량 검사 추가 (넘으면 0 = SQLITE_IOERR_SHMMAP).
 ## §22. 워커 커넥션에 전용 스레드 없음 (2026-12-19)
 
 - 이전(§9.2): 워커마다 가상 스레드 1개가 child 의 `wasi_thread_start` 안에서 종료 신호를 기다리며 잠들어 있었다. 실제 호출은
@@ -1287,6 +1342,17 @@ close 플래그는 전부 `AtomicBoolean.compareAndSet` (SqliteWorker/WorkerDbPo
   - 앞 절(§21~§23)의 처리량 숫자는 BYTE_ARRAY 기준이었다.
 - 주의: direct 메모리는 `-XX:MaxDirectMemorySize`(기본 = 최대 힙) 한도 안. 런타임을 닫아도 GC 가 Cleaner 를 돌려야 반환된다.
 
+### §25 추가: 커넥션별 메모리 모드(§21)에서의 비교 (per-conn-memory 브랜치, `IsolatedWalBenchTest`, `-Dsqlol.mem=…`)
+같은 벤치, 각 2회 중 두 번째(워밍업 뒤). 플랫폼 스레드.
+| 부하 | 공유 BYTE_ARRAY | 커넥션별 BYTE_ARRAY | 공유 DIRECT | 커넥션별 DIRECT |
+|---|---|---|---|---|
+| 단일 커넥션 점 조회 | 482µs/건 | 464µs/건 | **83µs/건** | **78µs/건** |
+| 1w×2000 | 4025 tx/s | 3705 | **7035** | 6515 |
+| 4w×500 + 4r | 쓰기 420, 읽기 569 q/s | 796 / 1667 | **2985** / 19436 | 1884 / **32864** |
+| 1w×1000 + 8r | 692 / 283 | 994 / 2491 | **1367** / 27258 | 396 / **45103** |
+- 결론: §21 에서 본 커넥션별 모드의 이득(쓰기 2.5배, 읽기 5배)은 대부분 **공유 메모리의 원자 연산 모니터 경합**을 피한 효과였다.
+  DIRECT_BUFFER 에선 공유 모드가 쓰기에서 더 낫고, 커넥션별 모드는 읽기만 1.2~1.7배 높다. 대신 reader 가 많으면 wal-index 허브 락
+  대기(평균 86~498µs)에 writer 가 밀린다 (1w+8r 에서 쓰기 396 vs 1367 tx/s).
 
 ## §26. HeapMemory — 힙 byte[] + 원자 연산만 줄무늬 j.u.c 락 (2026-12-19)
 
@@ -1309,6 +1375,43 @@ close 플래그는 전부 `AtomicBoolean.compareAndSet` (SqliteWorker/WorkerDbPo
     (direct 는 작은 힙 객체 뒤에 숨어 있어 GC 가 늦게 돌면 Cleaner 도 늦다 — 측정에선 System.gc 로 강제).
   - 공유 모드: reader 가 많으면 SQLite 뮤텍스 주소에 락이 몰려 HEAP 읽기가 무너진다 (8r: 24k → 0.85k q/s). 공유 모드는 DIRECT.
 - 마이크로 (`MemoryBackendBenchTest`): 순차 int — BYTE_ARRAY 83ms, DIRECT 104, HEAP 88 / 원자 증가 8M 경합 — 1282, 388, 313ms.
+
+### §26 커넥션별 메모리 모드 기본값 = HEAP (per-conn-memory 브랜치)
+`IsolatedWalGroup(linearMemory = HEAP)` 이 기본. 커넥션마다 메모리가 따로라 원자 연산 락이 경합하지 않고(위 표에서 DIRECT 와 같거나 조금 빠름),
+커넥션을 닫으면 그 메모리가 힙 쓰레기가 되어 GC 가 압박을 보고 가져간다. 스레드 없는 wasm 빌드(원자 연산 없이 컴파일)는 이 결과로 보아 불필요.
+
+
+## §27. 커넥션별 메모리 모드를 정식 옵션으로 + 스레드 없는 전문화 모듈 (2026-12-19, per-conn-memory)
+
+- `SqliteOptions(memoryMode = SHARED | PER_CONNECTION | PER_CONNECTION_NO_THREADS)`. 기본값은 `-Dsqlol.memoryMode` (테스트 전체를 한 모드로), 없으면 SHARED.
+  `RuntimeHandle.connectionRuntime()` 이 커넥션(DataSource 커넥션·JDBC 포트·SqliteWal 워커)마다 런타임을 만들고, 그 커넥션이 닫힐 때 같이 닫힌다.
+  모든 런타임이 SharedVfs(락·wal-index 원본·페이지 캐시·파일 소유자)를 나눈다. linear memory 기본값은 모드별 (공유 DIRECT_BUFFER, 커넥션별 HEAP).
+- 기능 검증 (커넥션별 모드 강제):
+  - core 전부 통과 — 공유 메모리 성장을 대조군으로 재는 3건은 해당 없음으로 건너뜀, 보조 스레드 수는 DataSource 의 모든 런타임 합으로.
+  - JDBC 471 중 기존 root 권한 1건만 실패 (공유 모드와 같음).
+  - `PerConnectionModeTest`: 쓰기 4·읽기 4·체크포인트(PASSIVE 약 100회) 동시 — 유실 0, 읽기 단조, writer 별 k 빈틈 없음, integrity ok /
+    체크포인트 안 한 WAL 을 커밋 전 순간에 복사해 열기 — 커밋된 500행만 보임 / ATTACH 한 DB 에 4 커넥션 동시 쓰기 / 커넥션마다 UDF·UDAF + FTS5·RTree.
+  - 공유 모드 대비 차이: 커넥션 열기 2~3ms → 5~6ms, 커넥션당 힙 약 4.5MiB (최소 linear 4MiB) — 대신 닫으면 0 으로 돌아온다.
+- 전문화 모듈 `chicory-aot/sqlite3-jvm-st.wasm` (build.sh ④): wasm32-wasip1, `SQLITE_THREADSAFE=0`, `SQLITE_MAX_WORKER_THREADS=0`, 비공유 메모리 →
+  원자 연산·뮤텍스·thread-spawn 없음. 스레드 빌드에만 있는 export(pthread_*, TLS 전역 76개)는 이름만 같은 stub 을 합성해
+  같은 export 래퍼(`JvmVfsModule_ModuleExports`, 이름으로 찾음)를 쓴다. AOT 머신은 별도 `JvmVfsModuleSt` (클래스 약 3.2MB).
+  - `JvmVfsRuntime(singleThreaded)`: 커넥션을 child 없이 main 인스턴스에서 직접 실행, 커넥션 락 = main 락 → main/child 가 겹칠 수 없다.
+  - 취소: `sqlite3_interrupt` export 도 스택 포인터를 쓴다(진입 시 48바이트 프레임). 실행 중인 문장과 같은 인스턴스라 다른 스레드에서 부를 수 없어서,
+    `sqlite3_unit.c` 의 `jvm_db_interrupt_offset()` 으로 얻은 `u1.isInterrupted` 에 JVM 이 직접 1 을 쓴다 (+ full fence).
+  - 전문화 모드로 core·JDBC 전부 통과 (보조 스레드 테스트 2건은 해당 없음, 빌드 옵션 테스트는 THREADSAFE=0 확인).
+- 측정 (`MemoryModeBenchTest`, 4코어, 20만 행 + 쓰기 테이블, 플랫폼 스레드, 두 번 돌린 값):
+  | | SHARED (DIRECT) | PER_CONNECTION (HEAP) | PER_CONNECTION_NO_THREADS |
+  |---|---|---|---|
+  | 커넥션 열기 | 2.3~3.0ms | 5.2~6.1ms | 5.1~6.1ms |
+  | 커넥션 20개 힙 / 닫은 뒤 | +5MiB / 0 | +95MiB / 0 | +89MiB / 0 |
+  | 점 조회 | 17.7~18.2µs | 16.8~17.8µs | **16.5~16.6µs** |
+  | 20만 행 정렬 | 853~880ms | 807~811ms | **770~774ms** |
+  | 4w+4r 쓰기 / 읽기 | 1849~2419 tx/s / 63~66k q/s | 3482~3784 / 66~72k | 3228~4520 / 66~68k |
+  | 1w+8r 쓰기 / 읽기 | 695~1151 / 66~75k | 1740~1971 / 83~88k | 1705~2482 / **89~104k** |
+  - 전문화의 이득은 작다: 점 조회·정렬 2~5%, 읽기 많은 부하의 읽기 5~18%. 쓰기는 두 번의 측정이 서로 엇갈려 잡음 범위.
+    이유: HEAP 메모리에서 원자 연산 비용이 이미 경합 없는 락 한 번이라, 남은 건 SQLite 뮤텍스 호출 자체뿐.
+  - 커넥션별 두 모드 모두 이 부하에선 공유 모드보다 쓰기 1.4~2.8배 (§26 의 IsolatedWalBench 와 부하 모양이 달라 비율이 다르다).
+- 같이 고친 것: 닫힌 커넥션 런타임을 DataSource 의 진단 목록이 다음 커넥션을 열 때까지 쥐고 있던 것 (close 때 바로 뺀다).
 
 
 ## §28. SQLite 확장 로더 — 조사와 방향 (2026-12-19)
@@ -1404,8 +1507,9 @@ endive 를 1.1.0 으로 올렸다 (코드 변경 없음, 전체 테스트·주�
 2. **pApi**: 서드파티 로드형 확장(`SQLITE_EXTENSION_INIT1`)은 `sqlite3_api_routines` 표를 기대한다. 지금 빌드엔 그 표가 없다 →
    `SQLITE_CORE` 로 다시 빌드하거나, OMIT 을 풀고 표만 살려(`load_extension` SQL 은 계속 막고) 진입점에 넘겨야 한다.
 3. **정적 데이터 의미**: 커넥션마다 따로다 (네이티브는 프로세스 전체 공유). 전역 캐시를 기대하는 확장은 동작이 다르다.
-4. **커넥션별·전문화 모드**: 이 시제품은 공유 모드(wasmgc-bridge)에서만 돌렸다. per-conn-memory 에선 런타임마다 같은 방식으로 붙으면
-   되지만 아직 미검증. 전문화(스레드 없음) 모듈은 메모리가 non-shared 라 **non-threads 타깃으로 확장을 따로 빌드**해야 한다.
+4. **커넥션별·전문화 모드** (per-conn-memory 브랜치에서 확인): `PER_CONNECTION` 은 그대로 붙고 통과한다 (컴파일 90ms, 붙이기 456µs,
+   20만 행 248ms 로 공유 모드와 같다). `PER_CONNECTION_NO_THREADS` 는 메모리가 non-shared 라 threads 타깃 확장이 못 붙는다 —
+   지금은 `loadExtension` 이 IllegalStateException. **non-threads 타깃으로 확장을 따로 빌드**해 붙이는 건 다음 일.
 5. 테이블은 붙일 때마다 grow 하고 줄지 않는다 (child 와 함께 버려지므로 누수는 아님, 한 커넥션에 같은 확장을 반복해 붙이면 커진다).
 
 **결론 수정**
@@ -1413,3 +1517,46 @@ endive 를 1.1.0 으로 올렸다 (코드 변경 없음, 전체 테스트·주�
   런타임 컴파일로 내장 함수와 같은 속도가 나온다.
 - 서드파티 실물 확장(sqlite-vec 등)은 여전히 (a) 정적 링크가 맞다 — 장벽 1·2 가 그대로라서.
 - 앱 전용 로직은 계속 (c) Java 확장.
+
+## §29. 정적 링크 확장 + 브랜치 하나로 (2026-12-19)
+
+§28 결론 1 을 실행했다. 같은 날 per-conn-memory 를 wasmgc-bridge 에 병합해 이제 한 브랜치가 세 메모리 모드를 모두 갖는다
+(per-conn-memory 브랜치는 GitHub 에 그대로 둔다).
+
+### 무엇이 들어갔나
+| 옵션 (`SqliteExtension`) | SQL | 출처 |
+|---|---|---|
+| REGEXP | `x REGEXP 'pat'`, `regexp()`, `regexpi()` | shell.c ext/misc/regexp.c |
+| DECIMAL | `decimal_add/sub/mul/cmp/sum/exp/pow2`, `decimal()`, DECIMAL 콜레이션 | decimal.c |
+| IEEE754 | `ieee754()`, `ieee754_mantissa/exponent`, `ieee754_to_blob/from_blob` | ieee754.c |
+| SHA3 / SHA1 | `sha3()`, `sha3_query()`, `sha3_agg()` / `sha1()`, `sha1_query()` | shathree.c / sha1.c |
+| UINT | UINT 콜레이션 ('a2' < 'a10') | uint.c |
+| BASE64 / BASE85 | `base64()`, `base85()`, `is_base85()` | base64.c / base85.c |
+| SERIES | `generate_series(start, stop [,step])` | series.c |
+| UUID | `uuid()`, `uuid_str()`, `uuid_blob()` | ext/misc/uuid.c (3.53.1 태그 사본) |
+| CSV | `CREATE VIRTUAL TABLE .. USING csv(filename=|data=, header=)` | ext/misc/csv.c (3.53.1 태그 사본) |
+
+- shell.c 에 든 9개는 `wasm-lib/ext/gen_ext_misc.sh` 가 빌드 때 shell.c 의 `Begin/End ext/misc/*.c` 표식으로 잘라낸다 →
+  아말감과 항상 같은 버전. shell.c 에 없는 uuid·csv 는 `wasm-lib/ext/` 에 같은 버전 사본. 모두 한 번역 단위(`out/ext_misc.c`)로,
+  shell.c 처럼 `SQLITE_EXTENSION_INIT1/2` 를 비워 SQLITE_CORE 방식(pApi 없이 직접 호출)으로 컴파일한다.
+- 등록은 `jvm_register_extensions(db, mask)` (`wasm-lib/ext/jvm_ext.c`) — 커넥션을 연 직후 `openSession` 이 부른다.
+  `sqlite3_auto_extension` 은 런타임 전역이라 쓰지 않았다 (DataSource 옵션마다 다르게 켜야 해서).
+- 옵션: `SqliteOptions(extensions = SqliteExtension.DEFAULT)` — 기본은 **CSV 를 뺀 전부**. CSV 의 `filename=` 은 WASI 로 파일을
+  직접 열어, DB 디렉터리·attachDirs 안의 아무 파일이나 SQL 이 읽을 수 있게 되므로 명시적으로 켠다. `SqliteExtension.NONE` = 순정.
+- 스레드 없는 전문화 모듈(§27)에도 같은 확장을 wasip1 로 컴파일해 링크했다.
+- 넣지 않은 것: fileio(파일 쓰기·디렉터리 열람), zipfile/sqlar(파일), completion(셸 전용), appendvfs/memtrace/vfstrace(VFS·진단).
+
+### 크기
+| | 전 | 후 | 차이 |
+|---|---|---|---|
+| sqlite3-jvm.wasm (threads) | 2,032,419 B | 2,168,552 B | +136 KB (+6.7%) |
+| sqlite3-jvm-st.wasm | 1,997,398 B | 2,119,710 B | +122 KB (+6.1%) |
+| AOT 클래스 (threads) | 3,336,212 B | 3,464,643 B | +128 KB (+3.8%) |
+| AOT 클래스 (st) | 3,333,493 B | 3,459,050 B | +126 KB (+3.8%) |
+
+### 비용·검증
+- 커넥션 열기+닫기 (40회, 번갈아 5번 중 최솟값): 공유 1.97 → 2.04ms, 커넥션별 2.51 → 2.48ms, 스레드 없음 2.89 → 2.69ms —
+  등록 비용은 잡음 안에 든다.
+- `StaticExtensionsTest` 4개: 확장마다 실제 값 확인 (decimal_mul 은 BigInteger, sha3/sha1 은 JDK MessageDigest 와 비교),
+  CSV 는 켰을 때 data= 와 DB 디렉터리 안 파일, NONE 은 함수 없음, 일부만 켜기.
+- 병합 후 전체 테스트, 세 모드 모두: core 통과, JDBC 470/471 (기존 root 권한 환경 1건).

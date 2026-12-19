@@ -17,6 +17,7 @@ import run.endive.runtime.CallResult
 import run.endive.wasi.WasiOptions
 import run.endive.wasi.WasiPreview1
 import com.example.wasm.JvmVfsModule
+import com.example.wasm.JvmVfsModuleSt
 import com.example.wasm.JvmVfsModule_ModuleExports
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
@@ -57,16 +58,40 @@ import kotlin.concurrent.write
  *   **가상 스레드일 때만** `Thread.yield()` 한다 (§23). 오래 도는 쿼리가 캐리어를 독점해 다른 가상 스레드(예: 락을 기다리던
  *   writer)가 굶는 것을 막는다. 플랫폼 스레드에선 콜백만 불리고 양보하지 않는다. 0 = 끔.
  */
-class JvmVfsRuntime @JvmOverloads constructor(
-    private val preopens: Map<String, Path> = emptyMap(),
-    val fixedHeapBytes: Int = 0,
-    guestThreads: Executor? = null,
-    val yieldEveryOps: Int = 0,
+class JvmVfsRuntime internal constructor(
+    private val preopens: Map<String, Path>,
+    val fixedHeapBytes: Int,
+    guestThreads: Executor?,
+    val yieldEveryOps: Int,
+    /**
+     * null = 기본 모드 (커넥션들이 이 런타임의 공유 memory 0 하나를 같이 쓴다).
+     * 아니면 커넥션별 메모리 모드(§21): 이 런타임이 커넥션 하나이고, 락·wal-index 원본·페이지 캐시만 [shared] 로 나눈다.
+     */
+    private val shared: SharedVfs?,
     val linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
+    /**
+     * §27 스레드 없는 전문화 모듈(`sqlite3-jvm-st.wasm`: THREADSAFE=0, 비공유 메모리, 원자 연산 없음)로 돈다.
+     * 커넥션은 child 없이 main 인스턴스에서 직접 실행되고, main 을 만지는 모든 호출이 [mainLock] 하나로 직렬화된다.
+     * 커넥션별 메모리 모드 전용 (이 메모리를 다른 스레드가 동시에 만질 일이 없어야 한다).
+     */
+    val singleThreaded: Boolean = false,
     /** 커넥션마다 등록할 정적 링크 확장 비트 ([SqliteExtension.bit] 의 OR, §29). */
     val extensions: Int = SqliteExtension.mask(SqliteExtension.DEFAULT),
 ) : AutoCloseable {
 
+    @JvmOverloads
+    constructor(
+        preopens: Map<String, Path> = emptyMap(),
+        fixedHeapBytes: Int = 0,
+        guestThreads: Executor? = null,
+        yieldEveryOps: Int = 0,
+        linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
+    ) : this(preopens, fixedHeapBytes, guestThreads, yieldEveryOps, null, linearMemory)
+
+    /**
+     * §24 파일 소유자 — 기본 모드는 이 런타임, 커넥션별 메모리 모드는 같은 파일을 나눠 여는 런타임 묶음([SharedVfs]).
+     */
+    internal val fileOwner: Any get() = shared ?: this
     /**
      * guest 경로 → 호스트 실제 경로 (가장 긴 preopen 접두사 기준). preopen 밖이면 null (WASI 가 어차피 못 연다).
      * §24 소유권 키 — guest 경로는 런타임마다 매핑이 달라 같은 파일을 가리키는지 알 수 없다.
@@ -85,12 +110,16 @@ class JvmVfsRuntime @JvmOverloads constructor(
     /** progress handler 로 실제 양보한 횟수 (진단·측정). */
     val vtYields = java.util.concurrent.atomic.LongAdder()
 
+    /** 커넥션별 메모리 모드면 이 런타임의 conn 키 상위 32비트 (파일 핸들 포인터가 메모리마다 겹치므로). */
+    private val connTag: Long = (shared?.nextRuntimeId() ?: 0).toLong() shl 32
+    private fun conn(raw: Long): Long = connTag or (raw and 0xffffffffL)
+
     /**
      * 공유 linear memory (§25). 기본 [DirectBufferMemory] — 절대 인덱스 벌크 + VarHandle 원자 연산.
      * [ByteArrayMemory] 도 벌크는 안전하지만 JDK 22+ 에선 byte[] 뷰 VarHandle 이 int/long 원자 연산을 지원하지 않아
      * 원자 연산(= SQLite 뮤텍스)이 전부 주소별 모니터로 간다. endive ByteBufferMemory 는 벌크가 공유 position 을 써서 쓰지 않는다.
      */
-    val mem: Memory = MemoryLimits(INITIAL_PAGES, MAX_PAGES, true).let {
+    val mem: Memory = MemoryLimits(if (shared == null) INITIAL_PAGES else ISOLATED_INITIAL_PAGES, MAX_PAGES, !singleThreaded).let {
         when (linearMemory) {
             LinearMemory.BYTE_ARRAY -> ByteArrayMemory(it)
             LinearMemory.DIRECT_BUFFER -> DirectBufferMemory(it)   // §25
@@ -105,7 +134,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
      * main 인스턴스 export 의 유일한 입구 — 인스턴스는 `__stack_pointer` 가 하나라 동시 진입 시 스택이 충돌한다.
      * main 을 만지는 모든 공개 경로(malloc/free/셋업 C API/spawn/interrupt/진단)가 이 락을 지난다.
      */
-    private val mainLock = ReentrantLock()
+    internal val mainLock = ReentrantLock()
 
     /**
      * 워커 spawn 직렬화 (§9: 동시 open/WAL 초기화/memory.grow 경합 금지) — 런타임의 **유일한** spawn 경로
@@ -113,8 +142,11 @@ class JvmVfsRuntime @JvmOverloads constructor(
      */
     private val spawnLock = ReentrantLock()
 
-    internal val locks = JvmVfsLocks()
+    internal val locks = shared?.locks ?: JvmVfsLocks()
     internal val arena = ShmArena(mem)
+    /** 커넥션별 메모리 모드의 wal-index 사본 (기본 모드면 null — arena 가 곧 공유 wal-index). */
+    private val replica: ShmReplica? = shared?.let { ShmReplica(mem, it.hub, arena) }
+    internal fun shmDiag(): String = replica?.diag() ?: "-"
     val workerErrors = ConcurrentLinkedQueue<Throwable>()
 
     /** 하이브리드 디스패처가 진짜 spawn 으로 위임한 횟수 (child 내부 pthread_create — 예: sorter 보조 스레드). */
@@ -142,7 +174,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
     val callbacks = JvmCallbacks()
 
     /** JVM 힙 페이지 캐시 (os_jvm.c `vfs.pc_*` 짝, §16) — 이 런타임의 모든 커넥션이 공유. */
-    val pageCache = JvmPageCache()
+    val pageCache = shared?.pageCache ?: JvmPageCache()
 
     /**
      * child 인스턴스의 [CallbackEnv] — 브리지가 child 마다 첫 UDF 호출 때 `host.env` 로 1회 받아 자기 전역에 둔다 (§19).
@@ -161,7 +193,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
         )
         .build()
 
-    private val module = JvmVfsModule.load()
+    private val module = if (singleThreaded) JvmVfsModuleSt.load() else JvmVfsModule.load()
 
     /** 함수 인덱스 공간에서 `wasi.thread-spawn` 의 인덱스 (import 가 0..N-1 선점) — 테이블 ref 대상. */
     private val spawnFuncIdx: Int = run {
@@ -174,7 +206,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
                 fi++
             }
         }
-        error("thread-spawn import 못 찾음")
+        if (singleThreaded) -1 else error("thread-spawn import 못 찾음")
     }
 
     private val spawnHandle = SpawnWorkerHandle(delegatedSpawns, spawnFuncIdx, { importValues }, guestThreads) { t, e ->
@@ -190,7 +222,7 @@ class JvmVfsRuntime @JvmOverloads constructor(
     private val importValues: ImportValues = store.toImportValues()
 
     val main: Instance = Instance.builder(module)
-        .withMachineFactory(JvmVfsModule::create)
+        .withMachineFactory { i -> if (singleThreaded) JvmVfsModuleSt.create(i) else JvmVfsModule.create(i) }
         .withImportValues(importValues)
         .withStart(false).withInitialize(true).build()
 
@@ -209,8 +241,14 @@ class JvmVfsRuntime @JvmOverloads constructor(
             // (풀 자체가 hard 상한 — memsys5 가 NULL 을 주면 SQLITE_NOMEM.)
             exports.sqlite3SoftHeapLimit64(fixedHeapBytes.toLong() * 3 / 4)
         }
-        arena.base = exports.malloc(ARENA_BYTES)
+        val arenaBytes = if (shared == null) ARENA_BYTES else ISOLATED_ARENA_BYTES
+        arena.base = exports.malloc(arenaBytes)
+        arena.capacity = arenaBytes
+        if (shared != null) exports.jvmSetShmSync(1)
     }
+
+    /** `sqlite3.u1.isInterrupted` 오프셋 — 전문화 모듈에서 export 호출 없이 취소 플래그를 세운다 ([interruptDb]). */
+    private val interruptOffset: Int = exports.jvmDbInterruptOffset()
 
     /** SQLite C 힙 사용량 / 최고 수위 (바이트). [fixedHeapBytes] 가 0 이면 MEMSTATUS=0 빌드라 둘 다 0. */
     fun cHeapUsed(): Long = mainLock.withLock { exports.sqlite3MemoryUsed() }
@@ -247,20 +285,45 @@ class JvmVfsRuntime @JvmOverloads constructor(
         fun key(id: Long, z: Long): String = if (id != 0L) fileNames.name(id.toInt()) else cstr(null, z)
         val vfsImports = arrayOf(
             hf("name_id", 1) { i, a -> fileNames.intern(cstr(i, a[0])).toLong() },
-            // §24 메인 DB 소유권 — 같은 파일을 두 런타임이 열지 못하게 (ATTACH 포함)
-            hf("open_main", 1) { i, a -> hostPathOf(cstr(i, a[0]))?.let { HostFileOwners.open(it, this) }?.toLong() ?: 0L },
-            hf("lock", 4) { _, a -> locks.lock(a[0].toInt(), key(a[1], a[2]), a[3].toInt()).toLong() },
-            hf("unlock", 4) { _, a -> locks.unlock(a[0].toInt(), key(a[1], a[2]), a[3].toInt()).toLong() },
-            hf("check_reserved", 3) { _, a -> locks.checkReserved(a[0].toInt(), key(a[1], a[2])).toLong() },
-            hf("shm_map", 5) { _, a -> arena.map(key(a[0], a[1]), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong() },
-            hf("shm_lock", 6) { _, a -> locks.shmLock(a[0].toInt(), key(a[1], a[2]), a[3].toInt(), a[4].toInt(), a[5].toInt()).toLong() },
+            // §24 메인 DB 소유권 — 같은 파일을 두 런타임(묶음)이 열지 못하게 (ATTACH 포함)
+            hf("open_main", 1) { i, a -> hostPathOf(cstr(i, a[0]))?.let { HostFileOwners.open(it, fileOwner) }?.toLong() ?: 0L },
+            hf("lock", 4) { _, a -> locks.lock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
+            hf("unlock", 4) { _, a -> locks.unlock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
+            hf("check_reserved", 3) { _, a -> locks.checkReserved(conn(a[0]), key(a[1], a[2])).toLong() },
+            hf("shm_map", 5) { _, a ->
+                val n = key(a[0], a[1])
+                (replica?.map(n, a[2].toInt(), a[3].toInt(), a[4].toInt())
+                    ?: arena.map(n, a[2].toInt(), a[3].toInt(), a[4].toInt())).toLong()
+            },
+            hf("shm_lock", 6) { _, a ->
+                val n = key(a[1], a[2]); val flags = a[5].toInt()
+                val r = replica
+                if (r == null) {
+                    locks.shmLock(conn(a[0]), n, a[3].toInt(), a[4].toInt(), flags).toLong()
+                } else if (flags and JvmVfsLocks.SHM_UNLOCK != 0) {
+                    r.sync(n)   // 풀기 직전: 락 아래에서 쓴 것을 원본에
+                    r.noteLock(n, a[3].toInt(), a[4].toInt(), exclusive = false, unlock = true)
+                    locks.shmLock(conn(a[0]), n, a[3].toInt(), a[4].toInt(), flags).toLong()
+                } else {
+                    val rc = locks.shmLock(conn(a[0]), n, a[3].toInt(), a[4].toInt(), flags)
+                    if (rc == JvmVfsLocks.OK) {
+                        r.sync(n)   // 잡은 직후: 남이 쓴 것을 사본으로
+                        r.noteLock(n, a[3].toInt(), a[4].toInt(), flags and JvmVfsLocks.SHM_EXCLUSIVE != 0, unlock = false)
+                    }
+                    rc.toLong()
+                }
+            },
             hf("shm_unmap", 4) { _, a ->
                 val n = key(a[1], a[2])
-                locks.shmUnmap(a[0].toInt(), n)
-                if (a[3].toInt() != 0) arena.dropFile(n)
+                locks.shmUnmap(conn(a[0]), n)
+                val r = replica
+                if (r != null) r.unmap(n, a[3].toInt() != 0) else if (a[3].toInt() != 0) arena.dropFile(n)
                 0L
             },
         )
+        val shmBarrier = HostFunction("vfs", "shm_barrier", List(3) { ValType.I32 }, emptyList<ValType>()) { _, a ->
+            replica?.sync(key(a[1], a[2])); null
+        }
 
         val pc = pageCache
         val I32 = ValType.I32; val I64 = ValType.I64
@@ -394,8 +457,9 @@ class JvmVfsRuntime @JvmOverloads constructor(
             .addFunction(*lockedWasi)
             .addFunction(threadSpawn)
             .addFunction(*vfsImports)
+            .addFunction(shmBarrier)
             .addFunction(HostFunction("vfs", "close_main", listOf(ValType.I32), emptyList<ValType>()) { i, a ->
-                hostPathOf(mem.cstr(a[0].toInt()).orEmpty())?.let { HostFileOwners.close(it, this) }; null
+                hostPathOf(mem.cstr(a[0].toInt()).orEmpty())?.let { HostFileOwners.close(it, fileOwner) }; null
             })
             .addFunction(*pageCacheImports)
             .addFunction(gcSink, udfHost, envHost)
@@ -480,8 +544,15 @@ class JvmVfsRuntime @JvmOverloads constructor(
      * 실행 중 문장 중단 — `sqlite3_interrupt` 는 "다른 스레드에서 호출해도 안전"이 문서화된 API
      * (db 구조체에 플래그만 씀). 실행 중인 문장은 SQLITE_INTERRUPT(9)로 중단되고, 문장이 없으면 no-op.
      */
-    fun interruptDb(dbPtr: Int): Unit = mainLock.withLock {
-        exports.sqlite3Interrupt(dbPtr)
+    fun interruptDb(dbPtr: Int) {
+        if (singleThreaded) {
+            // 실행 중인 문장이 mainLock 과 인스턴스의 __stack_pointer 를 쥐고 있다 → export 를 부르지 않고 플래그만 쓴다.
+            // (스레드 없는 빌드의 AtomicLoad 는 일반 load — fence 로 바로 보이게.)
+            mem.writeI32(dbPtr + interruptOffset, 1)
+            java.lang.invoke.VarHandle.fullFence()
+            return
+        }
+        mainLock.withLock { exports.sqlite3Interrupt(dbPtr) }
     }
 
     fun malloc(n: Int): Int = mainLock.withLock { exports.malloc(n) }
@@ -540,7 +611,8 @@ class JvmVfsRuntime @JvmOverloads constructor(
      * DataSource·WAL 풀·JDBC 포트 모두 여기로 온다.
      */
     internal fun newWorker(guestPath: String, flags: OpenFlags = OpenFlags.DEFAULT): SqliteWorker =
-        spawnLock.withLock { SqliteWorker.spawn(this, guestPath, flags) }
+        if (singleThreaded) SqliteWorker.direct(this, guestPath, flags)
+        else spawnLock.withLock { SqliteWorker.spawn(this, guestPath, flags) }
 
     /** 워커 커넥션에 양보 전용 progress handler 를 건다 (켜져 있을 때만). 사용자 handler 해제 때도 이걸로 되돌린다. */
     internal fun installYield(x: JvmVfsModule_ModuleExports, db: Int) {
@@ -556,16 +628,27 @@ class JvmVfsRuntime @JvmOverloads constructor(
     }
 
     /** WASI(in-flight I/O 와 배타) + sorter/워커 VT executor 종료. 워커는 호출측이 먼저 닫는다 ([RuntimeHandle]). */
+    private val closedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+    val isClosed: Boolean get() = closedFlag.get()
+
+    /** close 직후 한 번 불린다 — 이 런타임을 목록에 둔 쪽이 참조를 놓게 (§27 커넥션 런타임 회수). */
+    @Volatile internal var onClose: (() -> Unit)? = null
+
     override fun close() {
+        if (!closedFlag.compareAndSet(false, true)) return
         try {
             wasiLock.write { wasi.close() }
         } finally {
-            spawnHandle.shutdown()
+            try { spawnHandle.shutdown() } finally { onClose?.invoke(); onClose = null }
         }
     }
 
     companion object {
         private const val INITIAL_PAGES = 512
+        /** 커넥션별 메모리 모드의 첫 크기 (4MiB = 모듈 최소) — 커넥션마다 32MiB 를 미리 잡지 않는다. */
+        private const val ISOLATED_INITIAL_PAGES = 64
+        /** 커넥션별 메모리 모드의 wal-index 사본 arena — region 32KiB × 16 (WAL 프레임 약 6만 개분). */
+        private const val ISOLATED_ARENA_BYTES = 512 * 1024
         /** 양보 전용 progress handler 의 user_data — [JvmCallbacks] 키(1부터)와 겹치지 않는다. */
         internal const val YIELD_ONLY_KEY = -1
         private const val MAX_PAGES = 32768

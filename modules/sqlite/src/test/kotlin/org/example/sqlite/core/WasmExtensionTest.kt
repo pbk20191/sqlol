@@ -1,5 +1,6 @@
 package org.example.sqlite.core
 
+import org.junit.jupiter.api.Assumptions.assumeFalse
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.nio.file.Files
 import kotlin.concurrent.thread
@@ -16,6 +17,12 @@ class WasmExtensionTest {
     private val wasm = javaClass.getResourceAsStream("/ext/half.wasm")!!.readAllBytes()
 
     private fun check(ext: WasmExtension) {
+        if (MemoryMode.default().singleThreaded) {   // §27 전문화 모듈은 non-shared 메모리 — threads 타깃 확장은 못 붙는다
+            SqliteDataSource(Files.createTempDirectory("wext"), "e.db").use { ds ->
+                ds.getConnection().use { a -> assertFailsWith<IllegalStateException> { a.loadExtension(ext) } }
+            }
+            return
+        }
         SqliteDataSource(Files.createTempDirectory("wext"), "e.db").use { ds ->
             ds.getConnection().use { a ->
                 a.loadExtension(ext)
@@ -50,6 +57,7 @@ class WasmExtensionTest {
     @Test
     fun `속도 - 내장 대 Java UDF 대 런타임 로드 확장 (인터프리터·컴파일)`() {
         assumeTrue(System.getProperty("sqlol.bench") == "true")
+        assumeFalse(MemoryMode.default().singleThreaded)
         val interp = WasmExtension.load("half", wasm, compile = false)
         var t0 = System.nanoTime()
         val comp = WasmExtension.load("half", wasm)

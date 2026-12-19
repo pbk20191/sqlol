@@ -34,4 +34,6 @@ tasks.test {
     useJUnitPlatform()
     // 코퍼스의 32-동시-DB 테스트 = 런타임 32개 (공유 linear memory 초기 32MB × 32) — 기본 힙으론 OOM
     maxHeapSize = "4g"
+    // §27 테스트 전체를 한 메모리 모드로: -Dsqlol.memoryMode=PER_CONNECTION
+    System.getProperty("sqlol.memoryMode")?.let { systemProperty("sqlol.memoryMode", it) }
 }

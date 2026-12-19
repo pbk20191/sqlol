@@ -33,13 +33,13 @@ internal class JvmVfsLocks  {
 
     private class FileState {
         val lock = ReentrantLock()
-        val levels = HashMap<Int, Int>()                 // conn -> 현재 락 레벨
+        val levels = HashMap<Long, Int>()                 // conn -> 현재 락 레벨
     }
 
     private class ShmState {
         val lock = ReentrantLock()
-        val shared = Array(SHM_NLOCK) { HashSet<Int>() } // 슬롯별 공유 보유 conn 집합
-        val excl = IntArray(SHM_NLOCK) { -1 }            // 슬롯별 배타 보유 conn (-1=없음)
+        val shared = Array(SHM_NLOCK) { HashSet<Long>() } // 슬롯별 공유 보유 conn 집합
+        val excl = LongArray(SHM_NLOCK) { -1L }            // 슬롯별 배타 보유 conn (-1=없음)
     }
 
     private val files = ConcurrentHashMap<String, FileState>()
@@ -49,7 +49,7 @@ internal class JvmVfsLocks  {
     private fun shmState(name: String) = shms.getOrPut(name) { ShmState() }
 
     // ---- 파일 락 ----
-    fun lock(conn: Int, name: String, target: Int): Int {
+    fun lock(conn: Long, name: String, target: Int): Int {
         val st = fileState(name)
         st.lock.withLock {
             val cur = st.levels[conn] ?: NONE
@@ -69,7 +69,7 @@ internal class JvmVfsLocks  {
 
     }
 
-    fun unlock(conn: Int, name: String, target: Int): Int {
+    fun unlock(conn: Long, name: String, target: Int): Int {
         val st = fileState(name)
         st.lock.withLock {
             if (target <= NONE) st.levels.remove(conn) else st.levels[conn] = target
@@ -78,7 +78,7 @@ internal class JvmVfsLocks  {
     }
 
     /** 다른 커넥션이 RESERVED 이상을 쥐고 있으면 1 */
-    fun checkReserved(conn: Int, name: String): Int {
+    fun checkReserved(conn: Long, name: String): Int {
         val st = fileState(name)
         st.lock.withLock {
             return if (st.levels.any { (c, l) -> c != conn && l >= RESERVED }) 1 else 0
@@ -88,7 +88,7 @@ internal class JvmVfsLocks  {
     }
 
     // ---- shm 락 (offset..offset+n-1 슬롯) ----
-    fun shmLock(conn: Int, name: String, offset: Int, n: Int, flags: Int): Int {
+    fun shmLock(conn: Long, name: String, offset: Int, n: Int, flags: Int): Int {
         // wasm 호스트 함수 경로 — Java 예외가 wasm 을 관통하면 안 되므로 (BUILD.md 불변식 3)
         // 범위 밖 요청은 AIOOBE 가 아니라 SQLITE_MISUSE 로 반환한다 (ABI 회귀 감시 겸용).
         if (offset < 0 || n < 1 || offset + n > SHM_NLOCK) return MISUSE
@@ -97,19 +97,19 @@ internal class JvmVfsLocks  {
         st.lock.withLock {
             when {
                 flags and SHM_UNLOCK != 0 -> {
-                    for (s in slots) { st.shared[s].remove(conn); if (st.excl[s] == conn) st.excl[s] = -1 }
+                    for (s in slots) { st.shared[s].remove(conn); if (st.excl[s] == conn) st.excl[s] = -1L }
                     return OK
                 }
                 flags and SHM_EXCLUSIVE != 0 -> {
                     for (s in slots) {
-                        if (st.excl[s] != -1 && st.excl[s] != conn) return BUSY
+                        if (st.excl[s] != -1L && st.excl[s] != conn) return BUSY
                         if (st.shared[s].any { it != conn }) return BUSY
                     }
                     for (s in slots) { st.excl[s] = conn; st.shared[s].remove(conn) }
                     return OK
                 }
                 else -> { // SHARED
-                    for (s in slots) if (st.excl[s] != -1 && st.excl[s] != conn) return BUSY
+                    for (s in slots) if (st.excl[s] != -1L && st.excl[s] != conn) return BUSY
                     for (s in slots) st.shared[s].add(conn)
                     return OK
                 }
@@ -117,11 +117,16 @@ internal class JvmVfsLocks  {
         }
     }
 
+    fun dumpShm(name: String): String {
+        val st = shmState(name)
+        st.lock.withLock { return (0 until SHM_NLOCK).joinToString(" ") { s -> "$s:x=${st.excl[s].toString(16)},s=${st.shared[s].map { it.toString(16) }}" } }
+    }
+
     /** 커넥션 종료 시 해당 conn 의 shm 락 전부 해제 */
-    fun shmUnmap(conn: Int, name: String): Int {
+    fun shmUnmap(conn: Long, name: String): Int {
         val st = shmState(name)
         st.lock.withLock {
-            for (s in 0 until SHM_NLOCK) { st.shared[s].remove(conn); if (st.excl[s] == conn) st.excl[s] = -1 }
+            for (s in 0 until SHM_NLOCK) { st.shared[s].remove(conn); if (st.excl[s] == conn) st.excl[s] = -1L }
 
         }
 

@@ -58,6 +58,30 @@ enum class SqliteExtension(internal val bit: Int) {
     }
 }
 
+/**
+ * 커넥션과 linear memory 의 관계 (§21, §27).
+ * - [SHARED]: 런타임(메모리) 하나에 커넥션 여럿 — 커넥션마다 child 인스턴스.
+ * - [PER_CONNECTION]: 커넥션마다 런타임(메모리) 하나. 락·wal-index 원본·페이지 캐시만 JVM 쪽에서 나눈다.
+ *   커넥션을 닫으면 그 메모리가 통째로 사라진다.
+ * - [PER_CONNECTION_NO_THREADS]: [PER_CONNECTION] 과 같되 스레드 없는 전문화 모듈(§27, THREADSAFE=0·비공유 메모리·원자 연산 없음)로
+ *   커넥션을 main 인스턴스에서 직접 돌린다. SQLite 정렬 보조 스레드(`PRAGMA threads`)는 쓰지 않는다.
+ * 기본값은 시스템 속성 `sqlol.memoryMode` (테스트 전체를 한 모드로 돌릴 때), 없으면 [SHARED].
+ */
+enum class MemoryMode {
+    SHARED, PER_CONNECTION, PER_CONNECTION_NO_THREADS;
+
+    val perConnection: Boolean get() = this != SHARED
+    val singleThreaded: Boolean get() = this == PER_CONNECTION_NO_THREADS
+
+    companion object {
+        @JvmStatic
+        fun default(): MemoryMode = System.getProperty("sqlol.memoryMode")?.let { valueOf(it) } ?: SHARED
+    }
+
+    /** 모드별 기본 linear memory (§26): 공유 = 여러 스레드가 한 메모리 → DIRECT_BUFFER, 커넥션별 = 힙 → HEAP. */
+    fun defaultLinearMemory(): LinearMemory = if (this == SHARED) LinearMemory.DIRECT_BUFFER else LinearMemory.HEAP
+}
+
 enum class TempStore {
     /** `<hostDir>/.tmp` 디스크 디렉터리 (기존 동작). */
     DISK,
@@ -100,7 +124,8 @@ data class SqliteOptions @JvmOverloads constructor(
     val guestThreads: java.util.concurrent.Executor? = null,
     val yieldEveryOps: Int = 0,
     val attachDirs: List<java.nio.file.Path> = emptyList(),
-    val linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
+    val linearMemory: LinearMemory? = null,
+    val memoryMode: MemoryMode = MemoryMode.default(),
     val extensions: Set<SqliteExtension> = SqliteExtension.DEFAULT,
 ) {
     init {
