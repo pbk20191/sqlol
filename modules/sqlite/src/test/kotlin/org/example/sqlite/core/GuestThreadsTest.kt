@@ -26,8 +26,9 @@ class GuestThreadsTest {
                     c.execute("CREATE TABLE t(x)")
                     c.execute("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<200000) INSERT INTO t SELECT (i*7919)%200003 FROM r")
                     assertEquals(200000L, c.queryLong("SELECT count(*) FROM (SELECT x FROM t ORDER BY x)"))
-                    assertTrue(ds.rt.delegatedSpawns.get() > 0, "SQLite 가 보조 스레드를 만들었어야 함")
-                    assertEquals(ds.rt.delegatedSpawns.get(), used.get(), "보조 스레드가 전부 넘긴 실행기로")
+                    val spawns = ds.runtimes().sumOf { it.delegatedSpawns.get() }
+                    assertTrue(spawns > 0, "SQLite 가 보조 스레드를 만들었어야 함")
+                    assertEquals(spawns, used.get(), "보조 스레드가 전부 넘긴 실행기로")
                 }
             }
             assertFalse(pool.isShutdown, "넘긴 실행기는 런타임이 닫지 않는다")
@@ -47,7 +48,7 @@ class GuestThreadsTest {
                 c.execute("CREATE TABLE t(x)")
                 c.execute("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<200000) INSERT INTO t SELECT (i*7919)%200003 FROM r")
                 assertEquals(200000L, c.queryLong("SELECT count(*) FROM (SELECT x FROM t ORDER BY x)"))
-                assertEquals(0, ds.rt.delegatedSpawns.get())
+                assertEquals(0, ds.runtimes().sumOf { it.delegatedSpawns.get() })
             }
         }
     }

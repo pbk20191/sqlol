@@ -82,7 +82,7 @@ class JvmVfsRuntime internal constructor(
     /**
      * §24 파일 소유자 — 기본 모드는 이 런타임, 커넥션별 메모리 모드는 같은 파일을 나눠 여는 런타임 묶음([SharedVfs]).
      */
-    private val fileOwner: Any get() = shared ?: this
+    internal val fileOwner: Any get() = shared ?: this
     /**
      * guest 경로 → 호스트 실제 경로 (가장 긴 preopen 접두사 기준). preopen 밖이면 null (WASI 가 어차피 못 연다).
      * §24 소유권 키 — guest 경로는 런타임마다 매핑이 달라 같은 파일을 가리키는지 알 수 없다.
@@ -599,7 +599,11 @@ class JvmVfsRuntime internal constructor(
     }
 
     /** WASI(in-flight I/O 와 배타) + sorter/워커 VT executor 종료. 워커는 호출측이 먼저 닫는다 ([RuntimeHandle]). */
+    private val closedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+    val isClosed: Boolean get() = closedFlag.get()
+
     override fun close() {
+        if (!closedFlag.compareAndSet(false, true)) return
         try {
             wasiLock.write { wasi.close() }
         } finally {

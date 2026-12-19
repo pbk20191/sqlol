@@ -157,5 +157,6 @@ tasks.test {
     System.getProperty("sqlol.mem")?.let { systemProperty("sqlol.mem", it) }
     // 벤치용 힙 (기본 테스트 JVM 512MiB) — 예: -Dsqlol.benchHeap=2g
     System.getProperty("sqlol.mems")?.let { systemProperty("sqlol.mems", it) }
+    System.getProperty("sqlol.memoryMode")?.let { systemProperty("sqlol.memoryMode", it) }
     System.getProperty("sqlol.benchHeap")?.let { maxHeapSize = it }
 }
