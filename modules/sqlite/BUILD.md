@@ -1561,3 +1561,12 @@ endive 를 1.1.0 으로 올렸다 (코드 변경 없음, 전체 테스트·주�
 | endive 기본 (바이트마다 read) | 41.5 | 59.5 | 206 | 1227 |
 | CStrings cstrlen(readLong) + readString | 62.9 | 49.3 | 58.6 | 262 |
 | SegmentMemory.readCString | **12.6** | **15.1** | **23.0** | **128** |
+
+## §30. JVM 가상 테이블 (2026-12-19, per-conn-memory) — 진행 중
+
+**툴체인 갱신 (기능 변화 없는 기준선 재빌드)**: wasi-sdk-34 + binaryen version_134 + wasm-tools 1.264.
+- wasi-sdk-34 는 `wasm32-wasi-threads` 별칭을 없앴다 → build.sh 가 `wasm32-wasip1-threads` (같은 타깃, 33 에서도 유효).
+- binaryen 134 의 `--all-features` 는 compact import section 을 켠다 (import 를 모듈별로 묶는 새 인코딩, 130 엔 없음) →
+  endive 파서 호환을 위해 모든 `wasm-merge` 에 `--disable-compact-imports`. 재빌드 후 import 목록은 이전과 동일,
+  export 차이는 wasi-libc 내부 심볼뿐 (`__wasi_init_tp` 제거 — @Disabled 스파이크만 이름으로 참조).
+- 기준선: :modules:sqlite 104 (SHARED·NO_THREADS 실패 0), :modules:sqlite-jdbc 471 실패 0.

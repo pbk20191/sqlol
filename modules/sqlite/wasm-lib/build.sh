@@ -48,13 +48,13 @@ FEATURES=(
 )
 
 # ── ② 다중 커넥션 WAL (threads + os_jvm VFS + helpers keep-alive) ───────────
-"$CLANG" --target=wasm32-wasi-threads -pthread -O2 -c "$SCRIPT_DIR/sqlite3_unit.c" -o "$OUT/sqlite3-ts.o" \
+"$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$SCRIPT_DIR/sqlite3_unit.c" -o "$OUT/sqlite3-ts.o" \
   -I"$AMALG" -DSQLITE_THREADSAFE=1 "${FEATURES[@]}"
-"$CLANG" --target=wasm32-wasi-threads -pthread -O2 -c "$SCRIPT_DIR/os_jvm.c" -o "$OUT/os_jvm.o" \
+"$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$SCRIPT_DIR/os_jvm.c" -o "$OUT/os_jvm.o" \
   -I"$AMALG"
-"$CLANG" --target=wasm32-wasi-threads -pthread -O2 -c "$SCRIPT_DIR/helpers.c" -o "$OUT/helpers.o" \
+"$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$SCRIPT_DIR/helpers.c" -o "$OUT/helpers.o" \
   -I"$AMALG"
-"$CLANG" --target=wasm32-wasi-threads -pthread -mexec-model=reactor \
+"$CLANG" --target=wasm32-wasip1-threads -pthread -mexec-model=reactor \
   -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/os_jvm.o" "$OUT/helpers.o" \
   -Wl,--shared-memory,--import-memory,--export-memory,--export-all,--allow-undefined,--growable-table,--initial-memory=4194304,--max-memory=2147483648
 
@@ -62,7 +62,7 @@ FEATURES=(
 # clang 은 WasmGC 를 못 내므로 GC 쪽은 손으로 쓴 WAT. "sqlite" 이름으로 위 모듈의 export(sqlite3_*)를
 # 브리지 import 에 연결해 한 모듈로 합친다 (브리지 함수가 각 pthread child 인스턴스 안에서 직접 돈다).
 "$WASM_TOOLS" parse "$SCRIPT_DIR/gc-bridge/sqlite_gc_bridge.wat" -o "$OUT/gc-bridge.wasm"
-"$WASM_MERGE" "$OUT/sqlite3-jvmvfs.wasm" sqlite "$OUT/gc-bridge.wasm" gc --all-features \
+"$WASM_MERGE" "$OUT/sqlite3-jvmvfs.wasm" sqlite "$OUT/gc-bridge.wasm" gc --all-features --disable-compact-imports \
   -o "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm"
 "$WASM_TOOLS" validate --features all "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm"
 
@@ -78,7 +78,7 @@ FEATURES=(
   -Wl,--import-memory,--export-memory,--export-all,--allow-undefined,--initial-memory=4194304,--max-memory=2147483648
 sed 's/(memory $heap 64 32768 shared)/(memory $heap 64 32768)/' "$SCRIPT_DIR/gc-bridge/sqlite_gc_bridge.wat" > "$OUT/gc-bridge-st.wat"
 "$WASM_TOOLS" parse "$OUT/gc-bridge-st.wat" -o "$OUT/gc-bridge-st.wasm"
-"$WASM_MERGE" "$OUT/sqlite3-jvmvfs-st.wasm" sqlite "$OUT/gc-bridge-st.wasm" gc --all-features \
+"$WASM_MERGE" "$OUT/sqlite3-jvmvfs-st.wasm" sqlite "$OUT/gc-bridge-st.wasm" gc --all-features --disable-compact-imports \
   -o "$OUT/sqlite3-jvm-st-core.wasm"
 # 호환 export: JVM 쪽은 두 모듈을 같은 export 래퍼(JvmVfsModule_ModuleExports — 이름으로 찾는다)로 쓴다.
 # 스레드 빌드에만 있는 export(pthread_*, TLS 전역 등)를 이름만 같은 stub 으로 채운다 (부르면 unreachable — 전문화 런타임은 안 부른다).
@@ -93,7 +93,7 @@ sed 's/(memory $heap 64 32768 shared)/(memory $heap 64 32768)/' "$SCRIPT_DIR/gc-
   echo ')'
 } > "$OUT/compat-st.wat"
 "$WASM_TOOLS" parse "$OUT/compat-st.wat" -o "$OUT/compat-st.wasm"
-"$WASM_MERGE" "$OUT/sqlite3-jvm-st-core.wasm" main "$OUT/compat-st.wasm" compat --all-features \
+"$WASM_MERGE" "$OUT/sqlite3-jvm-st-core.wasm" main "$OUT/compat-st.wasm" compat --all-features --disable-compact-imports \
   -o "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm-st.wasm"
 "$WASM_TOOLS" validate --features all "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm-st.wasm"
 
