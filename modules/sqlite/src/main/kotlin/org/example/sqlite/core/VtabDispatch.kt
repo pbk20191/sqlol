@@ -84,13 +84,15 @@ internal object VtabDispatch {
             COLUMN -> {
                 val box = obj as CursorBox
                 box.rethrowPending()
-                env.result(b, box.cursor.column(c, ColumnContext(env, b)))
+                val v = box.cursor.column(c, ColumnContext(env, b))
+                if (v !== VtabUpdate.Unchanged) env.result(b, v)   // Unchanged = 결과를 정하지 않음 → sqlite 가 "안 바뀜" 표시
             }
             ROWID -> {
                 val box = obj as CursorBox
                 box.rethrowPending()
                 mem.writeLong(b, box.cursor.rowid)
             }
+            UPDATE -> update(env, obj as VirtualTable, b, c, d)
             // 트랜잭션 훅 — SQLite 는 CREATE VIRTUAL TABLE 에서도 새 테이블을 트랜잭션에 넣어 부른다
             BEGIN -> (obj as VirtualTable).begin()
             SYNC -> (obj as VirtualTable).sync()
@@ -103,6 +105,26 @@ internal object VtabDispatch {
             else -> throw VtabException(SQLITE_ERROR, "virtual table op $op not supported")
         }
         return 0
+    }
+
+    /**
+     * xUpdate: argc 1 = DELETE(argv[0]), argv[0] NULL = INSERT(argv[1], argv[2..]), 그 외 = UPDATE(argv[0] → argv[1], argv[2..]).
+     * key 는 rowid 테이블이면 rowid, WITHOUT ROWID 면 PRIMARY KEY 값. INSERT 가 돌려준 rowid 는 *pRowid 로.
+     */
+    private fun update(env: CallbackEnv, table: VirtualTable, argc: Int, argv: Int, pRowid: Int) {
+        val vals = env.gc.args(argc, argv)
+        val op = when {
+            argc == 1 -> VtabUpdate.Delete(vals[0])
+            else -> {
+                val cols = List(argc - 2) { i ->
+                    if (env.x.sqlite3ValueNochange(env.mem.readInt(argv + 4 * (i + 2))) != 0) VtabUpdate.Unchanged else vals[i + 2]
+                }
+                if (env.x.sqlite3ValueType(env.mem.readInt(argv)) == TYPE_NULL) VtabUpdate.Insert(vals[1], cols)
+                else VtabUpdate.Update(vals[0], vals[1], cols)
+            }
+        }
+        val newRowid = table.update(op)
+        if (op is VtabUpdate.Insert && newRowid != null) env.mem.writeLong(pRowid, newRowid)
     }
 
     /** xCreate/xConnect: 사용자 테이블 생성 → sqlite3_declare_vtab → 테이블 슬롯 핸들을 &jvm_vtab.h 에 기록. */

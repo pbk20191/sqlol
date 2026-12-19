@@ -78,7 +78,37 @@ class VtabArgs(
 )
 
 /** 테이블이 연결된 커넥션 문맥. 테이블이 쥐고 있다가 나중 메서드(update 등)에서도 쓸 수 있다. */
-class VtabContext internal constructor(internal val env: CallbackEnv, internal val db: Int)
+class VtabContext internal constructor(internal val env: CallbackEnv, internal val db: Int) {
+    /** `sqlite3_vtab_config` — [VirtualTableModule.create]/[VirtualTableModule.connect] 안에서만. */
+    fun config(option: VtabConfig, enabled: Boolean = true) {
+        val rc = env.x.jvmVtabConfig(db, option.code, if (enabled) 1 else 0)
+        if (rc != 0) throw VtabException(rc, "sqlite3_vtab_config($option) rc=$rc")
+    }
+
+    /** `sqlite3_vtab_on_conflict` — [VirtualTable.update] 안에서만 의미가 있다 ([VtabConfig.CONSTRAINT_SUPPORT] 필요). */
+    fun onConflict(): ConflictMode = ConflictMode.of(env.x.sqlite3VtabOnConflict(db))
+}
+
+/** `sqlite3_vtab_config` 옵션. */
+enum class VtabConfig(val code: Int) {
+    /** INSERT/UPDATE 의 ON CONFLICT 모드를 테이블이 처리한다 ([VtabContext.onConflict]). */
+    CONSTRAINT_SUPPORT(1),
+    /** 신뢰할 수 없는 스키마(트리거·뷰)에서도 써도 안전하다. */
+    INNOCUOUS(2),
+    /** 트리거·뷰에서는 쓸 수 없다. */
+    DIRECTONLY(3),
+    /** 모든 스키마의 트랜잭션에 참여 (주로 쓰기 가능한 eponymous 테이블). */
+    USES_ALL_SCHEMAS(4),
+}
+
+/** `sqlite3_vtab_on_conflict` 반환값. */
+enum class ConflictMode(val code: Int) {
+    ROLLBACK(1), IGNORE(2), FAIL(3), ABORT(4), REPLACE(5);
+
+    internal companion object {
+        fun of(code: Int): ConflictMode = entries.firstOrNull { it.code == code } ?: ABORT
+    }
+}
 
 /** sqlite3_index_constraint.op */
 enum class ConstraintOp(val code: Int) {
@@ -170,7 +200,13 @@ class Constraint internal constructor(
 class FilterArgs internal constructor(values: Array<Any?>) : SqliteArgs(values)
 
 /** xColumn 문맥. */
-class ColumnContext internal constructor(internal val env: CallbackEnv, internal val ctx: Int)
+class ColumnContext internal constructor(internal val env: CallbackEnv, internal val ctx: Int) {
+    /**
+     * UPDATE 가 이 컬럼을 바꾸지 않아 값이 필요 없다 (`sqlite3_vtab_nochange`). 이때 [VtabUpdate.Unchanged] 를 반환하면
+     * 값을 계산하지 않고, 그 컬럼은 [VirtualTable.update] 에 [VtabUpdate.Unchanged] 로 들어온다.
+     */
+    val noChange: Boolean get() = env.x.sqlite3VtabNochange(ctx) != 0
+}
 
 /** xUpdate 요청. key = rowid 테이블이면 Long(Insert 에선 null 가능), WITHOUT ROWID 면 PRIMARY KEY 값. */
 sealed class VtabUpdate {
