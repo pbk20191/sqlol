@@ -1,8 +1,6 @@
 package org.example.sqlite.core
 
 import java.lang.foreign.Arena
-import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.locks.ReentrantLock
@@ -56,17 +54,18 @@ internal class MappedShm(
                 val size = HostFiles.size(st.h)
                 if (size < need) {
                     if (size == 0L && bExtend == 0) return@withLock 0
-                    HostFiles.write(st.h, ByteBuffer.wrap(ByteArray(1)), need - 1)   // 0 으로 늘린다
+                    // 늘리기는 WAL 쓰기 락을 쥔 쪽만 (아니면 BUSY → 호출측 재시도) — HostFiles.extendShm
+                    val rc = HostFiles.extendShm(st.h, need, haveWriter = bExtend != 0)
+                    if (rc != 0) return@withLock -rc
                 }
                 val page = free.removeFirstOrNull() ?: return@withLock -SQLITE_IOERR_SHMMAP
-                val ch: FileChannel = HostFiles.channel(st.h)
                 val off = pairNo.toLong() * Page.SIZE
                 val p = try {
-                    if (direct) Pair(page, null).also { mem.replacePage(page, BufferPage(ch.map(FileChannel.MapMode.READ_WRITE, off, Page.SIZE.toLong()))) }
+                    if (direct) Pair(page, null).also { mem.replacePage(page, BufferPage(HostFiles.mapBuffer(st.h, off, Page.SIZE.toLong()))) }
                     else {
                         val a = Arena.ofShared()
                         try {
-                            mem.replacePage(page, SegmentPage(ch.map(FileChannel.MapMode.READ_WRITE, off, Page.SIZE.toLong(), a)))
+                            mem.replacePage(page, SegmentPage(HostFiles.mapSegment(st.h, off, Page.SIZE.toLong(), a)))
                         } catch (t: Throwable) { a.close(); throw t }
                         Pair(page, a)
                     }

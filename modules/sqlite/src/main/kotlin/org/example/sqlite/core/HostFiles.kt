@@ -1,12 +1,18 @@
 package org.example.sqlite.core
 
 import java.io.IOException
+import java.io.RandomAccessFile
+import java.lang.foreign.Arena
+import java.lang.foreign.MemorySegment
+import java.nio.MappedByteBuffer
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -18,6 +24,10 @@ import kotlin.concurrent.withLock
  *   둘 이상 열면 안 된다 (이 표가 그 함정을 막는 유일한 장치).
  * - 락은 전부 non-blocking `tryLock`. 실패 = `SQLITE_BUSY`, 예상 밖 예외 = `SQLITE_IOERR_LOCK` (호스트 함수에서 예외 금지).
  * - JVM 안 커넥션 간 상태는 [JvmVfsLocks] 가 맡고, 여기는 **프로세스 수준 전이** 만 받는다 (2단).
+ * - **인터럽트 금지**: `FileChannel` 의 read/write/size/truncate/force/map 은 호출 스레드가 인터럽트돼 있으면 채널을 닫는다
+ *   (`ClosedByInterruptException`) — 그러면 그 fd 의 락이 프로세스 전체에서 풀린다. guest 코드는 호출자 스레드에서 돌므로
+ *   (`Future.cancel(true)` 등) I/O 는 같은 fd 의 [RandomAccessFile] (인터럽트 무관) 로, 매핑은 인터럽트되지 않는 전용 스레드에서 한다.
+ *   락(`tryLock`/`release`)은 인터럽트와 무관하다.
  */
 internal object HostFiles {
     const val PENDING_BYTE = 0x40000000L
@@ -32,7 +42,10 @@ internal object HostFiles {
     private const val BUSY = 5
     const val IOERR_LOCK = 3850   // SQLITE_IOERR | (15<<8)
 
-    private class Entry(val path: Path, val ch: FileChannel) {
+    private class Entry(val path: Path, val raf: RandomAccessFile) {
+        val ch: FileChannel = raf.channel
+        /** [raf] 의 파일 위치(seek)를 나누므로 I/O 는 직렬. */
+        val io = ReentrantLock()
         var refs = 0
         var dbLevel = 0
         var pending: FileLock? = null
@@ -61,8 +74,7 @@ internal object HostFiles {
     /** 같은 정규 경로면 같은 채널을 나눈다 (refs+1). 없으면 만든다 (CREATE|READ|WRITE). */
     fun open(path: Path): Handle = state.withLock {
         val k = key(path)
-        val e = entries[k] ?: Entry(k, FileChannel.open(k, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE))
-            .also { entries[k] = it }
+        val e = entries[k] ?: Entry(k, RandomAccessFile(k.toFile(), "rw")).also { entries[k] = it }
         e.refs++
         Handle(e)
     }
@@ -79,34 +91,66 @@ internal object HostFiles {
     private fun maybeClose(e: Entry) {
         if (e.refs > 0 || e.holdsLocks()) return
         entries.remove(e.path, e)
-        runCatching { e.ch.close() }
+        runCatching { e.raf.close() }
     }
 
     fun isOpen(path: Path): Boolean = state.withLock { entries.containsKey(key(path)) }
 
-    fun channel(h: Handle): FileChannel = h.en.ch
 
     // ---- I/O (위치 지정 — 채널은 스레드 안전, 상태 락 없음). 예외는 호출측(호스트 함수)이 rc 로 바꾼다. ----
 
-    /** dst 가 꽉 차거나 파일 끝까지 읽는다. 읽은 바이트 수 (끝이면 그보다 적다). */
+    /** dst(힙 버퍼)가 꽉 차거나 파일 끝까지 읽는다. 읽은 바이트 수 (끝이면 그보다 적다). */
     fun read(h: Handle, dst: ByteBuffer, pos: Long): Int {
+        val e = h.en
+        val a = dst.array(); val off = dst.arrayOffset() + dst.position(); val len = dst.remaining()
         var n = 0
-        while (dst.hasRemaining()) {
-            val r = h.en.ch.read(dst, pos + n)
-            if (r < 0) break
-            n += r
+        e.io.withLock {
+            e.raf.seek(pos)
+            while (n < len) {
+                val r = e.raf.read(a, off + n, len - n)
+                if (r < 0) break
+                n += r
+            }
         }
+        dst.position(dst.position() + n)
         return n
     }
 
+    /** src(힙 버퍼)를 전부 쓴다. */
     fun write(h: Handle, src: ByteBuffer, pos: Long) {
-        var p = pos
-        while (src.hasRemaining()) p += h.en.ch.write(src, p)
+        val e = h.en
+        e.io.withLock {
+            e.raf.seek(pos)
+            e.raf.write(src.array(), src.arrayOffset() + src.position(), src.remaining())
+        }
+        src.position(src.limit())
     }
 
-    fun size(h: Handle): Long = h.en.ch.size()
-    fun truncate(h: Handle, size: Long) { h.en.ch.truncate(size) }
-    fun sync(h: Handle, metadata: Boolean) { h.en.ch.force(metadata) }
+    fun size(h: Handle): Long = h.en.raf.length()
+    fun truncate(h: Handle, size: Long) { val e = h.en; e.io.withLock { e.raf.setLength(size) } }
+    /** `RandomAccessFile` 은 fdatasync 구분이 없다 — 항상 fsync. */
+    @Suppress("UNUSED_PARAMETER")
+    fun sync(h: Handle, metadata: Boolean) { h.en.raf.fd.sync() }
+
+    /** 매핑 전용 스레드 — `FileChannel.map` 은 인터럽트되면 채널을 닫으므로 guest(호출자) 스레드에서 부르지 않는다. */
+    private val mapper = Executors.newSingleThreadExecutor { r -> Thread(r, "sqlol-shm-map").apply { isDaemon = true } }
+
+    private fun <T> onMapper(f: () -> T): T {
+        val fut = mapper.submit(Callable { f() })
+        var interrupted = false
+        try {
+            while (true) {
+                try { return fut.get() } catch (_: InterruptedException) { interrupted = true }
+                  catch (x: ExecutionException) { throw x.cause ?: x }
+            }
+        } finally { if (interrupted) Thread.currentThread().interrupt() }
+    }
+
+    fun mapBuffer(h: Handle, pos: Long, size: Long): MappedByteBuffer =
+        onMapper { h.en.ch.map(FileChannel.MapMode.READ_WRITE, pos, size) }
+
+    fun mapSegment(h: Handle, pos: Long, size: Long, arena: Arena): MemorySegment =
+        onMapper { h.en.ch.map(FileChannel.MapMode.READ_WRITE, pos, size, arena) }
 
     // ---- DB 파일 락 (os_unix.c unixLock/posixUnlock 순서) ----
 
@@ -144,7 +188,7 @@ internal object HostFiles {
             }
             if (level == 4) {
                 // Java 는 승격이 안 된다: shared 를 풀고 exclusive. PENDING 을 쥐고 있어 그 틈에 새 SHARED 는 못 들어온다.
-                e.sharedRange?.release(); e.sharedRange = null
+                rel(e.sharedRange); e.sharedRange = null
                 val x = ch.tryLock(SHARED_FIRST, SHARED_SIZE, false)
                 if (x == null) {
                     e.sharedRange = ch.tryLock(SHARED_FIRST, SHARED_SIZE, true) ?: return@guarded IOERR_LOCK
@@ -166,19 +210,22 @@ internal object HostFiles {
             var rc = OK
             if (level == 1 && e.sharedRange?.isShared == false) {
                 // EXCLUSIVE → SHARED: exclusive 를 풀고 shared 를 다시 (PENDING 을 아직 쥐어 틈이 안전)
-                e.sharedRange?.release(); e.sharedRange = null
+                rel(e.sharedRange); e.sharedRange = null
                 e.sharedRange = ch.tryLock(SHARED_FIRST, SHARED_SIZE, true)
                 if (e.sharedRange == null) rc = IOERR_LOCK
             }
-            e.pending?.release(); e.pending = null
-            e.reserved?.release(); e.reserved = null
-            if (level == 0) { e.sharedRange?.release(); e.sharedRange = null }
+            rel(e.pending); e.pending = null
+            rel(e.reserved); e.reserved = null
+            if (level == 0) { rel(e.sharedRange); e.sharedRange = null }
             e.dbLevel = if (level == 0 || e.sharedRange == null) 0 else 1
             rc
         }
         maybeClose(e)
         rc
     }
+
+    /** 해제 실패(채널이 이미 닫힘 등)해도 상태는 비운다 — 호출측이 필드를 null 로 만든다. */
+    private fun rel(l: FileLock?) { runCatching { l?.release() } }
 
     /** 다른 프로세스가 RESERVED 를 쥐었나. 이 프로세스가 쥐었으면 false (그건 안쪽 [JvmVfsLocks] 가 안다). */
     fun dbOtherReserved(h: Handle): Boolean = state.withLock {
@@ -192,6 +239,28 @@ internal object HostFiles {
             false
         } catch (x: OverlappingFileLockException) {
             false
+        }
+    }
+
+    /**
+     * `-shm` 을 [need] 바이트까지 0 으로 늘린다 — **WAL 쓰기 락(슬롯 0)을 쥔 쪽만**. 확인-후-쓰기라, 쓰기 락 없이 늘리면 그 사이 남(네이티브
+     * writer)이 늘리고 써 넣은 해시 슬롯을 0 으로 덮을 수 있다. [haveWriter] (= xShmMap 의 bExtend) 이거나 이 프로세스가 슬롯 0 을
+     * exclusive 로 쥐었으면 바로, 아니면 슬롯 0 을 잠깐 잡아 본다 — 남이 쥐었으면 BUSY (그쪽이 끝나면 다시).
+     */
+    fun extendShm(h: Handle, need: Long, haveWriter: Boolean): Int = state.withLock {
+        guarded {
+            val e = h.en
+            if (size(h) >= need) return@guarded OK
+            if (haveWriter || e.slotExcl[0]) {
+                write(h, ByteBuffer.wrap(ByteArray(1)), need - 1)
+                return@guarded OK
+            }
+            if (e.slotShared[0] > 0) return@guarded BUSY
+            val x = e.ch.tryLock(SHM_BASE, 1, false) ?: return@guarded BUSY
+            try {
+                if (size(h) < need) write(h, ByteBuffer.wrap(ByteArray(1)), need - 1)
+            } finally { rel(x) }
+            OK
         }
     }
 
@@ -224,7 +293,7 @@ internal object HostFiles {
         } else if (e.slotShared[slot] > 0) {
             if (--e.slotShared[slot] > 0) return@withLock
         } else return@withLock
-        runCatching { e.slot[slot]?.release() }
+        rel(e.slot[slot])
         e.slot[slot] = null
         maybeClose(e)
     }
@@ -240,7 +309,7 @@ internal object HostFiles {
             if (e.dmsUsers == 0) {
                 val x = e.ch.tryLock(SHM_DMS, 1, false)
                 if (x != null) {
-                    try { e.ch.truncate(0) } finally { x.release() }
+                    try { e.io.withLock { e.raf.setLength(0) } } finally { rel(x) }
                 }
                 e.dms = e.ch.tryLock(SHM_DMS, 1, true) ?: return@guarded BUSY
             }
@@ -253,7 +322,7 @@ internal object HostFiles {
         val e = h.en
         if (e.dmsUsers == 0) return@withLock
         if (--e.dmsUsers == 0) {
-            runCatching { e.dms?.release() }
+            rel(e.dms)
             e.dms = null
             maybeClose(e)
         }

@@ -27,6 +27,13 @@ fun main(args: Array<String>) {
                 val l = ch.tryLock(w[1].toLong(), w[2].toLong(), false)
                 if (l == null) "busy" else { l.release(); "ok" }
             }
+            "holdx" -> {   // 자기 채널로 exclusive 를 MS 동안 쥐었다 놓는다 (ok = 잡음, 응답 후 백그라운드에서 놓음)
+                val ch = FileChannel.open(Path.of(args[0]), StandardOpenOption.READ, StandardOpenOption.WRITE)
+                val l = ch.tryLock(w[1].toLong(), w[2].toLong(), false)
+                if (l == null) { ch.close(); "busy" } else {
+                    Thread { Thread.sleep(w[3].toLong()); l.release(); ch.close() }.start(); "ok"
+                }
+            }
             "shm" -> rc(HostFiles.shmLock(shm, w[1].toInt(), w[2] == "x"))
             "shmun" -> { HostFiles.shmUnlock(shm, w[1].toInt()); "ok" }
             "dms" -> rc(HostFiles.dmsAttach(shm))

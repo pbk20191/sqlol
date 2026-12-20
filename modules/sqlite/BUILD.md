@@ -1702,11 +1702,11 @@ CREATE) / eponymous 전용 `xCreate=0` / `create()` 를 덮은 모듈용 `xCreat
 WAL 전용, arena 한도, `-shm` 크기는 64KiB 단위(바이트 단위 동일성 포기, `readonly_shm` 범위 밖), `IsolatedWal` 경로 미지원.
 JDBC·`SqliteWal` 은 옵션이 없어 시스템 속성으로만 켜진다. 네이티브 CLI 는 사이드카를 안 보므로 **기본 모드** 와 CLI 의 혼용은 여전히 못 막는다.
 
-**검증** (새 테스트 27개): `HostFilesTest` 7 (자식 JVM `LockProbe` 와 겨룸: SHARED 공존, RESERVED 배타, PENDING 이 새 SHARED 차단, EXCLUSIVE 승격 실패 시
+**검증** (새 테스트 31개): `HostFilesTest` 11 (아래 최종 리뷰 4개 포함) (자식 JVM `LockProbe` 와 겨룸: SHARED 공존, RESERVED 배타, PENDING 이 새 SHARED 차단, EXCLUSIVE 승격 실패 시
 SHARED 복구, shm 슬롯, DMS 절단, close 함정), `NativeLockingOptionsTest` 3, `NativeLockingIoTest` 8 (HostFiles 경유, 다른 프로세스 EXCLUSIVE/WAL 쓰기 락/
 RESERVED 반영, `-shm` 디스크·헤더 3007000·마지막 연결 때 삭제, 커넥션별 모드, arena 소진 = I/O 오류 후 무결), `NativeLockingInteropTest` 9 (모드 혼용 거부 3종 +
 기본 모드끼리 거부, 롤백 저널 → WAL, `/usr/bin/sqlite3` 와 번갈아 300+300 커밋 + `wal_checkpoint(TRUNCATE)`, 두 JVM 동시 쓰기, kill -9 후 sqlol 먼저/sqlite3 먼저).
-- 전체: 기본 3모드 sqlite 각 178 / jdbc 473, 실패 0. `-Dsqlol.nativeLocking=true` (SHARED, PER_CONNECTION): sqlite 178 / jdbc 473, 실패 0.
+- 전체 (최종 리뷰 반영 후, HostFilesTest 11): 기본 3모드 sqlite 각 182 / jdbc 473, 실패 0. `-Dsqlol.nativeLocking=true` (SHARED, PER_CONNECTION): sqlite 182 / jdbc 473, 실패 0.
   opt-in 에서 건너뛰는 것: `VirtualTableModesTest.PER_CONNECTION_NO_THREADS` (설계상 거부), `JvmPageCacheTest` 일관성(캐시 꺼짐 — 적중 검사 무의미).
 
 **성능 기록** (`MemoryBackendBenchTest`, SHARED, 각 1회, 게이트 없음 — 기본 모드는 무변화 확인, opt-in 은 기록만)
@@ -1723,3 +1723,13 @@ RESERVED 반영, `-shm` 디스크·헤더 3007000·마지막 연결 때 삭제, 
 - 기본 모드: §31 기준선(6554/6771/23549/23927/61917/65585)과 같은 범위 — 무변화.
 - opt-in: 쿼리 부하는 +1~6%, GC 가 늘었다(DIRECT C=64 1092 → 2592ms): 호스트 I/O 가 호출마다 힙 `byte[]` 로 복사(시제품). 쓰기 위주 `grow` 는 2.2~2.3배 —
   같은 힙 복사 + JVM 페이지 캐시 꺼짐. 다음 후보: `f_read/f_write` 를 페이지의 ByteBuffer/세그먼트 조각으로 바로 (복사 제거).
+
+**최종 리뷰 반영** (각각 실패 테스트 먼저)
+- **인터럽트**: `FileChannel` 의 read/write/size/truncate/force/map 은 호출 스레드가 인터럽트돼 있으면 채널을 닫는다 → 그 fd 의 락이 프로세스 전체에서 풀림
+  (guest 는 호출자 스레드에서 돌아 `Future.cancel(true)` 가 닿는다). → I/O 는 같은 fd 의 `RandomAccessFile`(seek+read, 파일마다 직렬 — 인터럽트 무관),
+  매핑은 전용 데몬 스레드 `sqlol-shm-map`, `tryLock`/`release` 는 원래 무관. sync 는 항상 fsync (fdatasync 구분 없음).
+- **`-shm` 확장은 WAL 쓰기 락(슬롯 0)을 쥔 쪽만** (`HostFiles.extendShm`): 쓰기 락 없이 "크기 확인 → 0 바이트 쓰기" 를 하면 그 사이 네이티브 writer 가 늘리고 써 넣은
+  해시 슬롯을 덮는다 (설계 문서 §5 의 "bExtend 와 상관없이" 를 바꿈). 슬롯 0 을 남이 쥐었으면 BUSY → 재시도.
+- 사이드카: shared 는 마지막 shared 의 삭제용 exclusive 틈을 50×10ms 기다린다. 같은 JVM 두 번째 acquire 는 **채널을 열기 전에** 거부 (열었다 닫으면 첫 소유자 락이 풀림 — 기존 버그).
+- 미룬 것: 한 파일을 두 guest 이름으로 ATTACH, `f_open` 플래그 무시(읽기 전용 파일), 비정상 close 시 락 누수, 사용자 정의 메모리 캐스트,
+  커넥션별 opt-in 의 연결당 arena 8MiB+64KiB, 기본 모드 다중 프로세스 거부(동작 변경 — 릴리스 노트).

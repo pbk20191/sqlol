@@ -18,10 +18,10 @@ class HostFilesTest {
     private val shm: Path = dir.resolve("a.db-shm")
     private val probes = ArrayList<Probe>()
 
-    inner class Probe {
+    inner class Probe(first: Path = db) {
         private val p = ProcessBuilder(
             Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-            "-cp", System.getProperty("java.class.path"), "org.example.sqlite.core.LockProbeKt", db.toString(), shm.toString(),
+            "-cp", System.getProperty("java.class.path"), "org.example.sqlite.core.LockProbeKt", first.toString(), shm.toString(),
         ).redirectError(ProcessBuilder.Redirect.INHERIT).start()
         private val r: BufferedReader = p.inputStream.bufferedReader()
         private val w: Writer = p.outputStream.bufferedWriter()
@@ -125,5 +125,57 @@ class HostFilesTest {
         HostFiles.dbUnlockTo(h1, 0)
         HostFiles.close(h1)
         assertFalse(HostFiles.isOpen(db))
+    }
+
+    @Test
+    fun `-shm 확장은 WRITER 슬롯을 쥔 쪽만 (읽기 쪽 0 바이트 쓰기가 남의 해시 슬롯을 덮지 않게)`() {
+        Files.write(shm, ByteArray(32768))
+        val c = Probe()
+        assertEquals("ok", c.cmd("shm 0 x"))            // 다른 프로세스가 WAL 쓰기 중
+        val h = HostFiles.open(shm)
+        try {
+            assertEquals(5, HostFiles.extendShm(h, 65536, haveWriter = false))
+            assertEquals(32768L, Files.size(shm))
+            assertEquals("ok", c.cmd("shmun 0"))
+            assertEquals(0, HostFiles.extendShm(h, 65536, haveWriter = false))
+            assertEquals(65536L, Files.size(shm))
+            assertEquals(0, HostFiles.extendShm(h, 131072, haveWriter = true))
+            assertEquals(131072L, Files.size(shm))
+        } finally { HostFiles.close(h) }
+    }
+
+    @Test
+    fun `인터럽트된 스레드의 I-O 가 공유 채널을 닫지 않는다`() {
+        val h = HostFiles.open(db)
+        try {
+            assertEquals(0, HostFiles.dbLockTo(h, 1))
+            assertEquals(0, HostFiles.dbLockTo(h, 2))
+            Thread.currentThread().interrupt()
+            try {
+                HostFiles.write(h, ByteBuffer.wrap(ByteArray(4096) { 1 }), 0)
+                val b = ByteBuffer.allocate(4096)
+                HostFiles.read(h, b, 0)
+                HostFiles.size(h); HostFiles.sync(h, false); HostFiles.truncate(h, 4096)
+            } finally { Thread.interrupted() }
+            assertEquals("busy", Probe().let { it.cmd("shared"); it.cmd("reserved") })   // 우리 RESERVED 가 그대로
+        } finally { HostFiles.dbUnlockTo(h, 0); HostFiles.close(h) }
+    }
+
+    @Test
+    fun `같은 JVM 의 두 번째 사이드카 acquire 가 첫 락을 풀지 않는다`() {
+        val a = DbOwnerLock.acquire(dir, "a.db")
+        try {
+            kotlin.test.assertFailsWith<IllegalStateException> { DbOwnerLock.acquire(dir, "a.db") }
+            val c = Probe(dir.resolve("a.db.jvmlock"))
+            assertEquals("busy", c.cmd("rawx 0 ${Long.MAX_VALUE}"))
+        } finally { a.close() }
+    }
+
+    @Test
+    fun `shared 사이드카는 잠깐의 exclusive (마지막 shared 의 삭제) 를 기다린다`() {
+        Files.createFile(dir.resolve("a.db.jvmlock"))
+        val c = Probe(dir.resolve("a.db.jvmlock"))
+        assertEquals("ok", c.cmd("holdx 0 ${Long.MAX_VALUE} 300"))
+        DbOwnerLock.acquire(dir, "a.db", shared = true).close()
     }
 }

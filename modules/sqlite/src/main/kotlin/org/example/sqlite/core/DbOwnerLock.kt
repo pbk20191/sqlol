@@ -52,9 +52,17 @@ internal class DbOwnerLock private constructor(
         }
         runCatching { channel.close() }
         runCatching { verifier?.close() }
+        held.remove(key(path))
     }
 
     companion object {
+        /**
+         * 이 JVM 이 쥔 사이드카 — 같은 JVM 의 두 번째 acquire 는 **채널을 열기 전에** 거부한다. 열었다 닫으면(겹침 예외 후 close)
+         * POSIX 는 첫 소유자의 락까지 푼다.
+         */
+        private val held = java.util.concurrent.ConcurrentHashMap.newKeySet<Path>()
+        private fun key(p: Path): Path = p.toAbsolutePath().normalize()
+
         private fun fileKey(p: Path): Any? =
             runCatching { Files.readAttributes(p, BasicFileAttributes::class.java).fileKey() }.getOrNull()
 
@@ -67,12 +75,26 @@ internal class DbOwnerLock private constructor(
          */
         fun acquire(hostDir: Path, fileName: String, shared: Boolean = false): DbOwnerLock {
             val path = hostDir.resolve("$fileName.jvmlock")
+            if (!held.add(key(path))) throw IllegalStateException("DB '$fileName' 은 같은 JVM 의 다른 런타임이 사용 중입니다")
+            try {
+                return acquire0(path, fileName, shared)
+            } catch (t: Throwable) {
+                held.remove(key(path))
+                throw t
+            }
+        }
+
+        private fun acquire0(path: Path, fileName: String, shared: Boolean): DbOwnerLock {
             repeat(16) {
                 val k0 = fileKey(path)
                 val ch = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)
                 val k1 = fileKey(path)
                 val fl = try {
-                    ch.tryLock(0, Long.MAX_VALUE, shared)
+                    var l = ch.tryLock(0, Long.MAX_VALUE, shared)
+                    // shared: 마지막 opt-in 프로세스가 지우려고 잠깐 exclusive 를 잡는 틈일 수 있다 — 잠시 기다린다
+                    var tries = 0
+                    while (l == null && shared && tries++ < 50) { Thread.sleep(10); l = ch.tryLock(0, Long.MAX_VALUE, true) }
+                    l
                 } catch (e: OverlappingFileLockException) {
                     ch.close()
                     throw IllegalStateException("DB '$fileName' 은 같은 JVM 의 다른 런타임이 사용 중입니다", e)
