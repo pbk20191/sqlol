@@ -4,7 +4,7 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import run.endive.runtime.Memory
 import java.lang.ref.SoftReference
-import java.util.TreeMap
+import java.util.concurrent.ConcurrentSkipListMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -37,12 +37,20 @@ class JvmPageCache(
 
     private class Entry(val len: Int, val data: SoftReference<ByteArray>)
 
+    /**
+     * 파일 하나의 캐시. 적중 읽기는 락을 잡지 않는다 (동시 맵 + 엔트리 배열은 만든 뒤 바뀌지 않음) — 읽기 커넥션 여럿이
+     * 점 조회마다 파일 락을 돌던 것이 쓰기의 무효화를 밀어내던 곳 (§53). 일관성 규칙(세대 토큰)에 필요한 것만 [lock] 으로:
+     * 채우기의 "토큰 확인 + 넣기" 와 쓰기의 "세대 증가 + 제거" 가 서로 끼어들지 않으면 된다.
+     *  - 적중이 쓰기와 겹치면: 실제 쓰기 뒤 무효화 전이면 옛 바이트 — 락이 있던 때와 같은 창 (SQLite 가 그 페이지를
+     *    그때 읽지 않음을 보장한다: WAL 체크포인트는 모든 독자가 WAL 에서 읽는 프레임까지만 DB 에 쓴다).
+     *  - 미스 토큰은 맵을 본 **뒤** 읽는다 — 그 사이 쓰기가 끝났다면 토큰이 새 세대라 디스크 읽기도 새 바이트.
+     */
     private inner class CachedFile(val name: String) {
         val lock = ReentrantLock()
-        var gen = 0L                       // guarded by lock
-        val map = TreeMap<Long, Entry>()   // guarded by lock; key = offset
+        @Volatile var gen = 0L                                     // 쓰기는 lock 안에서만
+        val map = ConcurrentSkipListMap<Long, Entry>()             // key = offset
 
-        fun read(mem: Memory, buf: Int, n: Int, off: Long): Long = lock.withLock {
+        fun read(mem: Memory, buf: Int, n: Int, off: Long): Long {
             val e = map[off]
             if (e != null && e.len == n) {
                 val d = e.data.get()
@@ -51,10 +59,10 @@ class JvmPageCache(
                     hits.incrementAndGet()
                     return -1L
                 }
-                map.remove(off); size.decrementAndGet()   // GC 가 비운 엔트리 정리
+                if (map.remove(off, e)) size.decrementAndGet()   // GC 가 비운 엔트리 정리
             }
             misses.incrementAndGet()
-            gen
+            return gen
         }
 
         fun fill(mem: Memory, buf: Int, n: Int, off: Long, token: Long) = fillOwned(mem.readBytes(buf, n), off, token)   // 락 밖에서 복사
@@ -62,6 +70,7 @@ class JvmPageCache(
         /** [bytes] 를 그대로 보관한다 (호출측이 더 쓰지 않는 새 배열). */
         fun fillOwned(bytes: ByteArray, off: Long, token: Long) {
             val n = bytes.size
+            if (token != gen) return                         // 락 없이 먼저 걸러낸다 (흔한 경우)
             lock.withLock {
                 if (token != gen) return                     // 읽는 사이 쓰기가 끼었다
                 if (map.put(off, Entry(n, SoftReference(bytes))) == null) size.incrementAndGet()
@@ -70,38 +79,33 @@ class JvmPageCache(
             if (size.get() > maxEntries) trim()
         }
 
+        private fun removeOverlapping(from: Long, end: Long) {
+            for ((k, e) in map.subMap(from - MAX_LEN, true, end, false)) {
+                if (k + e.len > from && map.remove(k, e)) { size.decrementAndGet(); invalidations.incrementAndGet() }
+            }
+        }
+
         /** [off, off+n) 와 겹치는 엔트리 제거. 엔트리는 최대 [MAX_LEN] 이라 off-MAX_LEN 부터 보면 된다. */
         fun write(off: Long, n: Int) = lock.withLock {
             gen++
-            val it = map.subMap(off - MAX_LEN, true, off + n, false).entries.iterator()
-            while (it.hasNext()) {
-                val (k, e) = it.next()
-                if (k + e.len > off) { it.remove(); size.decrementAndGet(); invalidations.incrementAndGet() }
-            }
+            removeOverlapping(off, off + n)
         }
 
         fun truncate(sz: Long) = lock.withLock {
             gen++
-            val tail = map.tailMap(sz - MAX_LEN, true).entries.iterator()
-            while (tail.hasNext()) {
-                val (k, e) = tail.next()
-                if (k + e.len > sz) { tail.remove(); size.decrementAndGet(); invalidations.incrementAndGet() }
-            }
+            removeOverlapping(sz, Long.MAX_VALUE)
         }
 
         fun clear() = lock.withLock {
             gen++
-            size.addAndGet(-map.size)
-            invalidations.addAndGet(map.size.toLong())
-            map.clear()
+            for ((k, e) in map) if (map.remove(k, e)) { size.decrementAndGet(); invalidations.incrementAndGet() }
         }
 
         /** 하나 건너 하나 제거 (근사 — 정확한 LRU 보다 락 경합/메모리 오버헤드가 작고, 앞쪽 핫 페이지를
          *  몰아서 버리지 않는다). 제거는 무효화가 아니라 세대는 그대로. */
         fun dropHalf() = lock.withLock {
             var odd = false
-            val it = map.entries.iterator()
-            while (it.hasNext()) { it.next(); if (odd) { it.remove(); size.decrementAndGet() }; odd = !odd }
+            for ((k, e) in map) { if (odd && map.remove(k, e)) size.decrementAndGet(); odd = !odd }
         }
     }
 

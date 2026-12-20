@@ -2240,3 +2240,28 @@ JDBC `SQLException` errorCode 9). 뮤텍스·join 대기나 체크포인트처�
 테스트: `MixedRuntimeTest` (공유/커넥션별 × HEAP/DIRECT 네 설정의 쓰기·읽기 커넥션이 같은 파일에서 동시에 — 합계 불변·integrity_check,
 JVM·NATIVE 락 둘 다), 파일 단위 옵션 거절. jdbc `SqlolOptionsTest` 를 새 규칙으로 (메모리 모드·선형 메모리·확장이 다른 세 커넥션이
 같은 데이터를 보고, `jvmPageCache` 가 다르면 거절).
+
+## §53. 쓰기 1 + 읽기 N — 어디서 기다리나 (2026-12-21, Windows)
+
+(§52 는 Duet 4차 — `SQLITE_ENABLE_MEMORY_MANAGEMENT` 빼고 재빌드, SHARED 의 pcache1 통합 캐시 뮤텍스. 근거는 결과 문서 3차 G.)
+
+같은 부하(Duet `StarveProbeTest` — 자동 커밋 INSERT 를 쉬지 않는 writer 1 + 20만 행 점 조회 reader N, 6초)로 Windows 11 (24 스레드) 에서:
+
+| 조건 | 쓰기 tx/s | 읽기 q/s |
+|---|---|---|
+| PER_CONNECTION r=0 | 27.2~28.0k | — |
+| PER_CONNECTION r=8 | 14.7~15.6k | 243~264k → **280~291k** |
+| SHARED r=8 | 5.7~6.4k | 108~117k |
+
+writer 스택 표본 (3ms, 표본 추출 자체가 처리량을 깎으므로 비율만):
+- PER_CONNECTION: 거의 전부 RUNNABLE (wasm 실행 ~50%, `HostFiles.write` 12%, `sync` 6%). 락 대기는 `JvmVfsLocks.shmLock` 3% 뿐 —
+  r=0 대비 절반은 락이 아니라 CPU·메모리 대역 몫.
+- SHARED: `PagedMemory.await` (게스트 뮤텍스 = pcache1) 34% + `wake` 의 락 5% — §52 가 겨냥하는 곳.
+
+바꾼 것: **`JvmPageCache` 적중 읽기에서 락을 뺐다.** 파일마다 `ReentrantLock` + `TreeMap` 이던 것을 `ConcurrentSkipListMap` 으로,
+적중(조회 + wasm 메모리로 복사)은 락 없이. 일관성 규칙(§16 세대 토큰)은 그대로 — 채우기의 "토큰 확인 + 넣기" 와 쓰기의
+"세대 증가 + 겹치는 엔트리 제거" 만 락 안. 미스 토큰은 맵을 본 뒤 읽고, 실제 쓰기 → 무효화 순서라 새 토큰이면 디스크도 새 바이트.
+읽기 +10% 남짓, 쓰기는 그대로 (Windows 에선 writer 가 이 락에서 기다리지 않았다).
+
+해 보고 버린 것: `PagedMemory.wake` 를 `signalAll` 대신 깨울 수만큼 `signal` — SHARED r=8 쓰기 5.7~6.3k 로 차이 없음. 되돌렸다
+(효과 없는 동기화 변경은 남기지 않는다). §52 뒤 SHARED 를 다시 재서 그때 판단.
