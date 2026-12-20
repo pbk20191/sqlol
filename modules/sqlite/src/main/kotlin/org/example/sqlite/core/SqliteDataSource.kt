@@ -37,7 +37,7 @@ class SqliteDataSource private constructor(
     @JvmOverloads
     constructor(hostDir: Path, fileName: String, options: SqliteOptions = SqliteOptions()) : this(
         openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads, options.yieldEveryOps,
-            options.attachDirs, options.linearMemory, options.memoryMode, options.nativeLocking),
+            options.attachDirs, options.linearMemory, options.memoryMode, options.locking == Locking.NATIVE),
         options,
     )
 
@@ -47,7 +47,7 @@ class SqliteDataSource private constructor(
     private val closed = AtomicBoolean(false)
 
     init {
-        rt.pageCache.enabled = options.jvmPageCache   // §37: nativeLocking 도 wal-index 로 일관성 판정
+        rt.pageCache.enabled = options.jvmPageCache   // §37: NATIVE 락도 wal-index 로 일관성 판정
     }
 
     /** 커넥션 생성 — 워커를 그때그때 spawn (open+WAL+warmup 완료 후 반환). */
@@ -202,7 +202,7 @@ class SqliteDataSource private constructor(
             attachDirs: List<Path> = emptyList(),
             linearMemory: LinearMemory? = null,
             memoryMode: MemoryMode = MemoryMode.default(),
-            nativeLocking: Boolean = java.lang.Boolean.getBoolean("sqlol.nativeLocking"),
+            nativeLocking: Boolean = Locking.default() == Locking.NATIVE,
         ): RuntimeHandle {
             val ownerLock = DbOwnerLock.acquire(hostDir, fileName, shared = nativeLocking)
             var tmpFs: java.nio.file.FileSystem? = null
@@ -226,7 +226,7 @@ class SqliteDataSource private constructor(
                     val init = rt.openDb(guestPath)
                     val mode = rt.scalarText(init, "PRAGMA journal_mode=WAL")
                     // §32 WAL 전용 — 다른 프로세스가 롤백 저널 모드로 쓰는 중이면 전환이 실패한다 (기본 모드는 단독 소유라 늘 성공)
-                    check(!nativeLocking || mode.equals("wal", ignoreCase = true)) { "nativeLocking 은 WAL 전용: journal_mode=$mode" }
+                    check(!nativeLocking || mode.equals("wal", ignoreCase = true)) { "Locking.NATIVE 는 WAL 전용: journal_mode=$mode" }
                     rt.closeDb(init)
                     return RuntimeHandle(rt, guestPath, tmp, ownerLock, deleteTmpOnClose = false, tmpFs = tmpFs, mainFile = mainFile,
                         memoryMode = memoryMode, perConnection = if (shared != null) ::newRt else null)

@@ -12,7 +12,7 @@ class NativeLockingOptionsTest {
     @Test
     fun `켜도 JVM 페이지 캐시는 켜진다 (§37 wal-index 일관성)`() {
         val dir = Files.createTempDirectory("nl-opt")
-        SqliteDataSource(dir, "a.db", SqliteOptions(nativeLocking = true, memoryMode = MemoryMode.SHARED)).use {
+        SqliteDataSource(dir, "a.db", SqliteOptions(locking = Locking.NATIVE, memoryMode = MemoryMode.SHARED)).use {
             assertTrue(it.rt.pageCache.enabled)
             assertTrue(it.rt.nativeLocking)
         }
@@ -24,7 +24,7 @@ class NativeLockingOptionsTest {
         try {
             val dir = Files.createTempDirectory("nl-zero")
             repeat(4) { i ->
-                SqliteDataSource(dir, "a.db", SqliteOptions(nativeLocking = true, memoryMode = MemoryMode.SHARED)).use { ds ->
+                SqliteDataSource(dir, "a.db", SqliteOptions(locking = Locking.NATIVE, memoryMode = MemoryMode.SHARED)).use { ds ->
                     ds.getConnection().use { c ->
                         c.execute("CREATE TABLE IF NOT EXISTS t(x)")
                         c.execute("INSERT INTO t VALUES (?)", i)
@@ -41,7 +41,7 @@ class NativeLockingOptionsTest {
         // Windows 는 매핑된 파일을 자를 수 없다 — 앞 런타임의 -shm 매핑을 GC 에 맡기면 다음 열기의 DMS 절단이 실패한다
         val dir = Files.createTempDirectory("nl-reopen")
         repeat(5) { i ->
-            SqliteDataSource(dir, "a.db", SqliteOptions(nativeLocking = true, memoryMode = MemoryMode.SHARED)).use { ds ->
+            SqliteDataSource(dir, "a.db", SqliteOptions(locking = Locking.NATIVE, memoryMode = MemoryMode.SHARED)).use { ds ->
                 ds.getConnection().use { c ->
                     c.execute("CREATE TABLE IF NOT EXISTS t(x)")
                     c.execute("INSERT INTO t VALUES (?)", i)
@@ -53,6 +53,6 @@ class NativeLockingOptionsTest {
 
     @Test
     fun `기본은 시스템 속성`() {
-        assertEquals(java.lang.Boolean.getBoolean("sqlol.nativeLocking"), SqliteOptions().nativeLocking)
+        assertEquals(Locking.default(), SqliteOptions().locking)
     }
 }

@@ -1992,3 +1992,12 @@ JDBC 는 core 의 `internal` 을 못 본다 (Kotlin internal = 모듈 단위). �
   (`jdbc:sqlite:`, xerial 과 같은 접두사)가 core 만 쓰는 사용자에게도 자동 등록되어 xerial 과 충돌, jar +394KB.
   (3) Kotlin `-Xfriend-paths` — 비공식, 바이트코드는 여전히 public.
 - 검증: sqlite 210 (JDK 25·21) + `OpenPortTest` 2, jdbc 473, 실패 0.
+
+## §43. 통합 ④ — 옵션 축 정리: `memoryMode` × `locking` (2026-12-20)
+
+- `nativeLocking: Boolean` → `locking: Locking` (`JVM` | `NATIVE`), 시스템 속성 `sqlol.nativeLocking=true` → `sqlol.locking=NATIVE`.
+  두 축이 독립 enum 이 되어 조합이 문서·코드에서 같은 모양: `SqliteOptions(memoryMode = PER_CONNECTION, locking = NATIVE)`.
+  미배포(0.0.1-SNAPSHOT)라 옛 이름 별칭은 두지 않았다. 내부(런타임·락) 배선은 Boolean 그대로.
+- `MemoryMode.PER_CONNECTION_NO_THREADS`(§36 이후 폐기 표시) 제거.
+- 기본값(memoryMode, linear memory)은 §44 벤치로 정한다.
+- 검증: 기본 sqlite 212, `-Dsqlol.locking=NATIVE` sqlite 212 / jdbc 473, 실패 0.

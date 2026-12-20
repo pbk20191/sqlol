@@ -10,7 +10,7 @@ import java.nio.file.Path
 fun main(args: Array<String>) {
     val dir = Path.of(args[0]); val file = args[1]; val native = args[2] == "native"
     try {
-        SqliteDataSource(dir, file, SqliteOptions(nativeLocking = native, memoryMode = MemoryMode.SHARED)).use { ds ->
+        SqliteDataSource(dir, file, SqliteOptions(locking = if (native) Locking.NATIVE else Locking.JVM, memoryMode = MemoryMode.SHARED)).use { ds ->
             ds.getConnection().use { c ->
                 c.execute("PRAGMA wal_autocheckpoint=0")
                 c.execute("CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, who TEXT, v BLOB)")

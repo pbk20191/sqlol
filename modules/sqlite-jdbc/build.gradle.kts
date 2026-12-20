@@ -37,6 +37,6 @@ tasks.test {
     maxHeapSize = "4g"
     // §27 테스트 전체를 한 메모리 모드로: -Dsqlol.memoryMode=PER_CONNECTION
     System.getProperty("sqlol.memoryMode")?.let { systemProperty("sqlol.memoryMode", it) }
-    // §32 테스트 전체를 네이티브 호환 락으로: -Dsqlol.nativeLocking=true
-    System.getProperty("sqlol.nativeLocking")?.let { systemProperty("sqlol.nativeLocking", it) }
+    // §32 테스트 전체를 네이티브 호환 락으로: -Dsqlol.locking=NATIVE
+    System.getProperty("sqlol.locking")?.let { systemProperty("sqlol.locking", it) }
 }

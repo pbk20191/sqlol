@@ -29,7 +29,7 @@ class NativeLockingInteropTest {
         fun closeInput() = p.outputStream.close()
     }
 
-    private fun opts(native: Boolean) = SqliteOptions(nativeLocking = native, memoryMode = MemoryMode.SHARED)
+    private fun opts(native: Boolean) = SqliteOptions(locking = if (native) Locking.NATIVE else Locking.JVM, memoryMode = MemoryMode.SHARED)
 
     /** 네이티브 CLI: `-Dsqlol.sqlite3=<경로>` → PATH 의 sqlite3(.exe) → 흔한 Unix 위치. Windows 는 sqlite.org 의 sqlite-tools-win-x64. */
     private val sqlite3: Path? = run {

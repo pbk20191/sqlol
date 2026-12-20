@@ -29,7 +29,7 @@ class NativeLockingIoTest {
     fun killProbes() { probes.forEach { it.destroyForcibly().waitFor() } }
 
     private fun opts(native: Boolean, mode: MemoryMode = MemoryMode.SHARED) =
-        SqliteOptions(nativeLocking = native, memoryMode = mode)
+        SqliteOptions(locking = if (native) Locking.NATIVE else Locking.JVM, memoryMode = mode)
 
     private fun fill(ds: SqliteDataSource) {
         ds.getConnection().use { c ->

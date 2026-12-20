@@ -105,6 +105,6 @@ class MemoryModeBenchTest {
         val cells = (System.getProperty("sqlol.benchCells")?.split(',') ?: listOf("SHARED", "PER_CONNECTION"))
             .map { c -> c.split(':').let { MemoryMode.valueOf(it[0]) to it.getOrNull(1)?.let(LinearMemory::valueOf) } }
         cells.forEach { (m, lm) -> bench(m, lm) }   // 워밍업
-        for ((m, lm) in cells) println("[mode $m ${lm ?: "기본"} native=${java.lang.Boolean.getBoolean("sqlol.nativeLocking")}] " + bench(m, lm).joinToString(" | "))
+        for ((m, lm) in cells) println("[mode $m ${lm ?: "기본"} locking=${Locking.default()}] " + bench(m, lm).joinToString(" | "))
     }
 }

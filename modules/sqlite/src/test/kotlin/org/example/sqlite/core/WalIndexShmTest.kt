@@ -8,7 +8,7 @@ import kotlin.test.assertTrue
 /** §41 wal-index 단일 백엔드 — JVM 락에서 커넥션별 메모리들이 **같은 Page 객체**를 쓴다 (복사·동기화 없음). */
 class WalIndexShmTest {
     private fun ds(dir: java.nio.file.Path) =
-        SqliteDataSource(dir, "a.db", SqliteOptions(memoryMode = MemoryMode.PER_CONNECTION, nativeLocking = false))
+        SqliteDataSource(dir, "a.db", SqliteOptions(memoryMode = MemoryMode.PER_CONNECTION, locking = Locking.JVM))
 
     @Test
     fun `커넥션별 메모리 - 모든 런타임의 wal-index 가 같은 Page 객체`() {
