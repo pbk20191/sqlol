@@ -1,5 +1,7 @@
 package org.example.sqlite.core
 
+import org.example.sqlite.lowlevel.*
+
 /*
  * Java/Kotlin 으로 구현하는 SQLite 가상 테이블 (BUILD.md §30) — `sqlite3_module` 1:1 대응.
  *

@@ -1,6 +1,5 @@
 package org.example.sqlite
 
-import org.example.sqlite.core.InternalRuntimeApi
 import org.example.sqlite.core.JvmVfsRuntime
 import org.example.sqlite.core.SqliteDataSource
 import org.example.sqlite.core.SqliteWorker
@@ -18,7 +17,6 @@ import java.nio.file.Files
  */
 class SqliteWorkerClosureTest {
 
-    @OptIn(InternalRuntimeApi::class)
     private fun <T> withWorker(block: (JvmVfsRuntime, SqliteWorker) -> T): T {
         val dir = Files.createTempDirectory("sqlitewk")
         val h = SqliteDataSource.openRuntimeHandle(dir, "closure.db")

@@ -1,5 +1,7 @@
 package org.example.sqlite.core
 
+import org.example.sqlite.lowlevel.*
+
 import kotlin.concurrent.withLock
 import com.example.wasm.JvmVfsModule_ModuleExports
 import run.endive.runtime.WasmArray

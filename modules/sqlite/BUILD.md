@@ -1976,3 +1976,19 @@ wal-index 백엔드가 셋이었다: `ShmArena` (공유 모드, 런타임 malloc
   (C 는 sync 플래그가 꺼져 있으면 부르지 않는다 — wasm 재빌드 불필요). 공유 모드의 8MiB 선할당도 사라졌다 (쌍마다 지연).
 - 검증 (Windows 11, JDK 25): SHARED/PER_CONNECTION × JVM/네이티브 4조합 sqlite 208 / jdbc 473 실패 0, JDK 21 sqlite 208.
   `WalIndexShmTest`: 런타임들의 슬롯이 같은 Page 객체 (identity), deleteFlag 후 레지스트리 비움·재오픈.
+
+## §42. JDBC 경계 — opt-in SPI 제거, 공개 `lowlevel` API (2026-12-20)
+
+JDBC 는 core 의 `internal` 을 못 본다 (Kotlin internal = 모듈 단위). 그래서 public sealed `IRuntimeHandle` + `@RequiresOptIn`
+`openRuntime`/`openMemoryRuntime` 로 우회했었다 — 바이트코드는 public 이라 Java 에선 opt-in 없이 보였다.
+- JDBC 가 실제로 하는 일 = 파일별 런타임 refcount 공유 + 포트 열기. 앞의 것은 이미 `SqliteDataSource` 가 하는 일이라 그걸 그대로 공유한다.
+  core 공개 API 추가: `SqliteDataSource.openPort(readOnly, onClose)` (저수준 커넥션), `SqliteDataSource.inMemory(options)` (포트·커넥션마다
+  사유 `:memory:`). 제거: `IRuntimeHandle`, `openRuntime`, `openMemoryRuntime`, `InternalRuntimeApi`.
+- 저수준(C API 수준, stmt 핸들 Int) 타입은 `org.example.sqlite.lowlevel` 로: `WorkerDbPort`, `JvmCallbacks`, `CallbackEnv`.
+  잘못 써도 wasm 샌드박스 안의 SQLite 오류·trap 이라 숨길 만큼 위험하지 않다. 0.x 동안 바뀔 수 있다.
+- 우연히 public 이던 `JvmVfsRuntime`·`SpawnWorkerHandle` → internal.
+- 검토 후 버린 대안: (1) 봉인 해제 + Java package-private 다리 — split package 라 JPMS 해석 실패, 클래스로더가 다르면
+  (Tomcat 공용 lib) `IllegalAccessError`, 누구나 패키지에 끼어들 수 있어 보호도 약함. (2) 두 모듈 합치기 + internal — JDBC 드라이버
+  (`jdbc:sqlite:`, xerial 과 같은 접두사)가 core 만 쓰는 사용자에게도 자동 등록되어 xerial 과 충돌, jar +394KB.
+  (3) Kotlin `-Xfriend-paths` — 비공식, 바이트코드는 여전히 public.
+- 검증: sqlite 210 (JDK 25·21) + `OpenPortTest` 2, jdbc 473, 실패 0.

@@ -1,5 +1,7 @@
 package org.example.sqlite.core
 
+import org.example.sqlite.lowlevel.*
+
 import run.endive.runtime.Memory
 import com.example.wasm.JvmVfsModule_ModuleExports
 import java.util.concurrent.TimeUnit

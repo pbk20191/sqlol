@@ -2,13 +2,13 @@ package org.example.sqlite.jdbc.core
 
 import kotlin.concurrent.withLock
 import org.example.sqlite.jdbc.Function
-import org.example.sqlite.core.CallbackEnv
+import org.example.sqlite.lowlevel.CallbackEnv
 import org.example.sqlite.core.FunctionFlags
 import org.example.sqlite.core.FunctionKind
-import org.example.sqlite.core.JvmCallbacks
-import org.example.sqlite.core.JvmCallbacks.Udf
+import org.example.sqlite.lowlevel.JvmCallbacks
+import org.example.sqlite.lowlevel.JvmCallbacks.Udf
 import org.example.sqlite.core.SqliteNativeException
-import org.example.sqlite.core.WorkerDbPort
+import org.example.sqlite.lowlevel.WorkerDbPort
 import org.example.sqlite.jdbc.BusyHandler
 import org.example.sqlite.jdbc.Collation
 import org.example.sqlite.jdbc.ProgressHandler

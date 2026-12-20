@@ -1,5 +1,7 @@
 package org.example.sqlite.core
 
+import org.example.sqlite.lowlevel.*
+
 import run.endive.runtime.WasmExternRef
 import run.endive.runtime.ByteArrayMemory
 import run.endive.runtime.HostFunction
@@ -56,7 +58,7 @@ import kotlin.concurrent.write
  *   **가상 스레드일 때만** `Thread.yield()` 한다 (§23). 오래 도는 쿼리가 캐리어를 독점해 다른 가상 스레드(예: 락을 기다리던
  *   writer)가 굶는 것을 막는다. 플랫폼 스레드에선 콜백만 불리고 양보하지 않는다. 0 = 끔.
  */
-class JvmVfsRuntime internal constructor(
+internal class JvmVfsRuntime(
     private val preopens: Map<String, Path>,
     val fixedHeapBytes: Int,
     guestThreads: Executor?,
@@ -815,7 +817,7 @@ class JvmVfsRuntime internal constructor(
  *    detach 후 [Suspend] 로 wasm 스택을 접는다. 종료 때는 `ARG_EXIT` 로 다시 들어가 리턴 → libc detached exit. **워커 전용 스레드 없음** (§22).
  *  - **guest 발 진짜 spawn** (sorter 보조 스레드 등) — fn ≠ 0. lazy 로 child 를 만들어 VT 에서 실행.
  */
-class SpawnWorkerHandle(
+internal class SpawnWorkerHandle(
     val delegatedSpawns: AtomicInteger,
     val spawnFuncIdx: Int,
     /** child 인스턴스의 import — 런타임 [JvmVfsRuntime.store] 의 한 벌 (첫 spawn 때 읽으므로 지연 공급). */

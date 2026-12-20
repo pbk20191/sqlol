@@ -1,5 +1,7 @@
 package org.example.sqlite.core
 
+import org.example.sqlite.lowlevel.*
+
 /**
  * 가상 테이블 호출 진입점 (BUILD.md §30) — helpers.c 트램펄린 → 브리지 `gc_vt` → host import `host.vt` → 여기.
  * [obj] 는 브리지 `$objs` 핸들에서 꺼낸 Java 객체: 모듈([VirtualTableModule]) / 테이블([VirtualTable]) / 커서([CursorBox]).

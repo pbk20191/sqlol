@@ -1,4 +1,6 @@
-package org.example.sqlite.core
+package org.example.sqlite.lowlevel
+
+import org.example.sqlite.core.*
 
 import java.nio.file.Files
 import java.nio.file.Path

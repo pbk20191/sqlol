@@ -1,4 +1,6 @@
-package org.example.sqlite.core
+package org.example.sqlite.lowlevel
+
+import org.example.sqlite.core.*
 
 import run.endive.runtime.Memory
 import com.example.wasm.JvmVfsModule_ModuleExports

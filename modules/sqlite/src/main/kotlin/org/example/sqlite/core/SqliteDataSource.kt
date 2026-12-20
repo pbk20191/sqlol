@@ -1,5 +1,7 @@
 package org.example.sqlite.core
 
+import org.example.sqlite.lowlevel.*
+
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
@@ -26,17 +28,22 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 워커 spawn 은 런타임 하나의 spawn 락([JvmVfsRuntime.newWorker])으로 직렬화된다 (§9 규율 — 사용자에게 노출 안 됨).
  * 런타임·단독 소유 락·임시 FS 의 수명은 [RuntimeHandle] 하나가 맡는다.
  */
-@OptIn(InternalRuntimeApi::class)
-class SqliteDataSource @JvmOverloads constructor(
-    hostDir: Path,
-    fileName: String,
-    private val options: SqliteOptions = SqliteOptions(),
+class SqliteDataSource private constructor(
+    private val handle: RuntimeHandle,
+    private val options: SqliteOptions,
 ) : AutoCloseable {
 
-    private val handle: RuntimeHandle =
-        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads, options.yieldEveryOps, options.attachDirs, options.linearMemory, options.memoryMode, options.nativeLocking)
+    /** 파일 DB `hostDir/fileName` (WAL). 같은 파일은 프로세스(JVM)마다 DataSource 하나 ([DbOwnerLock], §24). */
+    @JvmOverloads
+    constructor(hostDir: Path, fileName: String, options: SqliteOptions = SqliteOptions()) : this(
+        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads, options.yieldEveryOps,
+            options.attachDirs, options.linearMemory, options.memoryMode, options.nativeLocking),
+        options,
+    )
+
     internal val rt: JvmVfsRuntime get() = handle.rt
     private val connections = ConcurrentHashMap.newKeySet<SqliteConnection>()
+    private val ports = ConcurrentHashMap.newKeySet<WorkerDbPort>()
     private val closed = AtomicBoolean(false)
 
     init {
@@ -61,6 +68,21 @@ class SqliteDataSource @JvmOverloads constructor(
             runCatching { con.execute("PRAGMA cache_size=-$kib") }.onFailure { con.close(); throw it }
         }
         return con
+    }
+
+    /**
+     * 저수준 커넥션 (§42) — `sqlite3*` 하나를 stmt 핸들 수준(prepare/step/bind/column, 콜백 레지스트리, backup)으로 직접 다룬다.
+     * JDBC 드라이버 같은 바인딩용: 일반 사용은 [getConnection]. 닫으면 워커가 내려가고, DataSource 를 닫으면 남은 포트도 닫힌다.
+     * @param onClose 포트가 닫힌 뒤 한 번 (워커 정지 후) — 예: 공유 캐시의 refcount 반납.
+     */
+    @JvmOverloads
+    fun openPort(readOnly: Boolean = false, onClose: Runnable? = null): WorkerDbPort {
+        check(!closed.get()) { "DataSource closed" }
+        lateinit var port: WorkerDbPort
+        port = handle.spawnPort(readOnly) { try { ports -= port } finally { onClose?.run() } }
+        ports += port
+        if (closed.get()) { port.close(); error("DataSource closed") }
+        return port
     }
 
     /**
@@ -90,28 +112,14 @@ class SqliteDataSource @JvmOverloads constructor(
         if (!closed.compareAndSet(false, true)) return
         try {
             connections.toList().forEach { it.close() }
+            ports.toList().forEach { runCatching { it.close() } }
         } finally {
             handle.close()
         }
     }
 
     /**
-     * 불투명 런타임 핸들 — 내부 런타임/락 구조는 감추고, 포트 spawn 과 close 만 노출한다.
-     * core 밖에서 구현 불가(sealed)이고, 획득은 [openRuntime]/[openMemoryRuntime](opt-in)로만.
-     */
-    sealed interface IRuntimeHandle {
-        /** 이 핸들의 커넥션-메모리 관계 (§27). */
-        val memoryMode: MemoryMode
-
-        /** 이 런타임 위에 워커 포트 1개 spawn — 같은 핸들의 포트들은 런타임을 공유한다. */
-        fun spawnPort(readOnly: Boolean, release: Runnable): WorkerDbPort
-
-        /** 런타임 종료 + 단독 소유 락 반납 + 임시 저장소(디스크 `:memory:` 디렉터리 / JVM 힙 FS) 정리. 멱등. */
-        fun close()
-    }
-
-    /**
-     * 런타임 수명의 **유일한 주인** — [SqliteDataSource]·[SqliteWal]·JDBC 가 모두 이것 하나로 연다/닫는다.
+     * 런타임 수명의 **유일한 주인** — [SqliteDataSource]·[SqliteWal] 이 이것 하나로 연다/닫는다.
      * close 순서: 런타임(WASI·spawn 실행기) → 단독 소유 락 → 임시 저장소. 앞 단계가 실패해도 뒤는 반드시 돈다.
      */
     internal class RuntimeHandle(
@@ -122,10 +130,10 @@ class SqliteDataSource @JvmOverloads constructor(
         private val deleteTmpOnClose: Boolean,
         private val tmpFs: java.nio.file.FileSystem? = null,   // TempStore.JVM_HEAP 의 인메모리 FS
         private val mainFile: Path? = null,                    // §24 소유권 pin (null = :memory:)
-        override val memoryMode: MemoryMode,
+        val memoryMode: MemoryMode,
         /** §27 커넥션별 메모리 모드면 커넥션 런타임을 만드는 법 (null = 공유 모드, 모든 커넥션이 [rt]). */
         private val perConnection: (() -> JvmVfsRuntime)? = null,
-    ) : IRuntimeHandle {
+    ) {
         private val closed = AtomicBoolean(false)
 
         /** 새 커넥션이 쓸 런타임 — 공유 모드는 [rt], 커넥션별 모드는 새 런타임(호출측이 소유·close). */
@@ -140,7 +148,7 @@ class SqliteDataSource @JvmOverloads constructor(
         /** 지금 살아 있는 이 핸들의 런타임 전부 (기본 런타임 + 커넥션별 모드의 커넥션 런타임) — 진단·측정용. */
         internal fun runtimes(): List<JvmVfsRuntime> = listOf(rt) + connRuntimes.filterNot { it.isClosed }
 
-        override fun spawnPort(readOnly: Boolean, release: Runnable): WorkerDbPort {
+        fun spawnPort(readOnly: Boolean, release: Runnable): WorkerDbPort {
             val crt = connectionRuntime()
             if (crt === rt) return WorkerDbPort.spawn(rt, guestPath, readOnly, hostTmp, release)
             return try {
@@ -153,7 +161,7 @@ class SqliteDataSource @JvmOverloads constructor(
             }
         }
 
-        override fun close() {
+        fun close() {
             if (!closed.compareAndSet(false, true)) return
             try {
                 rt.close()
@@ -171,21 +179,19 @@ class SqliteDataSource @JvmOverloads constructor(
 
     companion object {
         /**
+         * 커넥션(포트)마다 자기만의 `:memory:` DB 를 갖는 DataSource (§42) — 서로 공유하지 않는다 (SQLite 기본 `:memory:` 시맨틱).
+         * 파일·락이 없으므로 [SqliteOptions] 중 [SqliteOptions.memoryMode]·[SqliteOptions.cacheSizeKiB]·[SqliteOptions.jvmPageCache] 만 쓴다.
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun inMemory(options: SqliteOptions = SqliteOptions()): SqliteDataSource =
+            SqliteDataSource(openMemoryHandle(options.memoryMode), options)
+
+        /**
          * 파일 런타임 + 준비 공통 경로 ([SqliteWal] 과 공유):
          * **단독 소유 락([DbOwnerLock]) 선획득** → "/db"(데이터) + "/tmp"(sorter PMA 스필·VACUUM·
          * 임시 테이블) preopen → 파일 선-생성 + WAL 영속화 (동시 생성/wal-index 초기화 경합 방지).
          */
-        @InternalRuntimeApi
-        @JvmOverloads
-        fun openRuntime(
-            hostDir: Path,
-            fileName: String,
-            tempStore: TempStore = TempStore.DISK,
-            fixedHeapMiB: Int = 0,
-            guestThreads: java.util.concurrent.Executor? = null,
-            yieldEveryOps: Int = 0,
-        ): IRuntimeHandle = openRuntimeHandle(hostDir, fileName, tempStore, fixedHeapMiB, guestThreads, yieldEveryOps)
-
         internal fun openRuntimeHandle(
             hostDir: Path,
             fileName: String,
@@ -241,10 +247,7 @@ class SqliteDataSource @JvmOverloads constructor(
             HeapFileSystem.create().getPath("/tmp").also { Files.createDirectories(it) }
 
         /** `:memory:` 런타임 — 워커별 사유 인메모리 DB. backup/restore 중계용 "/tmp" preopen. */
-        @InternalRuntimeApi
-        fun openMemoryRuntime(): IRuntimeHandle = openMemoryRuntime(MemoryMode.default())
-
-        internal fun openMemoryRuntime(memoryMode: MemoryMode): IRuntimeHandle {
+        internal fun openMemoryHandle(memoryMode: MemoryMode): RuntimeHandle {
             val tmp = Files.createTempDirectory("sqlite-jvm-mem")
             try {
                 val shared = if (memoryMode.perConnection) SharedVfs() else null
