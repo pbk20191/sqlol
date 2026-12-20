@@ -68,13 +68,8 @@ class IsolatedWalBenchTest {
             return conn
         }
         override fun memoryBytes(conns: List<Conn>) = conns.sumOf { byConn[it]!!.linearMemoryBytes() }
-        fun reset() { with(g.shared.hub) { listOf(syncs, skipped, syncNanos, holdNanos, bytesPushed, bytesPulled).forEach { it.set(0) } } }
-        override fun stats(): String = with(g.shared.hub) {
-            val n = syncs.get()
-            "sync ${n}회(건너뜀 ${skipped.get()}), 락 안 평균 ${holdNanos.get() / maxOf(1, n) / 1000}µs, " +
-                "대기 포함 평균 ${syncNanos.get() / maxOf(1, n) / 1000}µs, 합계 락 안 ${holdNanos.get() / 1_000_000}ms / 대기 포함 ${syncNanos.get() / 1_000_000}ms, " +
-                "밀기 ${bytesPushed.get() / 1024}KiB 당기기 ${bytesPulled.get() / 1024}KiB"
-        }
+        fun reset() {}
+        override fun stats(): String = "wal-index 공유 페이지 (§41, 동기화 없음) 파일 ${g.shared.shmPages.fileCount()}"
         override fun close() = g.close()
     }
 

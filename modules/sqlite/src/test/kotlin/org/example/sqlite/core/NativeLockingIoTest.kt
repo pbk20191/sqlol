@@ -197,7 +197,6 @@ class NativeLockingIoTest {
                     assertEquals(1L, b.queryLong("SELECT count(*) FROM t"))
                     b.execute("INSERT INTO t VALUES (2)")
                     assertEquals(2L, a.queryLong("SELECT count(*) FROM t"))
-                    assertTrue(ds.runtimes().all { it.shmDiag() == "-" })
                 }
             }
         }
@@ -222,7 +221,7 @@ class NativeLockingIoTest {
     @Test
     fun `arena 소진은 SHMMAP 오류`() {
         val dir: Path = Files.createTempDirectory("nl-arena")
-        JvmVfsRuntime.arenaBytesForTest = 2 * 65536   // region 4개
+        JvmVfsRuntime.shmBytesForTest = 2 * 65536   // region 4개
         try {
             SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
                 ds.getConnection().use { c ->
@@ -238,7 +237,7 @@ class NativeLockingIoTest {
                 }
             }
         } finally {
-            JvmVfsRuntime.arenaBytesForTest = null
+            JvmVfsRuntime.shmBytesForTest = null
         }
         SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
             ds.getConnection().use { assertEquals("ok", it.queryText("PRAGMA integrity_check")) }

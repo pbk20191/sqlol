@@ -87,8 +87,7 @@ class IsolatedWalTest {
             assertEquals((writers * perWriter).toLong(), c.queryLong("SELECT count(*) FROM (SELECT DISTINCT w, k FROM t)"))
             assertEquals("ok", c.queryText("PRAGMA integrity_check"))
             println("[iso] ${writers}w×$perWriter + ${readers}r: ${"%.0f".format(ms)}ms, 읽기 ${reads.get()}회, " +
-                "sync ${g.shared.hub.syncs.get()}회 (건너뜀 ${g.shared.hub.skipped.get()}) 평균 ${g.shared.hub.syncNanos.get() / maxOf(1, g.shared.hub.syncs.get())}ns (락 안 ${g.shared.hub.holdNanos.get() / maxOf(1, g.shared.hub.syncs.get())}ns), " +
-                "밀기 ${g.shared.hub.bytesPushed.get()}B 당기기 ${g.shared.hub.bytesPulled.get()}B, 커넥션당 메모리 ${wc.map { it.linearMemoryBytes() / 1024 }}KiB")
+                "커넥션당 메모리 ${wc.map { it.linearMemoryBytes() / 1024 }}KiB")
             (wc + rc).forEach { it.close() }
         }
     }

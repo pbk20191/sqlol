@@ -20,7 +20,7 @@ import java.nio.channels.FileChannel;
  * false — 호출측은 절단 대신 0 채우기로 대체한다 ({@code HostFiles.dmsAttach}).
  * Java 22+ 는 {@code META-INF/versions/22} 의 같은 이름 클래스({@code Arena})가 로드되어 Unsafe 를 부르지 않는다.
  * <p>
- * 주의: 풀린 뒤 버퍼에 닿으면 22+ 는 예외지만 여기(Unsafe)는 프로세스 오류다. 호출측({@code MappedShm})은 페이지를 먼저 되돌리고,
+ * 주의: 풀린 뒤 버퍼에 닿으면 22+ 는 예외지만 여기(Unsafe)는 프로세스 오류다. 호출측({@code WalIndexShm})은 페이지를 먼저 되돌리고,
  * 그 쌍을 쓰는 연결이 없을 때만 (마지막 사용자의 unmap / 런타임 close) 부른다.
  */
 @NullMarked

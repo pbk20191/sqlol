@@ -1961,3 +1961,18 @@ NIO 호출·잡는 예외를 뽑아 **그 범위만** `HeapFs.kt` (~450줄, 의�
 - 사용자 영향: `TempStore.JVM_HEAP` 에 추가 의존성 불필요 (`requireJimfs` 오류 제거).
 - 검증: `HeapFsTest` 9 (블록 경계 무작위 대조, 구멍, 절단 후 확장, 열기 옵션, 지운 파일·DELETE_ON_CLOSE, 디렉터리, 속성, 경로),
   E2E: `PRAGMA threads=4` 정렬 스필·임시 테이블·인덱스 빌드·VACUUM × SHARED/PER_CONNECTION. JDK 25/21 sqlite 208, jdbc 473, 실패 0.
+
+## §41. 통합 ③ — wal-index 단일 백엔드 (공유 페이지) (2026-12-20)
+
+wal-index 백엔드가 셋이었다: `ShmArena` (공유 모드, 런타임 malloc 8MiB 를 region 으로 분배), `ShmReplica`/`ShmHub` (커넥션별 모드,
+사본 ↔ 원본 3-way merge 를 락·barrier 마다), `MappedShm` (네이티브 락, `-shm` 매핑 페이지 교체). 셋째 방식을 일반화해 하나로:
+- `WalIndexShm`: region 쌍마다 guest 주소 공간의 64KiB 슬롯(지연 malloc)을 잡고, 그 슬롯을 `Source` 가 주는 **공유 Page** 로
+  `replacePage` — guest 에게 주소를 주기 전. 이후 복사·동기화 없음.
+  - JVM 락 = `HeapShmPages`: 파일·쌍마다 힙 Page 하나 (`SharedVfs` 묶음 공용, 공유 모드면 런타임 것). 커넥션별 메모리들이 **같은 Page
+    객체**를 꽂는다 → 원자 연산도 같은 배열의 VarHandle. 메모리와 같은 종류의 페이지라 C2 프로필이 갈라지지 않는다 (§32 교훈).
+    수명: wal.c 가 deleteFlag 를 줄 때(전체 마지막 연결이 WAL 정리) 잊는다 — 그 전엔 런타임이 모두 놓아도 남아 복구 없이 이어 쓴다.
+  - 네이티브 락 = `FileShmSource`: 종전 MappedShm 의 DMS·확장·매핑 그대로.
+- 제거: `ShmArena`(spike 테스트용으로 test 로 이동), `ShmReplica`/`ShmHub`, `jvm_set_shm_sync` 호출. `shm_barrier` import 는 no-op 으로 남김
+  (C 는 sync 플래그가 꺼져 있으면 부르지 않는다 — wasm 재빌드 불필요). 공유 모드의 8MiB 선할당도 사라졌다 (쌍마다 지연).
+- 검증 (Windows 11, JDK 25): SHARED/PER_CONNECTION × JVM/네이티브 4조합 sqlite 208 / jdbc 473 실패 0, JDK 21 sqlite 208.
+  `WalIndexShmTest`: 런타임들의 슬롯이 같은 Page 객체 (identity), deleteFlag 후 레지스트리 비움·재오픈.

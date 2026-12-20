@@ -278,7 +278,7 @@ internal object HostFiles {
      * 예외: 덧붙일 구간이 락 바이트(120..128)를 덮는 경우(= 빈 `-shm`)는 **마지막 바이트 하나만** `need-1` 에 써서 늘린다.
      * Windows 바이트 락은 강제 락이라 모든 연결 프로세스가 shared 로 쥔 DMS 바이트를 쓰기로 덮을 수 없고, Java `setLength` 로
      * 늘리는 것도 그 아래에 락 바이트가 있으면 거부된다 (실측, os_win 의 `SetEndOfFile` 과 다름). 빈 파일을 늘리는 쪽은
-     * `bExtend` (WAL 쓰기 락·복구) 를 가진 writer 하나뿐이라 확인-후-쓰기 경합이 없다 ([MappedShm.map] 은 빈 파일 + `bExtend == 0` 이면 0).
+     * `bExtend` (WAL 쓰기 락·복구) 를 가진 writer 하나뿐이라 확인-후-쓰기 경합이 없다 ([FileShmSource] 는 빈 파일 + `bExtend == 0` 이면 0).
      */
     fun extendShm(h: Handle, need: Long): Int = state.withLock {
         guarded {

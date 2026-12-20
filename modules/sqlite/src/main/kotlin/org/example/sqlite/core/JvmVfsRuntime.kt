@@ -38,7 +38,7 @@ import kotlin.concurrent.write
  * Chicory **AOT** 모듈([JvmVfsModule]) + 컴파일타임 타입드 export 인터페이스
  * ([JvmVfsModule_ModuleExports]) 기반. 공유 linear memory 1개([ByteArrayMemory])를 모든
  * 인스턴스가 공유하며:
- *  - 파일 I/O 는 WASI 위임(RW-락 정책), 락/shm 은 [JvmVfsLocks] + [ShmArena] (JVM 인메모리)로
+ *  - 파일 I/O 는 WASI 위임(RW-락 정책), 락/shm 은 [JvmVfsLocks] + [WalIndexShm] (공유 페이지, §41)로
  *    처리하는 커스텀 VFS(`os_jvm`)
  *  - 워커는 wasm 내부 `pthread_create` → `wasi.thread-spawn` import → `wasi_thread_start` 정석 부트스트랩
  *
@@ -207,7 +207,7 @@ class JvmVfsRuntime internal constructor(
      * §37 nativeLocking 의 페이지 캐시 일관성 — shm 락을 잡은 직후 ([JvmPageCache.observeWalIndex]).
      * read 슬롯(3..7) shared = 읽기 트랜잭션 시작 → 매핑된 헤더 관찰. 여러 슬롯 exclusive = 복구(walIndexRecover) → 전부 비움.
      */
-    private fun observeWalIndex(m: MappedShm, db: String, ofst: Int, n: Int, flags: Int) {
+    private fun observeWalIndex(m: WalIndexShm, db: String, ofst: Int, n: Int, flags: Int) {
         if (!pageCache.enabled) return
         if (flags and JvmVfsLocks.SHM_EXCLUSIVE != 0) { if (n > 1) pageCache.observeUnknown(db); return }
         if (ofst < WAL_READ_LOCK0) return
@@ -235,13 +235,17 @@ class JvmVfsRuntime internal constructor(
         // §32 바깥 단: 커넥션별 모드면 런타임들이 같은 locks 를 나누므로 처음 한 번만 (preopens 가 같다)
         if (nativeLocking) synchronized(l) { if (l.outer == null) l.outer = ProcessLocks(::hostPathOf) }
     }
-    internal val arena = ShmArena(mem)
-    /** 커넥션별 메모리 모드의 wal-index 사본 (기본 모드면 null — arena 가 곧 공유 wal-index). */
-    private val replica: ShmReplica? = if (nativeLocking) null else shared?.let { ShmReplica(mem, it.hub, arena) }
-    /** §32 nativeLocking 의 wal-index = `<db>-shm` 파일 매핑 (아니면 null). init 에서 arena 를 잡은 뒤 만든다. */
-    internal var mappedShm: MappedShm? = null
-        private set
-    internal fun shmDiag(): String = replica?.diag() ?: "-"
+    /**
+     * wal-index — 모든 모드의 단일 백엔드 (§41): region 쌍 슬롯을 공유 페이지로 교체. JVM 락 = [HeapShmPages] (커넥션별 모드면
+     * 묶음 공용, 아니면 이 런타임 것), 네이티브 락 = `<db>-shm` 매핑 ([FileShmSource]).
+     */
+    private val walIndex = WalIndexShm(
+        mem as PagedMemory,
+        (shmBytesForTest ?: SHM_BYTES) / Page.SIZE,
+        if (nativeLocking) FileShmSource(::hostPathOf) else shared?.shmPages ?: HeapShmPages(),
+    )
+    internal fun walIndexPagesForTest(): List<Page> = walIndex.sharedPages()
+    internal val shmPagesForTest: HeapShmPages? get() = shared?.shmPages
     val workerErrors = ConcurrentLinkedQueue<Throwable>()
 
     /** 하이브리드 디스패처가 진짜 spawn 으로 위임한 횟수 (child 내부 pthread_create — 예: sorter 보조 스레드). */
@@ -341,17 +345,6 @@ class JvmVfsRuntime internal constructor(
             // (풀 자체가 hard 상한 — memsys5 가 NULL 을 주면 SQLITE_NOMEM.)
             exports.sqlite3SoftHeapLimit64(fixedHeapBytes.toLong() * 3 / 4)
         }
-        if (nativeLocking) {
-            // §32: region 쌍마다 64KiB 페이지 하나를 파일 매핑으로 바꾼다 — 페이지는 쌍이 처음 필요할 때 malloc (상한 8MiB = 128쌍)
-            val m = mem
-            require(m is PagedMemory) { "nativeLocking 은 PagedMemory 가 필요합니다 (페이지 교체로 -shm 을 매핑): ${m::class.java.name}" }
-            mappedShm = MappedShm(m, (arenaBytesForTest ?: ARENA_BYTES) / Page.SIZE, ::hostPathOf)
-        } else {
-            val arenaBytes = if (shared == null) ARENA_BYTES else ISOLATED_ARENA_BYTES
-            arena.base = exports.malloc(arenaBytes)
-            arena.capacity = arenaBytes
-            if (replica != null) exports.jvmSetShmSync(1)
-        }
     }
 
     /** `sqlite3.u1.isInterrupted` 오프셋 — 전문화 모듈에서 export 호출 없이 취소 플래그를 세운다 ([interruptDb]). */
@@ -399,50 +392,27 @@ class JvmVfsRuntime internal constructor(
             hf("check_reserved", 3) { _, a -> checkReserved(a[0], key(a[1], a[2])).toLong() },
             hf("shm_map", 6) { i, a ->
                 val n = key(a[1], a[2])
-                val m = mappedShm
-                when {
-                    m != null -> m.map(conn(a[0]), n, a[3].toInt(), a[4].toInt(), a[5].toInt()) { bytes ->
-                        i.exports().function("malloc").apply(bytes.toLong())[0].toInt()   // 호출한 인스턴스 (스레드마다 스택이 따로)
-                    }
-                    else -> replica?.map(n, a[3].toInt(), a[4].toInt(), a[5].toInt())
-                        ?: arena.map(n, a[3].toInt(), a[4].toInt(), a[5].toInt())
+                walIndex.map(conn(a[0]), n, a[3].toInt(), a[4].toInt(), a[5].toInt()) { bytes ->
+                    i.exports().function("malloc").apply(bytes.toLong())[0].toInt()   // 호출한 인스턴스 (스레드마다 스택이 따로)
                 }.toLong()
             },
             hf("shm_lock", 6) { _, a ->
                 val n = key(a[1], a[2]); val flags = a[5].toInt()
-                val r = replica
-                if (r == null) {
-                    val rc = locks.shmLock(conn(a[0]), n, a[3].toInt(), a[4].toInt(), flags)
-                    val m = mappedShm
-                    if (m != null && rc == JvmVfsLocks.OK && flags and JvmVfsLocks.SHM_LOCK != 0) observeWalIndex(m, n, a[3].toInt(), a[4].toInt(), flags)
-                    rc.toLong()
-                } else if (flags and JvmVfsLocks.SHM_UNLOCK != 0) {
-                    r.sync(n)   // 풀기 직전: 락 아래에서 쓴 것을 원본에
-                    r.noteLock(n, a[3].toInt(), a[4].toInt(), exclusive = false, unlock = true)
-                    locks.shmLock(conn(a[0]), n, a[3].toInt(), a[4].toInt(), flags).toLong()
-                } else {
-                    val rc = locks.shmLock(conn(a[0]), n, a[3].toInt(), a[4].toInt(), flags)
-                    if (rc == JvmVfsLocks.OK) {
-                        r.sync(n)   // 잡은 직후: 남이 쓴 것을 사본으로
-                        r.noteLock(n, a[3].toInt(), a[4].toInt(), flags and JvmVfsLocks.SHM_EXCLUSIVE != 0, unlock = false)
-                    }
-                    rc.toLong()
-                }
+                val rc = locks.shmLock(conn(a[0]), n, a[3].toInt(), a[4].toInt(), flags)
+                // §37 네이티브 락이면 다른 프로세스가 WAL 을 바꿀 수 있다 → 헤더로 페이지 캐시 일관성 (JVM 락이면 모든 쓰기가 이 JVM 의 캐시를 지난다)
+                if (nativeLocking && rc == JvmVfsLocks.OK && flags and JvmVfsLocks.SHM_LOCK != 0) observeWalIndex(walIndex, n, a[3].toInt(), a[4].toInt(), flags)
+                rc.toLong()
             },
             hf("shm_unmap", 4) { _, a ->
                 val n = key(a[1], a[2])
                 locks.shmUnmap(conn(a[0]), n)
-                val r = replica
-                val m = mappedShm
-                if (m != null) m.unmap(conn(a[0]), n, a[3].toInt() != 0)
-                else if (r != null) r.unmap(n, a[3].toInt() != 0) else if (a[3].toInt() != 0) arena.dropFile(n)
+                walIndex.unmap(conn(a[0]), n, a[3].toInt() != 0)
                 0L
             },
         )
         val hostFileImports = hostFileImports()
-        val shmBarrier = HostFunction("vfs", "shm_barrier", List(3) { ValType.I32 }, emptyList<ValType>()) { _, a ->
-            replica?.sync(key(a[1], a[2])); null
-        }
+        // §41 사본이 없으니 할 일이 없다 (C 의 jvm_set_shm_sync 를 켜지 않으면 부르지도 않는다 — import 만 남긴다)
+        val shmBarrier = HostFunction("vfs", "shm_barrier", List(3) { ValType.I32 }, emptyList<ValType>()) { _, _ -> null }
 
         val pc = pageCache
         val I32 = ValType.I32; val I64 = ValType.I64
@@ -797,7 +767,7 @@ class JvmVfsRuntime internal constructor(
             wasiLock.write { wasi.close() }
             // §32 닫히지 않은 호스트 파일·매핑(비정상 종료 경로) — 참조를 돌려줘야 채널·락이 남지 않는다
             locks.releaseOwner(connTag)
-            mappedShm?.closeAll()
+            walIndex.closeAll()
             hostHandles.values.forEach { runCatching { HostFiles.close(it.h) } }
             hostHandles.clear()
         } finally {
@@ -809,16 +779,15 @@ class JvmVfsRuntime internal constructor(
         private const val INITIAL_PAGES = 512
         /** 커넥션별 메모리 모드의 첫 크기 (4MiB = 모듈 최소) — 커넥션마다 32MiB 를 미리 잡지 않는다. */
         private const val ISOLATED_INITIAL_PAGES = 64
-        /** 커넥션별 메모리 모드의 wal-index 사본 arena — region 32KiB × 16 (WAL 프레임 약 6만 개분). */
-        private const val ISOLATED_ARENA_BYTES = 512 * 1024
         /** wal.c `WAL_READ_LOCK(0)` — shm 락 슬롯 3..7 = read mark 슬롯. */
         private const val WAL_READ_LOCK0 = 3
         /** 양보 전용 progress handler 의 user_data — [JvmCallbacks] 키(1부터)와 겹치지 않는다. */
         internal const val YIELD_ONLY_KEY = -1
         private const val MAX_PAGES = 32768
-        private const val ARENA_BYTES = 8 * 1024 * 1024
-        /** 테스트 전용 — nativeLocking arena 크기 (region 소진 검증). null = [ARENA_BYTES]. */
-        @Volatile internal var arenaBytesForTest: Int? = null
+        /** wal-index 슬롯 상한 — 8MiB = region 쌍 128개 (WAL 프레임 약 100만 개분). 지연 할당. */
+        private const val SHM_BYTES = 8 * 1024 * 1024
+        /** 테스트 전용 — wal-index 슬롯 상한 (region 소진 검증). null = [SHM_BYTES]. */
+        @Volatile internal var shmBytesForTest: Int? = null
         /** memsys5 최소 할당 단위 — 작은 할당은 lookaside 가 받으므로 64B 면 제어 바이트 오버헤드 ~1.5%. */
         private const val FIXED_HEAP_MIN_ALLOC = 64
         // §32 호스트 파일 I/O 결과 코드 (sqlite3.h)

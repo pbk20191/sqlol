@@ -7,7 +7,7 @@ import kotlin.concurrent.withLock
 /**
  * JVM 전역 메인 DB 파일 소유권 (§24) — **한 파일은 JVM 안에서 런타임 하나만 연다**.
  *
- * 왜: VFS 파일 락([JvmVfsLocks])과 wal-index([ShmArena])는 런타임(= 공유 선형 메모리)마다 따로다. 두 런타임이 같은 파일을
+ * 왜: VFS 파일 락([JvmVfsLocks])과 wal-index(공유 페이지, §41)는 런타임 묶음(SharedVfs)마다 따로다. 두 런타임이 같은 파일을
  * 열면 서로의 WAL 락·인덱스를 못 봐서 쓰기가 조용히 사라진다 (실측: 각자 300건 쓰고 300건만 남음). 런타임의 자기 파일은
  * [DbOwnerLock] 으로 막혀 있었지만, ATTACH 는 VFS 를 바로 지나 이 보호를 우회했다.
  *
