@@ -1876,3 +1876,13 @@ NT 는 SHARED 범위 전체를 `LockFileEx` shared). Java `FileChannel.lock` 이
    C2 주의(§32): HEAP 메모리에 힙 SegmentPage 를 꽂는 건 같은 백킹이라 프로필이 갈라지지 않는다.
 ④ 옵션 축 정리: `memoryMode = SHARED | PER_CONNECTION`, `locking = JVM | NATIVE` (지금 `nativeLocking`), `linearMemory` 기본 HEAP.
 ⑤ 3~5회 중앙값 + POSIX 에서 재측정 → 커넥션별 기본 채택 여부 판정.
+
+## §36. 통합 ① — 스레드 빌드 하나 (2026-12-20)
+
+§35 ①. 스레드 없는 전문화 모듈(`sqlite3-jvm-st.wasm`, AOT `JvmVfsModuleSt`, build.sh ④)을 지웠다. 이득이 잡음 안이었다 (§35).
+- `PER_CONNECTION` 런타임은 커넥션 하나 → 커넥션을 child 없이 **main 인스턴스에서 직접** 실행 (`JvmVfsRuntime.directMain`,
+  `SqliteWorker.direct`, 워커 락 = `mainLock`). 실행 중 취소는 export 대신 `u1.isInterrupted` 플래그 직접 쓰기 + full fence (§27 방식 그대로).
+  SQLite 보조 스레드(정렬)는 그대로 child 로 뜬다 (스레드 빌드라 가능 — 전문화 모듈에선 못 했다). 런타임 로드 확장(§28)도 main 에 붙는다.
+- `MemoryMode.PER_CONNECTION_NO_THREADS` = `@Deprecated`, `PER_CONNECTION` 과 같다 (시스템 속성·코드 값 호환). nativeLocking 과의 거부도 없앰.
+- `generateWasmAot` 가 출력 폴더를 비우고 생성한다 — 지운 모듈의 클래스가 남아 jar 에 실려 있었다.
+- 라이브러리 jar **2.9MB → 1.65MB**. 테스트 (Windows): SHARED/PER_CONNECTION × JVM/nativeLocking 네 조합 모두 sqlite 193 / jdbc 473, 실패 0.

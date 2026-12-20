@@ -10,8 +10,6 @@ import kotlin.test.assertTrue
 class VirtualTableModesTest {
 
     private fun scenario(mode: MemoryMode) {
-        // §32 nativeLocking 은 NO_THREADS 와 같이 못 쓴다 (설계상 거부)
-        org.junit.jupiter.api.Assumptions.assumeFalse(mode.singleThreaded && java.lang.Boolean.getBoolean("sqlol.nativeLocking"))
         SqliteDataSource(Files.createTempDirectory("vtmode"), "m.db", SqliteOptions(memoryMode = mode)).use { ds ->
             val errors = ConcurrentHashMap.newKeySet<String>()
             (0 until 6).map { k ->
@@ -45,5 +43,4 @@ class VirtualTableModesTest {
 
     @Test fun `SHARED`() = scenario(MemoryMode.SHARED)
     @Test fun `PER_CONNECTION`() = scenario(MemoryMode.PER_CONNECTION)
-    @Test fun `PER_CONNECTION_NO_THREADS`() = scenario(MemoryMode.PER_CONNECTION_NO_THREADS)
 }

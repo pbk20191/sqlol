@@ -102,9 +102,8 @@ class MemoryModeBenchTest {
     fun `메모리 모드 비교`() {
         assumeTrue(System.getProperty("sqlol.bench") == "true")
         // 셀 = 모드[:메모리], `-Dsqlol.benchCells=SHARED:HEAP,PER_CONNECTION` (없으면 세 모드의 기본 메모리)
-        val cells = (System.getProperty("sqlol.benchCells")?.split(',') ?: MemoryMode.entries.map { it.name })
+        val cells = (System.getProperty("sqlol.benchCells")?.split(',') ?: listOf("SHARED", "PER_CONNECTION"))
             .map { c -> c.split(':').let { MemoryMode.valueOf(it[0]) to it.getOrNull(1)?.let(LinearMemory::valueOf) } }
-            .filter { (m, _) -> !(java.lang.Boolean.getBoolean("sqlol.nativeLocking") && m.singleThreaded) }
         cells.forEach { (m, lm) -> bench(m, lm) }   // 워밍업
         for ((m, lm) in cells) println("[mode $m ${lm ?: "기본"} native=${java.lang.Boolean.getBoolean("sqlol.nativeLocking")}] " + bench(m, lm).joinToString(" | "))
     }

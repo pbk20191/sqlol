@@ -198,7 +198,6 @@ class SqliteDataSource @JvmOverloads constructor(
             memoryMode: MemoryMode = MemoryMode.default(),
             nativeLocking: Boolean = java.lang.Boolean.getBoolean("sqlol.nativeLocking"),
         ): RuntimeHandle {
-            if (nativeLocking) require(!memoryMode.singleThreaded) { "nativeLocking 은 PER_CONNECTION_NO_THREADS 와 같이 쓸 수 없다" }
             val ownerLock = DbOwnerLock.acquire(hostDir, fileName, shared = nativeLocking)
             var tmpFs: java.nio.file.FileSystem? = null
             try {
@@ -212,7 +211,7 @@ class SqliteDataSource @JvmOverloads constructor(
                 val mem = linearMemory ?: memoryMode.defaultLinearMemory()
                 // §27 커넥션별: 모든 런타임이 같은 SharedVfs(락·wal-index 원본·페이지 캐시·파일 소유자)를 쓴다
                 val shared = if (memoryMode.perConnection) SharedVfs() else null
-                fun newRt() = JvmVfsRuntime(preopens, fixedHeapMiB * 1024 * 1024, guestThreads, yieldEveryOps, shared, mem, memoryMode.singleThreaded, nativeLocking)
+                fun newRt() = JvmVfsRuntime(preopens, fixedHeapMiB * 1024 * 1024, guestThreads, yieldEveryOps, shared, mem, nativeLocking)
                 val rt = newRt()
                 val mainFile = hostDir.resolve(fileName)
                 try {
@@ -273,7 +272,7 @@ class SqliteDataSource @JvmOverloads constructor(
             try {
                 val shared = if (memoryMode.perConnection) SharedVfs() else null
                 val mem = memoryMode.defaultLinearMemory()
-                fun newRt() = JvmVfsRuntime(mapOf("/tmp" to tmp), 0, null, 0, shared, mem, memoryMode.singleThreaded)
+                fun newRt() = JvmVfsRuntime(mapOf("/tmp" to tmp), 0, null, 0, shared, mem)
                 val rt = newRt()
                 return RuntimeHandle(rt, ":memory:", tmp, ownerLock = null, deleteTmpOnClose = true,
                     memoryMode = memoryMode, perConnection = if (shared != null) ::newRt else null)

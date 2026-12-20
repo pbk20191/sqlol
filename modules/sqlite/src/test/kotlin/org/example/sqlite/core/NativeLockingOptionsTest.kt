@@ -10,13 +10,6 @@ import kotlin.test.assertTrue
 /** §32 네이티브 호환 락 opt-in — 옵션·거부 조건. */
 class NativeLockingOptionsTest {
     @Test
-    fun `NO_THREADS 와 같이 켜면 거부`() {
-        assertFailsWith<IllegalArgumentException> {
-            SqliteOptions(nativeLocking = true, memoryMode = MemoryMode.PER_CONNECTION_NO_THREADS)
-        }
-    }
-
-    @Test
     fun `켜면 JVM 페이지 캐시 꺼짐`() {
         val dir = Files.createTempDirectory("nl-opt")
         SqliteDataSource(dir, "a.db", SqliteOptions(nativeLocking = true, memoryMode = MemoryMode.SHARED)).use {

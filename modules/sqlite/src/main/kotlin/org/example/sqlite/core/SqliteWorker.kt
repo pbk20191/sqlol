@@ -26,7 +26,7 @@ internal class SqliteWorker private constructor(
     private val session: Session,
     /**
      * per-child 직렬화 — child 의 `__stack_pointer` 는 하나라 동시 진입 금지. 재진입 가능해야 한다: UDF/훅 콜백이
-     * step 안에서 같은 커넥션으로 SQL 을 다시 실행할 수 있다. 전문화 런타임에선 main 인스턴스의 [JvmVfsRuntime.mainLock].
+     * step 안에서 같은 커넥션으로 SQL 을 다시 실행할 수 있다. 커넥션별 런타임(child 없음)에선 main 인스턴스의 [JvmVfsRuntime.mainLock].
      */
     private val lock: ReentrantLock = ReentrantLock(),
 ) {
@@ -35,9 +35,8 @@ internal class SqliteWorker private constructor(
      * 진입점을 이 커넥션의 sqlite3* 로 부른다. 확장 인스턴스는 이 child 에서만 불린다 (그 child 의 락 아래).
      */
     internal fun attachExtension(ext: WasmExtension): Int = run { s ->
-        // 확장은 threads 타깃(shared memory import) 빌드 — 스레드 없는 전문화 모듈의 non-shared 메모리엔 못 붙는다
-        val c = checkNotNull(child) { "스레드 없는 전문화 모드(§27)에선 런타임 로드 확장을 아직 지원하지 않는다 (non-threads 확장 빌드 필요)" }
-        val a = ext.attach(c.instance, s.x, rt.mem, s.db)
+        // 커넥션별 런타임(§36)은 child 없이 main 에서 돈다 → 확장은 main 인스턴스(같은 스레드 빌드)에 묶는다
+        val a = ext.attach(child?.instance ?: rt.main, s.x, rt.mem, s.db)
         if (a.staticData != 0) extStatic += a.staticData
         a.rc
     }
@@ -104,9 +103,9 @@ internal class SqliteWorker private constructor(
             }
         }
 
-        /** §27 스레드 없는 전문화 런타임: child 없이 main 인스턴스 위에 커넥션, 락은 main 의 것. */
+        /** 커넥션별 런타임(§36): child 없이 main 인스턴스 위에 커넥션, 락은 main 의 것. 호출측이 mainLock 을 쥔다. */
         internal fun direct(rt: JvmVfsRuntime, guestPath: String, openFlags: OpenFlags): SqliteWorker =
-            rt.mainLock.withLock { SqliteWorker(rt, null, openSession(rt, rt.exports, guestPath, openFlags), rt.mainLock) }
+            SqliteWorker(rt, null, openSession(rt, rt.exports, guestPath, openFlags), rt.mainLock)
 
         private fun openSession(rt: JvmVfsRuntime, x: JvmVfsModule_ModuleExports, guestPath: String, openFlags: OpenFlags): Session {
             val s = Session(x, rt.mem, guestPath, openFlags)

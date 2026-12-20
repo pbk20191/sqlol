@@ -30,7 +30,7 @@ class SqliteBuildFeaturesTest {
 
                 val opts = con.query("PRAGMA compile_options").map { it.getText(0) }
                 assertTrue("ENABLE_MEMSYS5" in opts, "memsys5 미포함: $opts")
-                val wantTs = if (MemoryMode.default().singleThreaded) "THREADSAFE=0" else "THREADSAFE=1"   // §27 전문화 모듈
+                val wantTs = "THREADSAFE=1"   // §36: 스레드 빌드 하나
                 assertTrue(wantTs in opts, "$wantTs 빌드 아님: $opts")
             }
         }

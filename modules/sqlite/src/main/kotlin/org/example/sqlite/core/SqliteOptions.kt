@@ -17,15 +17,16 @@ enum class LinearMemory { DIRECT_BUFFER, HEAP }
  * - [SHARED]: 런타임(메모리) 하나에 커넥션 여럿 — 커넥션마다 child 인스턴스.
  * - [PER_CONNECTION]: 커넥션마다 런타임(메모리) 하나. 락·wal-index 원본·페이지 캐시만 JVM 쪽에서 나눈다.
  *   커넥션을 닫으면 그 메모리가 통째로 사라진다.
- * - [PER_CONNECTION_NO_THREADS]: [PER_CONNECTION] 과 같되 스레드 없는 전문화 모듈(§27, THREADSAFE=0·비공유 메모리·원자 연산 없음)로
- *   커넥션을 main 인스턴스에서 직접 돌린다. SQLite 정렬 보조 스레드(`PRAGMA threads`)는 쓰지 않는다.
+ *   커넥션은 그 런타임의 main 인스턴스에서 직접 돈다 (child 없음, §36).
+ * - [PER_CONNECTION_NO_THREADS]: **폐기** — [PER_CONNECTION] 과 같다 (§36: 스레드 없는 전문화 모듈 제거, 이득 없음).
  * 기본값은 시스템 속성 `sqlol.memoryMode` (테스트 전체를 한 모드로 돌릴 때), 없으면 [SHARED].
  */
 enum class MemoryMode {
-    SHARED, PER_CONNECTION, PER_CONNECTION_NO_THREADS;
+    SHARED, PER_CONNECTION,
+    @Deprecated("§36 에서 스레드 없는 모듈 제거 — PER_CONNECTION 과 같다", ReplaceWith("PER_CONNECTION"))
+    PER_CONNECTION_NO_THREADS;
 
     val perConnection: Boolean get() = this != SHARED
-    val singleThreaded: Boolean get() = this == PER_CONNECTION_NO_THREADS
 
     companion object {
         @JvmStatic
@@ -69,7 +70,7 @@ enum class TempStore {
  *   다른 DataSource 가 연 파일은 ATTACH 가 실패하고(SQLITE_BUSY), ATTACH 해 둔 동안엔 그 파일을 따로 열 수 없다.
  * @param nativeLocking 네이티브 SQLite(unix·win VFS)와 같은 바이트 락(POSIX fcntl / Windows LockFileEx)·같은 `-shm` 파일(mapped
  *   wal-index)로 다른 프로세스(네이티브 `sqlite3`·다른 JVM)와 같은 DB 를 동시에 쓴다 (§32, Windows §34). WAL 전용, JVM 페이지 캐시는 꺼진다.
- *   [MemoryMode.PER_CONNECTION_NO_THREADS] 와는 같이 못 쓴다. 기본값은 시스템 속성 `sqlol.nativeLocking`, 없으면 false.
+ *   기본값은 시스템 속성 `sqlol.nativeLocking`, 없으면 false.
  */
 data class SqliteOptions @JvmOverloads constructor(
     val tempStore: TempStore = TempStore.DISK,
@@ -87,9 +88,6 @@ data class SqliteOptions @JvmOverloads constructor(
         require(cacheSizeKiB == null || cacheSizeKiB > 0) { "cacheSizeKiB must be > 0" }
         require(fixedHeapMiB == null || fixedHeapMiB in 1..1024) { "fixedHeapMiB must be in 1..1024" }
         require(yieldEveryOps >= 0) { "yieldEveryOps must be >= 0" }
-        require(!(nativeLocking && memoryMode == MemoryMode.PER_CONNECTION_NO_THREADS)) {
-            "nativeLocking 은 PER_CONNECTION_NO_THREADS 와 같이 쓸 수 없다 (원자 연산 없는 모듈 — 다른 프로세스와 wal-index 를 나눌 수 없음)"
-        }
     }
 
     companion object {

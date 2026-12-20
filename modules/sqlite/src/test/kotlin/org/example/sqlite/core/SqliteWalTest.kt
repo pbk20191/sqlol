@@ -130,7 +130,6 @@ class SqliteWalTest {
 
     @Test
     fun `sorter 보조 스레드 (PRAGMA threads) — 하이브리드 spawn 위임`() {
-        org.junit.jupiter.api.Assumptions.assumeFalse(MemoryMode.default().singleThreaded)   // §27 스레드 없는 모듈
         val dir = Files.createTempDirectory("sqlitewal")
         SqliteWal.open(dir, "sort.db", readers = 1).use { db ->
             db.exec("CREATE TABLE t(v INTEGER)")

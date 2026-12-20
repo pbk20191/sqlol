@@ -66,36 +66,5 @@ FEATURES=(
   -o "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm"
 "$WASM_TOOLS" validate --features all "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm"
 
-# ── ④ 커넥션별 메모리 모드 전문화 (BUILD.md §27): 스레드 없음 ───────────────────────
-#   wasm32-wasip1 + SQLITE_THREADSAFE=0 + 비공유 메모리 → 원자 연산·뮤텍스·thread-spawn 없음.
-#   커넥션 하나 = 런타임(메모리) 하나라 그 메모리를 동시에 쓰는 스레드가 없다 (main 인스턴스에서 직접 실행).
-"$CLANG" --target=wasm32-wasip1 -O2 -c "$SCRIPT_DIR/sqlite3_unit.c" -o "$OUT/sqlite3-st.o" \
-  -I"$AMALG" -DSQLITE_THREADSAFE=0 -DSQLITE_MAX_WORKER_THREADS=0 "${FEATURES[@]}"
-"$CLANG" --target=wasm32-wasip1 -O2 -c "$SCRIPT_DIR/os_jvm.c" -o "$OUT/os_jvm-st.o" -I"$AMALG"
-"$CLANG" --target=wasm32-wasip1 -O2 -c "$SCRIPT_DIR/helpers.c" -o "$OUT/helpers-st.o" -I"$AMALG" -DSQLOL_SINGLE_THREAD
-"$CLANG" --target=wasm32-wasip1 -mexec-model=reactor \
-  -o "$OUT/sqlite3-jvmvfs-st.wasm" "$OUT/sqlite3-st.o" "$OUT/os_jvm-st.o" "$OUT/helpers-st.o" \
-  -Wl,--import-memory,--export-memory,--export-all,--allow-undefined,--initial-memory=4194304,--max-memory=2147483648
-sed 's/(memory $heap 64 32768 shared)/(memory $heap 64 32768)/' "$SCRIPT_DIR/gc-bridge/sqlite_gc_bridge.wat" > "$OUT/gc-bridge-st.wat"
-"$WASM_TOOLS" parse "$OUT/gc-bridge-st.wat" -o "$OUT/gc-bridge-st.wasm"
-"$WASM_MERGE" "$OUT/sqlite3-jvmvfs-st.wasm" sqlite "$OUT/gc-bridge-st.wasm" gc --all-features --disable-compact-imports \
-  -o "$OUT/sqlite3-jvm-st-core.wasm"
-# 호환 export: JVM 쪽은 두 모듈을 같은 export 래퍼(JvmVfsModule_ModuleExports — 이름으로 찾는다)로 쓴다.
-# 스레드 빌드에만 있는 export(pthread_*, TLS 전역 등)를 이름만 같은 stub 으로 채운다 (부르면 unreachable — 전문화 런타임은 안 부른다).
-"$WASM_TOOLS" print "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm" | grep -oE '\(export "[^"]+" \((func|global)' | sort -u > "$OUT/exp-ts.txt"
-"$WASM_TOOLS" print "$OUT/sqlite3-jvm-st-core.wasm" | grep -oE '\(export "[^"]+" \((func|global)' | sort -u > "$OUT/exp-st.txt"
-{
-  echo '(module'
-  comm -23 "$OUT/exp-ts.txt" "$OUT/exp-st.txt" | awk -F'"' '{
-    if ($3 ~ /func/) printf "  (func (export \"%s\") unreachable)\n", $2;
-    else printf "  (global (export \"%s\") i32 (i32.const 0))\n", $2;
-  }'
-  echo ')'
-} > "$OUT/compat-st.wat"
-"$WASM_TOOLS" parse "$OUT/compat-st.wat" -o "$OUT/compat-st.wasm"
-"$WASM_MERGE" "$OUT/sqlite3-jvm-st-core.wasm" main "$OUT/compat-st.wasm" compat --all-features --disable-compact-imports \
-  -o "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm-st.wasm"
-"$WASM_TOOLS" validate --features all "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm-st.wasm"
-
-ls -la "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm" "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm-st.wasm"
+ls -la "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm"   # §36: 스레드 없는 전문화 모듈(④) 제거
 echo "다음 단계: gradle 빌드(AOT 자동 재생성) + 전체 테스트"

@@ -17,7 +17,6 @@ import run.endive.runtime.CallResult
 import run.endive.wasi.WasiOptions
 import run.endive.wasi.WasiPreview1
 import com.example.wasm.JvmVfsModule
-import com.example.wasm.JvmVfsModuleSt
 import com.example.wasm.JvmVfsModule_ModuleExports
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
@@ -68,12 +67,6 @@ class JvmVfsRuntime internal constructor(
      */
     private val shared: SharedVfs?,
     val linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
-    /**
-     * §27 스레드 없는 전문화 모듈(`sqlite3-jvm-st.wasm`: THREADSAFE=0, 비공유 메모리, 원자 연산 없음)로 돈다.
-     * 커넥션은 child 없이 main 인스턴스에서 직접 실행되고, main 을 만지는 모든 호출이 [mainLock] 하나로 직렬화된다.
-     * 커넥션별 메모리 모드 전용 (이 메모리를 다른 스레드가 동시에 만질 일이 없어야 한다).
-     */
-    val singleThreaded: Boolean = false,
     /** §32 네이티브 호환 락 (opt-in) — [SqliteOptions.nativeLocking]. */
     val nativeLocking: Boolean = false,
 ) : AutoCloseable {
@@ -91,6 +84,13 @@ class JvmVfsRuntime internal constructor(
      * §24 파일 소유자 — 기본 모드는 이 런타임, 커넥션별 메모리 모드는 같은 파일을 나눠 여는 런타임 묶음([SharedVfs]).
      */
     internal val fileOwner: Any get() = shared ?: this
+
+    /**
+     * 커넥션별 메모리 모드(§21, §36)의 런타임 = 커넥션 하나 → 커넥션을 child 없이 **main 인스턴스에서 직접** 돌린다
+     * (child 인스턴스 하나만큼 열기 비용·메모리 절약). main 을 만지는 호출은 [mainLock] 하나로 직렬화되고, 실행 중 문장 취소는
+     * export 를 부르지 않고 interrupt 플래그를 직접 쓴다 ([interruptDb]). SQLite 보조 스레드(정렬)는 그대로 child 로 뜬다.
+     */
+    internal val directMain: Boolean get() = shared != null
     /**
      * guest 경로 → 호스트 실제 경로 (가장 긴 preopen 접두사 기준). preopen 밖이면 null (WASI 가 어차피 못 연다).
      * §24 소유권 키 — guest 경로는 런타임마다 매핑이 달라 같은 파일을 가리키는지 알 수 없다.
@@ -116,7 +116,7 @@ class JvmVfsRuntime internal constructor(
     /**
      * linear memory (§25, §29, §31) — [LinearMemory] 참고. [PagedMemory] + 페이지 백엔드. 둘 다 절대 인덱스 벌크 + 락 없는 VarHandle 원자 연산.
      */
-    val mem: Memory = MemoryLimits(if (shared == null) INITIAL_PAGES else ISOLATED_INITIAL_PAGES, MAX_PAGES, !singleThreaded).let {
+    val mem: Memory = MemoryLimits(if (shared == null) INITIAL_PAGES else ISOLATED_INITIAL_PAGES, MAX_PAGES, true).let {
         when (linearMemory) {
             LinearMemory.DIRECT_BUFFER -> PagedMemory(it, BufferPage.direct())
             LinearMemory.HEAP -> PagedMemory(it, SegmentPage.heap())
@@ -265,9 +265,8 @@ class JvmVfsRuntime internal constructor(
         .build()
 
     /** wasm 모듈과 그 AOT 머신은 짝으로 고른다 (스레드 없는 전문화 빌드 = St). child(spawn)는 스레드 빌드에만 있다. */
-    private val module = if (singleThreaded) JvmVfsModuleSt.load() else JvmVfsModule.load()
-    private val machineFactory: (Instance) -> run.endive.runtime.Machine =
-        if (singleThreaded) JvmVfsModuleSt::create else JvmVfsModule::create
+    private val module = JvmVfsModule.load()
+    private val machineFactory: (Instance) -> run.endive.runtime.Machine = JvmVfsModule::create
 
     /** 함수 인덱스 공간에서 `wasi.thread-spawn` 의 인덱스 (import 가 0..N-1 선점) — 테이블 ref 대상. */
     private val spawnFuncIdx: Int = run {
@@ -280,7 +279,7 @@ class JvmVfsRuntime internal constructor(
                 fi++
             }
         }
-        if (singleThreaded) -1 else error("thread-spawn import 못 찾음")
+        error("thread-spawn import 못 찾음")
     }
 
     private val spawnHandle = SpawnWorkerHandle(delegatedSpawns, spawnFuncIdx, { importValues }, guestThreads) { t, e ->
@@ -654,7 +653,7 @@ class JvmVfsRuntime internal constructor(
      * (db 구조체에 플래그만 씀). 실행 중인 문장은 SQLITE_INTERRUPT(9)로 중단되고, 문장이 없으면 no-op.
      */
     fun interruptDb(dbPtr: Int) {
-        if (singleThreaded) {
+        if (directMain) {
             // 실행 중인 문장이 mainLock 과 인스턴스의 __stack_pointer 를 쥐고 있다 → export 를 부르지 않고 플래그만 쓴다.
             // (스레드 없는 빌드의 AtomicLoad 는 일반 load — fence 로 바로 보이게.)
             mem.writeI32(dbPtr + interruptOffset, 1)
@@ -720,7 +719,7 @@ class JvmVfsRuntime internal constructor(
      * DataSource·WAL 풀·JDBC 포트 모두 여기로 온다.
      */
     internal fun newWorker(guestPath: String, flags: OpenFlags = OpenFlags.DEFAULT): SqliteWorker =
-        if (singleThreaded) SqliteWorker.direct(this, guestPath, flags)
+        if (directMain) mainLock.withLock { SqliteWorker.direct(this, guestPath, flags) }
         else spawnLock.withLock { SqliteWorker.spawn(this, guestPath, flags) }
 
     /** 워커 커넥션에 양보 전용 progress handler 를 건다 (켜져 있을 때만). 사용자 handler 해제 때도 이걸로 되돌린다. */
