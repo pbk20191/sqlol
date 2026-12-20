@@ -15,7 +15,7 @@ class SqliteBuildFeaturesTest {
     fun `라이브러리 버전과 컴파일된 확장 기능 - JSON, math, FTS5, RTree, Geopoly, memsys5`() {
         SqliteDataSource(Files.createTempDirectory("features"), "f.db").use { ds ->
             ds.getConnection().use { con ->
-                assertEquals("3.53.1", con.queryText("SELECT sqlite_version()"))
+                assertEquals("3.55.0", con.queryText("SELECT sqlite_version()"))
                 assertEquals(42L, con.queryLong("SELECT json_extract('{\"a\":42}','$.a')"))
                 assertEquals(1024L, con.queryLong("SELECT CAST(pow(2,10) AS INTEGER)"))
 
