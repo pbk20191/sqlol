@@ -68,11 +68,11 @@ class FixedHeapTest {
     @Test
     fun `선형 메모리 - 커넥션 24개 기본 cache_size 동시 스캔·정렬, 고정 풀은 시작 뒤로 커지지 않는다`() {
         // 공유 메모리가 커지는 것을 대조군으로 재는 테스트 — 커넥션별 모드(§27)는 커넥션을 닫을 때 메모리째 사라져 해당 없음
-        org.junit.jupiter.api.Assumptions.assumeTrue(MemoryMode.default() == MemoryMode.SHARED)
+        // 공유 linear memory 의 성장을 재는 SHARED 전용 테스트 (기본값은 §44 부터 PER_CONNECTION)
         val rows = 8_000; val conns = 24
         val heapTmp = TempStore.JVM_HEAP
-        val d = run(SqliteOptions(tempStore = heapTmp, yieldEveryOps = 1000), rows, conns)
-        val f = run(SqliteOptions(tempStore = heapTmp, fixedHeapMiB = 8, yieldEveryOps = 1000), rows, conns)
+        val d = run(SqliteOptions(memoryMode = MemoryMode.SHARED, tempStore = heapTmp, yieldEveryOps = 1000), rows, conns)
+        val f = run(SqliteOptions(memoryMode = MemoryMode.SHARED, tempStore = heapTmp, fixedHeapMiB = 8, yieldEveryOps = 1000), rows, conns)
         println("linear memory (MiB, 시작→적재 후→부하 후): dlmalloc ${d.start / mib}→${d.beforeLoad / mib}→${d.after / mib} (${d.note}) | " +
             "memsys5 8MiB ${f.start / mib}→${f.beforeLoad / mib}→${f.after / mib} (${f.note})")
         assertTrue(d.after - d.start >= 16 * mib, "대조군이 커지지 않음 — 데이터/커넥션이 작다")

@@ -2001,3 +2001,25 @@ JDBC 는 core 의 `internal` 을 못 본다 (Kotlin internal = 모듈 단위). �
 - `MemoryMode.PER_CONNECTION_NO_THREADS`(§36 이후 폐기 표시) 제거.
 - 기본값(memoryMode, linear memory)은 §44 벤치로 정한다.
 - 검증: 기본 sqlite 212, `-Dsqlol.locking=NATIVE` sqlite 212 / jdbc 473, 실패 0.
+
+## §44. 기본값 — PER_CONNECTION + HEAP (2026-12-20)
+
+통합 ⑤. `MemoryModeBenchTest` 3회 중앙값 (Windows 11, 4코어, `-Dsqlol.bench=true`):
+
+| JDK 25, JVM 락 | 열기 / 커넥션 20개 힙 | 점 조회 | 정렬 20만 | 4w+4r tx/s / q/s | 1w+8r tx/s / q/s |
+|---|---|---|---|---|---|
+| SHARED + DIRECT_BUFFER (옛 기본) | 2.3ms / +5MiB | 12.3µs | 1311ms | 5,202 / 142k | 7,255 / 122k |
+| SHARED + HEAP | 2.0ms / +5MiB | 13.8µs | 1417ms | 6,631 / 118k | 7,604 / 92k |
+| PER_CONNECTION + HEAP | 3.8ms / +87MiB | 14.3µs | 1490ms | 14,625 / 205k | 17,954 / 212k |
+
+JDK 21 (HEAP = `byte[]` ArrayPage) 도 같은 순서: PER_CONNECTION 4w+4r 9,824 / 159k, SHARED+DIRECT 5,608 / 90k, SHARED+HEAP 7,977 / 116k.
+NATIVE 락은 세 셀 모두 쓰기 4.3~5.9k tx/s·읽기 76~108k q/s — 프로세스 간 락이 병목이라 모드 차이가 사라진다. 회차 편차 ±30%.
+
+- 기본 `MemoryMode` = **PER_CONNECTION** (동시 쓰기 2.5~2.8배·읽기 1.4~1.7배). 대가 = 열린 커넥션당 힙 ~4.4MiB (닫으면 회수), 열기 +1.5ms.
+  커넥션을 수십 개 이상 열어 두면 SHARED.
+- 기본 `LinearMemory` = 모든 모드 **HEAP** (메모리가 힙 한도·GC 에 보인다). JDK 22+ SHARED 는 DIRECT_BUFFER 가 읽기 최대 ~20% 빠르므로 선택지로 남김.
+- SHARED 의 경합은 메모리 배치가 아니라 한 SQLite 인스턴스의 전역 상태(malloc·pcache1·정적 뮤텍스) — multi-memory 로 풀리지 않는다.
+  게다가 clang 의 `__attribute__((address_space(N)))` 는 LLVM 22 wasm 백엔드에서 **조용히 memory 0 으로** 낮춰진다 (memarg 에 메모리 번호 없음, 확인함).
+  공유가 필요한 wal-index 는 §41 의 페이지 교체가 C 수정 없이 같은 효과를 낸다.
+- SHARED 전용 메모리 성장 테스트 3개(FixedHeap·HeapTempStore·JvmPageCache)는 기본값에 기대지 않고 SHARED 를 명시.
+- 검증: 기본 sqlite 199 / JDK 21 199 / jdbc 473, `-Dsqlol.memoryMode=SHARED` sqlite 199 / jdbc 473.

@@ -48,14 +48,14 @@ class HeapTempStoreTest {
     @Test
     fun `큰 정렬 스필 - JVM 힙 임시 저장소는 선형 메모리를 키우지 않는다`() {
         // 공유 메모리가 커지는 것을 대조군으로 재는 테스트 — 커넥션별 모드(§27)는 커넥션을 닫을 때 메모리째 사라져 해당 없음
-        org.junit.jupiter.api.Assumptions.assumeTrue(MemoryMode.default() == MemoryMode.SHARED)
+        // 공유 linear memory 의 성장을 재는 SHARED 전용 테스트 (기본값은 §44 부터 PER_CONNECTION)
         val mib = 1024L * 1024
-        val (memBefore, memAfter) = SqliteDataSource(Files.createTempDirectory("tsmem"), "a.db").use { ds ->
+        val (memBefore, memAfter) = SqliteDataSource(Files.createTempDirectory("tsmem"), "a.db", SqliteOptions(memoryMode = MemoryMode.SHARED)).use { ds ->
             runBigSort(ds, "PRAGMA temp_store=MEMORY")
         }
         val (heapBefore, heapAfter) = SqliteDataSource(
             Files.createTempDirectory("tsheap"), "b.db",
-            SqliteOptions(tempStore = TempStore.JVM_HEAP, cacheSizeKiB = 1024),
+            SqliteOptions(memoryMode = MemoryMode.SHARED, tempStore = TempStore.JVM_HEAP, cacheSizeKiB = 1024),
         ).use { ds ->
             ds.getConnection().use { assertEquals(0L, it.queryLong("PRAGMA temp_store")) } // 기본 = 파일 → /tmp = 힙
             runBigSort(ds, null)

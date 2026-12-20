@@ -3,9 +3,9 @@ package org.example.sqlite.core
 /** 임시 파일(sorter 스필, 임시 테이블/인덱스, VACUUM, statement 저널)을 어디에 둘지. */
 /**
  * linear memory 구현 (§25, §29, §31) — 둘 다 [PagedMemory] (64KiB [Page] 배열)라 grow 는 기존 내용을 복사하지 않고, 원자 연산은 락 없는 VarHandle.
- * - [DIRECT_BUFFER] (공유 모드 기본): [BufferPage.direct] — 힙 밖 direct ByteBuffer 페이지, 절대 인덱스 벌크.
+ * - [DIRECT_BUFFER]: [BufferPage.direct] — 힙 밖 direct ByteBuffer 페이지, 절대 인덱스 벌크. JDK 22+ 의 SHARED 모드에서 읽기가 HEAP 보다 최대 ~20% 빠르다 (§44).
  *   `-XX:MaxDirectMemorySize`(기본 = 최대 힙) 안에 들어야 하고, 런타임을 닫은 뒤 GC 가 돌아야 반환된다.
- * - [HEAP] (커넥션별 모드 기본): [SegmentPage.heap] — JVM 힙 `long[]` 페이지를 MemorySegment 로 (8바이트 정렬이라 힙에서도 원자 연산 가능).
+ * - [HEAP] (**기본**, §44): JVM 힙 페이지 — Java 22+ = `long[]` MemorySegment (SegmentPage), Java 21 = `byte[]` VarHandle (ArrayPage) (§39).
  *   런타임을 닫으면 GC 가 바로 가져가고, 메모리 압박이 힙에 보인다.
  * 쓰지 않는 것: endive `ByteArrayMemory`(JDK 22+ 원자 연산 = 주소별 모니터, 2.6~2.9배 느림), endive `ByteBufferMemory`
  * (벌크가 공유 position → 병렬 오염), §26 줄무늬 락 `HeapMemory`(공유 모드 경합, §29 에서 제거).
@@ -18,7 +18,10 @@ enum class LinearMemory { DIRECT_BUFFER, HEAP }
  * - [PER_CONNECTION]: 커넥션마다 런타임(메모리) 하나. 락·wal-index 원본·페이지 캐시만 JVM 쪽에서 나눈다.
  *   커넥션을 닫으면 그 메모리가 통째로 사라진다.
  *   커넥션은 그 런타임의 main 인스턴스에서 직접 돈다 (child 없음, §36).
- * 기본값은 시스템 속성 `sqlol.memoryMode` (테스트 전체를 한 모드로 돌릴 때), 없으면 [SHARED].
+ * 기본값은 시스템 속성 `sqlol.memoryMode` (테스트 전체를 한 모드로 돌릴 때), 없으면 [PER_CONNECTION] (§44).
+ *
+ * 고르는 법 (§44 벤치, JVM 락): [PER_CONNECTION] 은 동시 쓰기 2.5~2.8배·읽기 1.4~1.7배 — 대신 **열린 커넥션마다 JVM 힙 ~4.4MiB**
+ * (닫으면 회수)와 열기 +1.5ms. 커넥션을 수십 개 이상 열어 두는 풀이면 [SHARED] (커넥션 20개 = 힙 +5MiB) 가 낫다.
  */
 enum class MemoryMode {
     SHARED, PER_CONNECTION;
@@ -27,11 +30,11 @@ enum class MemoryMode {
 
     companion object {
         @JvmStatic
-        fun default(): MemoryMode = System.getProperty("sqlol.memoryMode")?.let { valueOf(it) } ?: SHARED
+        fun default(): MemoryMode = System.getProperty("sqlol.memoryMode")?.let { valueOf(it) } ?: PER_CONNECTION
     }
 
-    /** 모드별 기본 linear memory (§26): 공유 = 여러 스레드가 한 메모리 → DIRECT_BUFFER, 커넥션별 = 힙 → HEAP. */
-    fun defaultLinearMemory(): LinearMemory = if (this == SHARED) LinearMemory.DIRECT_BUFFER else LinearMemory.HEAP
+    /** 기본 linear memory — 모든 모드 HEAP (§44: 메모리가 힙 한도·GC 에 보인다. SHARED 는 [LinearMemory.DIRECT_BUFFER] 로 바꿀 수 있다). */
+    fun defaultLinearMemory(): LinearMemory = LinearMemory.HEAP
 }
 
 /**
