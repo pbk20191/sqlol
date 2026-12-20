@@ -2324,3 +2324,76 @@ writer 스택 표본 (3ms, 표본 추출 자체가 처리량을 깎으므로 비
 - 기본값은 그대로 PER_CONNECTION: 성능 근거는 약해졌지만 커넥션 격리(한 커넥션의 메모리 압박·실패가 남에게 안 번짐)와
   고정 힙 크기 규칙이 단순하다는 점(§17)이 남는다. SHARED 의 이점은 커넥션 20개에 힙 +6MiB (PER_CONNECTION +88MiB).
 - 고정 힙 `FixedHeapTest` 24 커넥션은 풀 16MiB 로 (§17 풀 크기 규칙). 전체: sqlite 221·jdbc 484·Spring 3, JDK 21, NATIVE 락 모두 실패 0.
+
+## §54. (실험) 커넥션별 잠금 페이지 캐시 + 고정 힙 캐시 간 회수 (2026-12-21, Duet `duet/pcache2-exp`)
+
+§52 뒤 남은 문제: SHARED 고정 힙에서 24 커넥션이 8MiB 풀에 들어가지 못한다 (정렬이 NOMEM). §53/§17 의 답은 풀을 16MiB 로 키우는
+규칙(1번). 이 절은 3번 — 풀을 그대로 두고 **놀고 있는 다른 커넥션의 캐시 페이지를 풀어 주는 경로**를 되살리되, §52 의
+쓰기 굶음(통합 캐시 LRU 뮤텍스 하나)은 다시 만들지 않는 것 — 을 시험한 기록이다. 채택 여부는 1번과 비교해 정한다.
+
+### 원인부터 (같은 빌드, `-Dsqlol.pcache=builtin` 으로 SQLite 기본 pcache1 과 A/B)
+`FixedHeapProbeTest` (FixedHeapTest 와 같은 부하: 8000행×4000B, 24 커넥션이 전체 스캔 + ORDER BY 를 2회씩, 96 문장):
+
+| 풀 · cache_size | pcache1 (성공/96) | 이 절의 캐시 |
+|---|---|---|
+| 8MiB · 기본(2MiB) | 82, 88, 90, 91 | **96, 96** |
+| 12MiB · 기본 | 90, 96 | 96, 96 |
+| 16MiB · 기본 | 96, 96 | 96, 96 |
+| 8MiB · 256KiB | 75, 90, 92, 96 | 96, 96 |
+| 8MiB · **64KiB** | **96, 96, 96** | 96, 96 |
+| PER_CONNECTION 8MiB | 96 | 96 |
+
+- 캐시를 64KiB × 24 = 1.5MiB 로 줄이면 pcache1 도 매번 통과한다 → NOMEM 의 원인은 정렬 버퍼가 아니라 **커넥션들이 쥔 페이지 캐시**.
+  256KiB × 24 = 6MiB 는 soft limit(6MiB)과 같아 경계에 걸린다 (4차의 256KiB 실험이 캐시를 사실상 줄이지 못했다는 지적이 맞다).
+- 실패 수가 회차마다 다르다 (스케줄링에 따라 정렬이 몰리는 정도가 달라서). 비교는 여러 회차로.
+
+### 설계 — `wasm-lib/jvm_pcache.c` (`SQLITE_CONFIG_PCACHE2`, sqlite3_unit.c 가 아말감 뒤에 include)
+- 캐시는 pager 마다 하나, 자기 해시 + LRU (pcache1 의 분리 캐시와 같은 모양). 페이지 버퍼는 `sqlite3Malloc` 으로 **선형 메모리**에
+  잡고 캐시에 있는 동안 움직이지 않는다 — §16 의 "재-fetch 시 같은 주소" 불변식을 건드리지 않는다. 재활용·회수 대상은
+  pcache.c 가 `xUnpin` 으로 넘긴(= nRef 0, clean) 페이지뿐이고, pcache.c 는 그 페이지를 기억하지 않고 다음에 `xFetch` 로 묻는다
+  (pcache1 통합 캐시가 다른 커넥션 페이지를 재활용하던 것과 같은 계약).
+- `createFlag` 규칙은 pcache1 그대로: 1 이면 고정 페이지가 cache_size 의 90% 이상이거나 압박 중 재활용할 게 부족할 때 NULL
+  (pcache.c 가 dirty 페이지를 spill 하고 2 로 다시 묻는다), cache_size 에 닿았거나 압박(`sqlite3HeapNearlyFull`)이면 자기 LRU 재활용.
+- **평소(dlmalloc)**: 캐시에 뮤텍스가 없다 — 캐시는 그 커넥션의 db 뮤텍스 아래에서만 불린다 (pcache1 분리 캐시와 같음).
+  버린 페이지 버퍼는 캐시마다 64개까지 빈 목록에 두고 다시 쓴다 (pcache1 의 묶음 할당 대응 — 없으면 다른 커넥션의 쓰기 뒤
+  `pager_reset → xTruncate(0)` 마다 malloc/free 가 dlmalloc 전역 락을 오가서 SHARED 4w+4r 쓰기가 ~30% 떨어졌다).
+- **고정 힙(memsys5)일 때만** 캐시 간 회수:
+  - 캐시마다 FAST 뮤텍스 하나 + 등록부(캐시 목록, 뮤텍스 하나). 등록부를 막고 잡는 건 `xCreate`/`xDestroy` 뿐이고 그때 다른 락은 없다.
+  - 할당기를 감싼다 (`SQLITE_CONFIG_GETMALLOC` → 래퍼 `SQLITE_CONFIG_MALLOC`). 래퍼는 언제나 `mem0.mutex` 아래에서 불리므로
+    (MEMSTATUS=1) 그 안에서는 아무 캐시도 기다리지 않는다: `mem0.nearlyFull` 이거나 memsys5 가 NULL 을 주면 **mem0 를 놓고**
+    (`sqlite3MallocAlarm` 이 `sqlite3_release_memory` 를 부르던 방식 그대로) 등록부와 다른 캐시를 **tryLock 으로만** 잡아
+    빈 목록과 LRU 끝 페이지를 `sqlite3_free` 한 뒤 mem0 를 다시 잡고 재할당한다 (실패면 요청의 2·4·8·16배까지 풀며 4회).
+    잡히지 않는 캐시(그 커넥션이 지금 쓰는 중, 자기 캐시 포함)는 건너뛴다. 시작 캐시는 돌아가며 바꾼다.
+  - 이 경로는 **db 뮤텍스를 잡지 않는다** — 옛 `sqlite3_release_memory` 가 pcache 그룹 락 하나만 잡던 것과 같은 범위.
+    잠금 순서는 캐시 → mem0 (페이지 할당) 하나뿐이고, 반대 방향은 전부 tryLock 이라 교착이 생길 수 없다.
+- `SQLITE_ENABLE_MEMORY_MANAGEMENT` 는 되살리지 않았다: 맞춤 pcache 를 쓰면 `sqlite3_release_memory` →
+  `sqlite3PcacheReleaseMemory` 는 pcache1 의 그룹만 훑으므로 아무것도 못 푼다 (MM 이 하던 일을 위 래퍼가 대신한다).
+  MM 의 다른 효과(pcache1 을 통합 캐시로 고정)는 pcache1 을 안 쓰니 상관없다.
+- `-Dsqlol.pcache=builtin` → SQLite 기본 pcache1 (A/B 용, 실험 동안만). 진단 `JvmVfsRuntime.pcacheStat(0..3)`: 회수 페이지 수,
+  회수 호출 수, 회수 뒤 재할당 성공 수, 캐시 간 회수 켜짐. 8MiB 24 커넥션 한 번에 회수 ~700~930 페이지 / ~380~500 호출, 재할당 성공 0
+  (전부 soft limit 근처의 선제 회수로 끝나고 memsys5 가 NULL 을 주는 데까지 안 간다).
+- wasm 1,894,840 → 1,900,830 B.
+
+### 성능 (같은 빌드, pcache1 과 번갈아)
+`MemoryModeBenchTest` (JVM 락, 3회 중앙값) — 오차 범위 안:
+
+| 셀 | 4w+4r 쓰기 (이 캐시 / pcache1) | 1w+8r 쓰기 | 1w+8r 읽기 q/s | 점 조회 µs |
+|---|---|---|---|---|
+| SHARED + DIRECT_BUFFER | 6,236 / 6,097 | 2,392 / 2,172 | 100,022 / 67,781 | 13.6 / 12.8 |
+| SHARED + HEAP | 5,240 / 6,323 | 2,343 / 2,307 | 92,390 / 86,846 | 13.4 / 13.6 |
+| PER_CONNECTION + HEAP | 7,144 / 6,867 | 2,611 / 3,086 | 96,429 / 91,382 | 15.3 / 13.4 |
+
+`StarveProbeTest` 쓰기 tx/s (이 캐시 3회 / pcache1 4회 중앙값): SHARED r=0/1/4/8 = 8,451/5,627/1,989/563 vs 10,058/6,017/1,901/585,
+PER_CONNECTION r=8 = 622 vs 770, SHARED 고정 8MiB r=8 = 646 vs 668. 고정 힙 셀에서 회수 경로가 쓰기를 깎지 않는다.
+
+**주의 — §53 뒤 이 기계의 1w+8r**: 위 1w+8r 쓰기 ~2.3k 는 두 캐시 모두 같고, 4차(3ee628b) 표의 10.6k 와 다르다. 같은 시간에
+3ee628b 와 9624050(+이 캐시)을 번갈아 재면 SHARED 1w+8r 쓰기 6.1~8.5k → 1.9~2.1k, 읽기 40~43k → 85~86k q/s
+(PER_CONNECTION 5.7k → 2.5k, 읽기 52k → 90k). 페이지 캐시와 무관하게 §53(JvmPageCache 적중 읽기 무잠금) 뒤 읽기가 빨라진 만큼
+쓰기가 줄었다 — writer 표본의 65% 가 `JvmVfsLocks.shmLock` 대기 (WAL 읽기 락 쪽). Windows 표(§53)와 방향이 다르니 그쪽에서 판단.
+
+### 검증
+- `FixedHeapTest` 는 이 브랜치에서 풀 **8MiB** 로 되돌렸다 — 세 세트·JDK 21 모두 통과 (24 커넥션, 선형 메모리 그대로).
+- 세 세트 + JDK 21: sqlite 221·jdbc 484·Spring 3. 실패는 jdbc 의 root 전용 1개와, `FixedHeapTest` 일관성 테스트의 5분 시간 초과
+  — 후자는 **손대지 않은 9624050 에서도 Linux(CPU 4)에서 나고** 3ee628b 에서는 3.8초에 통과한다 (§53 뒤). 가상 스레드 캐리어를
+  24개로 주면(`-Djdk.virtualThreadScheduler.parallelism=24`) 이 브랜치에서도 기본·SHARED 모두 1~6초에 통과. 자세한 건 결과 문서 5차.
+- wasm 은 서로 다른 두 경로에서 같은 바이트 (`1f5459362b0937e9d43ee23ad1bc2efb`).

@@ -36,7 +36,7 @@ class FixedHeapProbeTest {
                 }
             } finally { pool.shutdownNow(); cs.forEach { it.close() } }
             val ms = (System.nanoTime() - t0) / 1_000_000
-            "[fhp $mode pool=${poolMiB}MiB conns=$conns cache=${cacheKiB ?: "기본"}KiB] 성공 $ok 실패 $nomem ${ms}ms C힙최고 ${ds.cHeapHighwaterBytes() / mib}MiB 선형 +${(ds.linearMemoryBytes() - start) / mib}MiB ${first ?: ""}"
+            "[fhp $mode pool=${poolMiB}MiB conns=$conns cache=${cacheKiB ?: "기본"}KiB] 성공 $ok 실패 $nomem ${ms}ms C힙최고 ${ds.cHeapHighwaterBytes() / mib}MiB 선형 +${(ds.linearMemoryBytes() - start) / mib}MiB pc=${ds.runtimes().map { r -> (0..3).map { r.pcacheStat(it) } }} ${first ?: ""}"
         }
     }
 
@@ -44,9 +44,9 @@ class FixedHeapProbeTest {
     fun probe() {
         assumeTrue(System.getProperty("sqlol.bench") == "true")
         val lines = ArrayList<String>()
-        for (pool in listOf(8, 12, 16, 32)) lines += one(MemoryMode.SHARED, pool, 24, null)
-        for (c in listOf(8, 12)) lines += one(MemoryMode.SHARED, 8, c, null)
-        lines += one(MemoryMode.SHARED, 8, 24, 256)
+        val pools = (System.getProperty("sqlol.fhpPools") ?: "8,12,16").split(",").map { it.toInt() }
+        for (pool in pools) lines += one(MemoryMode.SHARED, pool, 24, null)
+        for (kib in listOf(256, 64)) lines += one(MemoryMode.SHARED, 8, 24, kib)
         lines += one(MemoryMode.PER_CONNECTION, 8, 24, null)
         lines.forEach(::println)
     }

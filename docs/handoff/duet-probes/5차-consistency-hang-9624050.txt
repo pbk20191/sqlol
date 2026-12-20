@@ -1,0 +1,138 @@
+# 5차: FixedHeapTest '일관성 - 작은 고정 풀…' 시간 초과 — 9624050 원본, Linux, JDK 25, 시작 100초 뒤 가상 스레드 덤프 (sqlol 관련 스레드만, wasm 함수 이름 주석)
+
+#3 "Test worker" TIMED_WAITING 2026-12-20T22:59:31.790734017Z
+    at org.example.sqlite.core.FixedHeapTest.일관성 - 작은 고정 풀에서 동시 쓰기와 읽기, 체크포인트 반복(FixedHeapTest.kt:142)
+
+#33 "" virtual TIMED_WAITING 2026-12-20T22:59:31.814164881Z
+    at org.example.sqlite.core.JvmVfsRuntime.buildImports$lambda$26$2(JvmVfsRuntime.kt:595)
+    at com.example.wasm.JvmVfsModuleMachineShaded.callHostFunction(Shaded.java:87)
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_67(Unknown Source)   // ?
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_2761(Unknown Source)   // __wasi_poll_oneoff
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_2714(Unknown Source)   // clock_nanosleep
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_2715(Unknown Source)   // nanosleep
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_181(Unknown Source)   // unixSleep
+    at com.example.wasm.JvmVfsModuleMachineIndirect_2_0.apply(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachine.call_indirect_2(wasm)
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_524(Unknown Source)   // sqliteDefaultBusyCallback
+    at com.example.wasm.JvmVfsModuleMachineIndirect_2_512.apply(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachine.call_indirect_2(wasm)
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_838(Unknown Source)   // btreeInvokeBusyHandler
+    at com.example.wasm.JvmVfsModuleMachineIndirect_1_512.apply(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachine.call_indirect_1(wasm)
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_549(Unknown Source)   // sqlite3WalCheckpoint
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_201(Unknown Source)   // sqlite3VdbeExec
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_191(Unknown Source)   // sqlite3_step
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.call_191(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachineDispatch_0.call_dispatch_0(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachineMachineCall.call(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachine.call(wasm)
+    at com.example.wasm.JvmVfsModule_ModuleExports.sqlite3Step(JvmVfsModule_ModuleExports.java:1370)
+    at org.example.sqlite.core.SqliteWorker$Session.stepCapture(SqliteWorker.kt:328)
+    at org.example.sqlite.core.SqliteWorker$Session.query(SqliteWorker.kt:319)
+    at org.example.sqlite.core.SqliteWorker$Session.run(SqliteWorker.kt:375)
+    at org.example.sqlite.core.SqliteWorker.run$lambda$1(SqliteWorker.kt:77)
+    at org.example.sqlite.core.SqliteWorker.run(SqliteWorker.kt:72)
+    at org.example.sqlite.core.SqliteWorker.run(SqliteWorker.kt:77)
+
+#36 "" virtual RUNNABLE 2026-12-20T22:59:31.814874044Z
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_201(Unknown Source)   // sqlite3VdbeExec
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_191(Unknown Source)   // sqlite3_step
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.call_191(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachineDispatch_0.call_dispatch_0(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachineMachineCall.call(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachine.call(wasm)
+    at com.example.wasm.JvmVfsModule_ModuleExports.sqlite3Step(JvmVfsModule_ModuleExports.java:1370)
+    at org.example.sqlite.core.SqliteWorker$Session.stepCapture(SqliteWorker.kt:328)
+    at org.example.sqlite.core.SqliteWorker$Session.query(SqliteWorker.kt:319)
+    at org.example.sqlite.core.SqliteWorker$Session.run(SqliteWorker.kt:375)
+    at org.example.sqlite.core.SqliteWorker.run$lambda$1(SqliteWorker.kt:77)
+    at org.example.sqlite.core.SqliteWorker.run(SqliteWorker.kt:72)
+    at org.example.sqlite.core.SqliteWorker.run(SqliteWorker.kt:77)
+    at org.example.sqlite.core.SqliteConnection.submit(SqliteDataSource.kt:477)
+    at org.example.sqlite.core.SqliteConnection.queryLong(SqliteDataSource.kt:367)
+    at org.example.sqlite.core.FixedHeapTest.일관성___작은_고정_풀에서_동시_쓰기와_읽기__체크포인트_반복$lambda$0$2$0(FixedHeapTest.kt:135)
+
+#37 "" virtual RUNNABLE 2026-12-20T22:59:31.815364700Z
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_201(Unknown Source)   // sqlite3VdbeExec
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_191(Unknown Source)   // sqlite3_step
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.call_191(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachineDispatch_0.call_dispatch_0(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachineMachineCall.call(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachine.call(wasm)
+    at com.example.wasm.JvmVfsModule_ModuleExports.sqlite3Step(JvmVfsModule_ModuleExports.java:1370)
+    at org.example.sqlite.core.SqliteWorker$Session.stepCapture(SqliteWorker.kt:328)
+    at org.example.sqlite.core.SqliteWorker$Session.query(SqliteWorker.kt:319)
+    at org.example.sqlite.core.SqliteWorker$Session.run(SqliteWorker.kt:375)
+    at org.example.sqlite.core.SqliteWorker.run$lambda$1(SqliteWorker.kt:77)
+    at org.example.sqlite.core.SqliteWorker.run(SqliteWorker.kt:72)
+    at org.example.sqlite.core.SqliteWorker.run(SqliteWorker.kt:77)
+    at org.example.sqlite.core.SqliteConnection.submit(SqliteDataSource.kt:477)
+    at org.example.sqlite.core.SqliteConnection.queryLong(SqliteDataSource.kt:367)
+    at org.example.sqlite.core.FixedHeapTest.일관성___작은_고정_풀에서_동시_쓰기와_읽기__체크포인트_반복$lambda$0$2$0(FixedHeapTest.kt:135)
+
+#39 "" virtual RUNNABLE 2026-12-20T22:59:31.822116797Z
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_201(Unknown Source)   // sqlite3VdbeExec
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_191(Unknown Source)   // sqlite3_step
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.call_191(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachineDispatch_0.call_dispatch_0(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachineMachineCall.call(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachine.call(wasm)
+    at com.example.wasm.JvmVfsModule_ModuleExports.sqlite3Step(JvmVfsModule_ModuleExports.java:1370)
+    at org.example.sqlite.core.SqliteWorker$Session.stepCapture(SqliteWorker.kt:328)
+    at org.example.sqlite.core.SqliteWorker$Session.query(SqliteWorker.kt:319)
+    at org.example.sqlite.core.SqliteWorker$Session.run(SqliteWorker.kt:375)
+    at org.example.sqlite.core.SqliteWorker.run$lambda$1(SqliteWorker.kt:77)
+    at org.example.sqlite.core.SqliteWorker.run(SqliteWorker.kt:72)
+    at org.example.sqlite.core.SqliteWorker.run(SqliteWorker.kt:77)
+    at org.example.sqlite.core.SqliteConnection.submit(SqliteDataSource.kt:477)
+    at org.example.sqlite.core.SqliteConnection.queryLong(SqliteDataSource.kt:367)
+    at org.example.sqlite.core.FixedHeapTest.일관성___작은_고정_풀에서_동시_쓰기와_읽기__체크포인트_반복$lambda$0$2$0(FixedHeapTest.kt:135)
+
+#40 "" virtual RUNNABLE 2026-12-20T22:59:31.825698154Z
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_201(Unknown Source)   // sqlite3VdbeExec
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_191(Unknown Source)   // sqlite3_step
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.call_191(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachineDispatch_0.call_dispatch_0(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachineMachineCall.call(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachine.call(wasm)
+    at com.example.wasm.JvmVfsModule_ModuleExports.sqlite3Step(JvmVfsModule_ModuleExports.java:1370)
+    at org.example.sqlite.core.SqliteWorker$Session.stepCapture(SqliteWorker.kt:328)
+    at org.example.sqlite.core.SqliteWorker$Session.query(SqliteWorker.kt:319)
+    at org.example.sqlite.core.SqliteWorker$Session.run(SqliteWorker.kt:375)
+    at org.example.sqlite.core.SqliteWorker.run$lambda$1(SqliteWorker.kt:77)
+    at org.example.sqlite.core.SqliteWorker.run(SqliteWorker.kt:72)
+    at org.example.sqlite.core.SqliteWorker.run(SqliteWorker.kt:77)
+    at org.example.sqlite.core.SqliteConnection.submit(SqliteDataSource.kt:477)
+    at org.example.sqlite.core.SqliteConnection.queryLong(SqliteDataSource.kt:367)
+    at org.example.sqlite.core.FixedHeapTest.일관성___작은_고정_풀에서_동시_쓰기와_읽기__체크포인트_반복$lambda$0$2$0(FixedHeapTest.kt:135)
+
+#31 "" virtual TIMED_WAITING 2026-12-20T22:59:31.825842462Z
+    at org.example.sqlite.core.JvmVfsRuntime.buildImports$lambda$26$2(JvmVfsRuntime.kt:595)
+    at com.example.wasm.JvmVfsModuleMachineShaded.callHostFunction(Shaded.java:87)
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_67(Unknown Source)   // ?
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_2761(Unknown Source)   // __wasi_poll_oneoff
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_2714(Unknown Source)   // clock_nanosleep
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_2715(Unknown Source)   // nanosleep
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_181(Unknown Source)   // unixSleep
+    at com.example.wasm.JvmVfsModuleMachineIndirect_2_0.apply(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachine.call_indirect_2(wasm)
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_524(Unknown Source)   // sqliteDefaultBusyCallback
+    at com.example.wasm.JvmVfsModuleMachineIndirect_2_512.apply(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachine.call_indirect_2(wasm)
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_231(Unknown Source)   // btreeBeginTrans
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_246(Unknown Source)   // sqlite3BtreeBeginTrans
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_201(Unknown Source)   // sqlite3VdbeExec
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.func_191(Unknown Source)   // sqlite3_step
+    at com.example.wasm.JvmVfsModuleMachineFuncGroup_0.call_191(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachineDispatch_0.call_dispatch_0(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachineMachineCall.call(Unknown Source)
+    at com.example.wasm.JvmVfsModuleMachine.call(wasm)
+    at com.example.wasm.JvmVfsModule_ModuleExports.sqlite3Step(JvmVfsModule_ModuleExports.java:1370)
+    at org.example.sqlite.core.SqliteWorker$Session.stepCapture(SqliteWorker.kt:328)
+    at org.example.sqlite.core.SqliteWorker$Session.query(SqliteWorker.kt:319)
+    at org.example.sqlite.core.SqliteWorker$Session.run(SqliteWorker.kt:375)
+    at org.example.sqlite.core.SqliteWorker.run$lambda$1(SqliteWorker.kt:77)
+    at org.example.sqlite.core.SqliteWorker.run(SqliteWorker.kt:72)
+    at org.example.sqlite.core.SqliteWorker.run(SqliteWorker.kt:77)
+    at org.example.sqlite.core.SqliteConnection.submit(SqliteDataSource.kt:477)
+    at org.example.sqlite.core.SqliteConnection.execute(SqliteDataSource.kt:361)

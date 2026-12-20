@@ -293,3 +293,94 @@ C 와 같은 수, 멈춤 없음 (감시 덤프 0).
 - 회차 편차가 크다 (같은 셀 r=0 이 3차 6,398 / 4차 옛 9,589). 비교는 같은 줄의 옛·새 쌍으로.
 
 프로브 원문: `docs/handoff/duet-probes/StarveProbeTest.kt.txt` (4차판: 고정 힙 셀·오류 집계 추가), `FixedHeapProbeTest.kt.txt` (풀 크기 경계).
+
+# 5차 (2026-12-21) — 3번 실험: 커넥션별 잠금 페이지 캐시 + 고정 힙 캐시 간 회수
+
+기준: `duet/linux-verify` 9624050 (Windows 의 §53·§17 풀 크기 규칙 포함). 브랜치 `duet/pcache2-exp` (실험 — 1번과 비교해 채택 여부 결정).
+설계·표는 BUILD §54. 여기는 검증 기록. 모든 측정은 Linux 컨테이너 (CPU 4, JDK 25, JVM 락).
+
+## I1. 판단 순서
+1. **실현 가능성**: 가능. 페이지 버퍼는 선형 메모리에 고정(§16 불변식 유지), 다른 캐시에서 푸는 건 pcache.c 가 이미 놓은(clean, nRef 0) 페이지뿐.
+2. **MM 복원**: 하지 않았다. 맞춤 pcache 에선 `sqlite3_release_memory` 가 pcache1 그룹만 훑어 아무것도 못 푼다. 같은 일을 할당기 래퍼가 한다.
+3. **설계 제약 (Windows 메모)**: 다른 캐시를 비우는 경로는 db 락을 잡지 않는다. 할당기 래퍼는 `mem0.mutex` 를 놓은 뒤에만 회수하고,
+   등록부와 다른 캐시는 tryLock 만 쓴다 (기다리는 곳 없음).
+
+## I2. 확인 1 — 24 커넥션 · 풀 8MiB
+`FixedHeapProbeTest` (FixedHeapTest 부하, 96 문장), 같은 wasm 에서 `-Dsqlol.pcache=builtin` 으로 pcache1 과 A/B:
+
+| 셀 | pcache1 | 맞춤 캐시 |
+|---|---|---|
+| SHARED 8MiB 기본 cache_size | 82~91 성공 (4회) | **96/0** (2회) |
+| SHARED 8MiB cache 256KiB | 75~96 (4회) | 96/0 |
+| SHARED 8MiB cache **64KiB** | **96/0 (3회)** | 96/0 |
+| SHARED 12 / 16MiB | 90~96 / 96 | 96 / 96 |
+| PER_CONNECTION 8MiB | 96 | 96 |
+
+- **64KiB 재측정 (Windows 요청)**: pcache1 도 3회 모두 통과 → NOMEM 원인은 정렬 버퍼가 아니라 **커넥션들이 쥔 페이지 캐시**.
+  그러니 3번(캐시 비우기)으로 이 실패는 다 풀린다. 256KiB × 24 = 6MiB 는 soft limit 과 같아 경계에 걸린다.
+- 맞춤 캐시의 회수 통계 (8MiB 한 회): 다른 캐시에서 ~700~930 페이지, ~380~500 회, memsys5 가 NULL 을 준 뒤 재시도로 살린 할당 0
+  (전부 soft limit 근처의 선제 회수에서 끝).
+- `FixedHeapTest` (이 브랜치에서 8MiB 로 되돌림): 세 세트·JDK 21 모두 "선형 메모리 - 커넥션 24개…" 통과.
+
+## I3. 확인 2 — 성능 (같은 wasm, pcache1 과 번갈아)
+`MemoryModeBenchTest` 3회 중앙값 (맞춤 / pcache1):
+
+| 셀 | 4w+4r 쓰기 | 4w+4r 읽기 | 1w+8r 쓰기 | 1w+8r 읽기 | 점 조회 µs |
+|---|---|---|---|---|---|
+| SHARED + DIRECT_BUFFER | 6,236 / 6,097 | 95,396 / 100,202 | 2,392 / 2,172 | 100,022 / 67,781 | 13.6 / 12.8 |
+| SHARED + HEAP | 5,240 / 6,323 | 94,267 / 108,400 | 2,343 / 2,307 | 92,390 / 86,846 | 13.4 / 13.6 |
+| PER_CONNECTION + HEAP | 7,144 / 6,867 | 99,577 / 82,024 | 2,611 / 3,086 | 96,429 / 91,382 | 15.3 / 13.4 |
+
+- 첫 판(빈 버퍼 목록 없음)은 SHARED 4w+4r 쓰기가 ~30% 낮았다 (4,967/5,418 vs 7,884/7,666). 버린 페이지 버퍼를 캐시마다 다시 쓰게 한
+  뒤로는 회차 편차(같은 셀 4.8~8.0k) 안.
+- **"지금 수준" 비교**: SHARED 1w+8r 쓰기는 두 캐시 모두 ~2.3k 로 같다. 4차 표(3ee628b)의 10.6k 와 다른 건 캐시 때문이 아니다 —
+  같은 시간에 3ee628b 와 이 브랜치를 번갈아 2회씩 재면:
+
+| 셀 | 3ee628b 1w+8r 쓰기 / 읽기 | 이 브랜치 (9624050 기반) |
+|---|---|---|
+| SHARED + DIRECT_BUFFER | 8,452 / 40,127 | 2,128 / 85,274 |
+| SHARED + HEAP | 6,068 / 43,231 | 1,952 / 86,398 |
+| PER_CONNECTION + HEAP | 5,696 / 51,736 | 2,545 / 89,692 |
+
+  §53(JvmPageCache 적중 읽기 무잠금) 뒤 이 기계에서 읽기는 두 배, 쓰기는 1/3~1/4. writer 표본의 ~65% 가 `JvmVfsLocks.shmLock`.
+
+`StarveProbeTest` 쓰기 tx/s 중앙값 (맞춤 3회 / pcache1 4회):
+
+| 설정 | 맞춤 | pcache1 |
+|---|---|---|
+| SHARED r=0 / 1 / 4 / 8 | 8,451 / 5,627 / 1,989 / 563 | 10,058 / 6,017 / 1,901 / 585 |
+| PER_CONNECTION r=0 / 1 / 4 / 8 | 7,804 / 6,765 / 2,434 / 622 | 7,844 / 7,264 / 2,759 / 770 |
+| SHARED 고정 8MiB r=0 / 8 | 7,698 / 646 | 8,832 / 668 |
+| PER_CONNECTION 고정 8MiB r=0 / 8 | 8,766 / 895 | 8,152 / 908 |
+
+- 회차 편차가 크다 (같은 셀 SHARED r=0 이 7.1~10.6k). 첫 판은 SHARED 고정 8MiB r=8 에서 1,599·1,766 이 나왔지만 최종판에선 재현되지 않았다.
+- 고정 힙 셀에서 회수 경로가 쓰기를 깎지 않는다. 쓰기 대기는 두 캐시 모두 shm 락 (pcache 대기는 표본에 없음).
+
+## I4. 확인 3 — 세 세트 + JDK 21
+
+| 세트 | sqlite (JDK 25) | sqlite (JDK 21) | jdbc (JDK 25) | jdbc (JDK 21) | Spring |
+|---|---|---|---|---|---|
+| 기본 | 221, skip 18, 실패 1 | 221, skip 20, 실패 1 | 484, skip 23, 실패 1 (root) | 484, skip 23, 실패 1 (root) | 3 통과 |
+| NATIVE | 221, skip 18, 실패 1 | — | 484, skip 23, 실패 1 (root) | — | — |
+| SHARED | 221, skip 18, 실패 1 | — | 484, skip 23, 실패 1 (root) | — | — |
+
+sqlite 의 실패 1 은 모두 `FixedHeapTest` "일관성 - 작은 고정 풀에서 동시 쓰기와 읽기, 체크포인트 반복" 의 5분 시간 초과 — 아래 I5.
+캐리어 24개로 주면 이 브랜치에서도 기본 5.8초·SHARED 1.2초에 통과 (3개 테스트 모두). 멈춤 감시(15분) 덤프 0.
+
+## I5. 9624050 의 일관성 테스트 멈춤 (Linux, 3번과 무관) — Windows 에 넘길 자료
+- **재현**: 손대지 않은 9624050 에서 그 테스트 하나만 돌려도 5분 시간 초과 (기본 세트 JDK 25·21, NATIVE, SHARED, pcache1·맞춤 캐시 전부).
+  3ee628b 에서는 3.8초에 통과. 둘 사이 코드 차이는 §53 (JvmPageCache) 뿐.
+- **멈춘 모습** (시작 100초 뒤 가상 스레드 덤프 `duet-probes/5차-consistency-hang-9624050.txt`): 읽기 4개는 RUNNABLE (`sqlite3_step` 안),
+  쓰기 하나는 `wal_checkpoint(RESTART)` → `sqlite3WalCheckpoint` → `btreeInvokeBusyHandler` → `sqliteDefaultBusyCallback` 에서 sleep,
+  다른 쓰기는 `BEGIN IMMEDIATE` → `btreeBeginTrans` 에서 같은 busy sleep. 다른 표본에선 쓰기가 `JvmVfsLocks.shmLock` 파일별 락에서 대기.
+- **yield 로는 안 풀린다**: 그 테스트만 `yieldEveryOps = 1000` 으로 바꿔도 시간 초과.
+- **캐리어 수로는 풀린다**: `-Djdk.virtualThreadScheduler.parallelism=24` (Windows 기계의 스레드 수) 면 yield 없이 11초에 통과.
+- **추정 원인** (덤프와 위 두 실험에서 나온 것, 코드로 증명하지 않음): 이 기계는 CPU 4 → 캐리어 4. RESTART 체크포인트는 읽기 슬롯이
+  한꺼번에 비는 순간이 있어야 끝나는데, 캐리어가 모자라면 읽기가 트랜잭션 중간에 내려간 채(읽기 슬롯을 쥔 채) 기다린다. yield 는
+  그런 상태를 더 만들 뿐이다. §53 전에는 읽기가 페이지 캐시 락에서 짧게 막혔다 금방 트랜잭션을 끝내 틈이 났던 것으로 보인다.
+  Windows(24 스레드)에서 안 드러난 이유도 캐리어 수로 설명된다.
+- 고치지 않았다 (shm 락·§53 은 Windows 쪽). 테스트 기대를 바꿀지(예: RESTART 대신 PASSIVE, 또는 읽기 루프에 쉼), 라이브러리를 바꿀지는 그쪽 판단.
+
+## I6. 남은 것
+- 채택하면: §17 의 풀 크기 규칙과 `SqliteOptions` KDoc 의 16MiB 예시를 되돌리고, `-Dsqlol.pcache=builtin` 스위치는 빼거나 옵션으로.
+- 프로브 원문: `duet-probes/FixedHeapProbeTest.kt.txt` (5차판: 64KiB 셀, 회수 통계), `StarveProbeTest.kt.txt` (그대로).

@@ -72,9 +72,10 @@ class FixedHeapTest {
         val rows = 8_000; val conns = 24
         val heapTmp = TempStore.JVM_HEAP
         val d = run(SqliteOptions(memoryMode = MemoryMode.SHARED, tempStore = heapTmp, yieldEveryOps = 1000), rows, conns)
-        val f = run(SqliteOptions(memoryMode = MemoryMode.SHARED, tempStore = heapTmp, fixedHeapMiB = 16, yieldEveryOps = 1000), rows, conns)
+        // §54 (실험): 캐시 간 회수가 있으면 24 커넥션이 8MiB 풀에 들어간다 (§17 풀 크기 규칙의 16MiB 대신).
+        val f = run(SqliteOptions(memoryMode = MemoryMode.SHARED, tempStore = heapTmp, fixedHeapMiB = 8, yieldEveryOps = 1000), rows, conns)
         println("linear memory (MiB, 시작→적재 후→부하 후): dlmalloc ${d.start / mib}→${d.beforeLoad / mib}→${d.after / mib} (${d.note}) | " +
-            "memsys5 16MiB ${f.start / mib}→${f.beforeLoad / mib}→${f.after / mib} (${f.note})")
+            "memsys5 8MiB ${f.start / mib}→${f.beforeLoad / mib}→${f.after / mib} (${f.note})")
         assertTrue(d.after - d.start >= 16 * mib, "대조군이 커지지 않음 — 데이터/커넥션이 작다")
         assertEquals(f.start, f.after, "고정 풀인데 선형 메모리가 ${(f.after - f.start) / mib}MiB 커짐")
     }
