@@ -67,6 +67,8 @@ class JvmPageCacheTest {
 
     @Test
     fun `일관성 - 동시 쓰기와 작은 cache_size 읽기, 체크포인트 반복`() {
+        // §32 nativeLocking 이면 JVM 페이지 캐시는 꺼진다 (다른 프로세스가 쓰므로) — 적중 검사가 의미 없음
+        org.junit.jupiter.api.Assumptions.assumeFalse(java.lang.Boolean.getBoolean("sqlol.nativeLocking"))
         SqliteDataSource(Files.createTempDirectory("pccons"), "c.db",
             SqliteOptions(cacheSizeKiB = 64, jvmPageCache = true)).use { ds ->
             ds.getConnection().use { con ->

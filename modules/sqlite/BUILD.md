@@ -1666,3 +1666,60 @@ CREATE) / eponymous 전용 `xCreate=0` / `create()` 를 덮은 모듈용 `xCreat
   각각 실행 (JUnit 테스트는 JDK 25 바이트코드라 옛 JVM 에서 못 돈다). JDK 25 가 못 밟는 heap ByteBuffer·`byte[]` 원자 true 경로(11~21)와
   절대 벌크 MethodHandle 없는 `duplicate()` 경로(JDK 11: `absBulk=false`)를 덮는다: 공유 allocator 마다 병렬 벌크 경합, 좁은/넓은/경합 원자,
   페이지 끝 좁은 원자, trap·LE, 겹치는 copy, fill, 페이지 걸친 C 문자열; 원자 불가 allocator 의 공유 거부. 3개 JDK 모두 OK.
+
+## §32. 네이티브 호환 락 (opt-in) — fcntl 바이트 락 + mapped `-shm` + 호스트 파일 I/O (2026-12-20, 브랜치 `native-locking`)
+
+`SqliteOptions(nativeLocking = true)` (기본값 = 시스템 속성 `sqlol.nativeLocking`) 이면 네이티브 SQLite(unix VFS)와 **같은 파일·같은 락**으로
+다른 프로세스(네이티브 `sqlite3`, 다른 JVM)와 한 WAL DB 를 동시에 쓴다. 기본 모드는 코드 경로·동작 그대로.
+설계: `docs/superpowers/specs/2026-12-20-native-locking-design.md`, 계획: `docs/superpowers/plans/2026-12-20-native-locking.md`.
+
+**구조**
+| 부분 | 파일 | 내용 |
+|---|---|---|
+| 호스트 파일 I/O | `os_jvm.c` (`vfs.f_open/read/write/sync/size/truncate/close`, export `jvm_set_native_locking`) | 메인 DB·WAL 만 WASI 대신 JVM 채널로. 짧은 읽기 = 0 채움 + `SHORT_READ`, sector 4096, `POWERSAFE_OVERWRITE` |
+| 채널 표 + 바이트 락 | `HostFiles` (프로세스 전역) | 정규 경로당 `FileChannel` 하나 + 참조 수. 락이 남아 있으면 마지막 락을 풀 때 닫는다 — POSIX "아무 fd 나 닫으면 그 파일의 락 전부 해제" 함정 방지 |
+| 2단 락 | `JvmVfsLocks.outer` → `ProcessLocks` → `HostFiles` | 안쪽 = JVM 안 커넥션 간(그대로), 바깥 = **프로세스 수준 상태가 바뀔 때만** fcntl (os_unix.c `unixInodeInfo` 역할) |
+| wal-index | `MappedShm` | region 쌍마다 arena 의 64KiB 정렬 페이지를 `-shm` 파일 매핑 페이지로 `PagedMemory.replacePage` (DIRECT = `BufferPage`(MappedByteBuffer), HEAP = `SegmentPage`(`Arena.ofShared`)) |
+| 모드 혼용 차단 | `DbOwnerLock.acquire(shared=)` | 사이드카 `<db>.jvmlock`: 기본 모드 = exclusive, opt-in = shared → 서로 거부 (명확한 메시지). 마지막 shared 는 exclusive 로 바꿔 지운다 |
+
+**바이트** (os_unix.c 와 같음): DB `PENDING=0x40000000`, `RESERVED=+1`, `SHARED_FIRST=+2`, `SHARED_SIZE=510`; `-shm` 슬롯 i = `120+i`, `DMS=128`.
+- SHARED = PENDING shared → SHARED 범위 shared → PENDING 해제. RESERVED/PENDING = 그 바이트 exclusive. 전부 `tryLock`(실패 = BUSY, 예상 밖 예외 = `IOERR_LOCK`).
+- EXCLUSIVE: Java 는 승격이 없어 SHARED 범위 shared 를 **풀고** exclusive. 그 틈에 새 SHARED 는 못 들어온다(우리가 PENDING 을 쥠, SHARED 획득이 PENDING 을 먼저 거침).
+  실패하면 shared 를 다시 잡고 BUSY, PENDING 은 쥔 채 (os_unix 와 같음 — 새 reader 를 막아 writer 굶주림 방지). 내리기도 같은 논증.
+- DMS: 프로세스가 그 `-shm` 을 처음 쓸 때 exclusive 가 되면 유일한 사용자 → 0 바이트 절단 → 풀고 shared. 강등이 없어 생기는 틈에 들어온 프로세스도 자르지만
+  아직 아무도 wal-index 를 안 쓴 시점이라 결과가 같다.
+- `-shm` 은 64KiB 단위로 키운다 (파일이 비었고 `bExtend==0` 이면 0). arena = 8MiB (모든 모드, 256 region ≈ 100만 프레임), 넘치면 `IOERR_SHMMAP`.
+- `shm_map` import 에 conn 인자 추가 (음수 = -rc): 런타임의 마지막 사용자 연결이 `xShmUnmap` 할 때 매핑을 거둔다. 연결 없이 매핑을 들고 있으면
+  네이티브가 지운 `-shm`(옛 inode)을 계속 보게 된다 — 반드시 거둔다. `deleteFlag` 면 os_unix 처럼 unlink.
+- 커넥션별 모드: 런타임마다 같은 파일 구간을 자기 arena 에 매핑 (OS 페이지 캐시로 공유) — `ShmReplica`/`ShmHub` 안 씀. JVM 페이지 캐시 꺼짐.
+- 열 때 `journal_mode=WAL` 이 `wal` 이 아니면 열기 실패 (WAL 전용).
+
+**같이 고친 기존 버그** — `DbOwnerLock` 의 정체성 재검증(토큰 왕복)이 사이드카를 **두 번째 fd 로 열었다 닫아** POSIX 에선 그 순간 락이 풀렸다.
+즉 기본 모드의 "다른 프로세스가 열면 거부" 가 실제로는 동작하지 않았다 (자식 JVM 테스트로 재현). → 경로 stat 의 `fileKey`(dev, ino)를 열기 전·후·잠근 뒤
+비교 (fd 를 새로 안 연다). fileKey 없는 FS 는 토큰 왕복 + 두 번째 fd 를 락을 놓을 때까지 유지.
+
+**제약**: Windows 거부, `PER_CONNECTION_NO_THREADS` 거부 (원자 연산 없는 모듈), 같은 JVM 의 두 런타임 공유는 범위 밖(`HostFileOwners` 그대로),
+WAL 전용, arena 한도, `-shm` 크기는 64KiB 단위(바이트 단위 동일성 포기, `readonly_shm` 범위 밖), `IsolatedWal` 경로 미지원.
+JDBC·`SqliteWal` 은 옵션이 없어 시스템 속성으로만 켜진다. 네이티브 CLI 는 사이드카를 안 보므로 **기본 모드** 와 CLI 의 혼용은 여전히 못 막는다.
+
+**검증** (새 테스트 27개): `HostFilesTest` 7 (자식 JVM `LockProbe` 와 겨룸: SHARED 공존, RESERVED 배타, PENDING 이 새 SHARED 차단, EXCLUSIVE 승격 실패 시
+SHARED 복구, shm 슬롯, DMS 절단, close 함정), `NativeLockingOptionsTest` 3, `NativeLockingIoTest` 8 (HostFiles 경유, 다른 프로세스 EXCLUSIVE/WAL 쓰기 락/
+RESERVED 반영, `-shm` 디스크·헤더 3007000·마지막 연결 때 삭제, 커넥션별 모드, arena 소진 = I/O 오류 후 무결), `NativeLockingInteropTest` 9 (모드 혼용 거부 3종 +
+기본 모드끼리 거부, 롤백 저널 → WAL, `/usr/bin/sqlite3` 와 번갈아 300+300 커밋 + `wal_checkpoint(TRUNCATE)`, 두 JVM 동시 쓰기, kill -9 후 sqlol 먼저/sqlite3 먼저).
+- 전체: 기본 3모드 sqlite 각 178 / jdbc 473, 실패 0. `-Dsqlol.nativeLocking=true` (SHARED, PER_CONNECTION): sqlite 178 / jdbc 473, 실패 0.
+  opt-in 에서 건너뛰는 것: `VirtualTableModesTest.PER_CONNECTION_NO_THREADS` (설계상 거부), `JvmPageCacheTest` 일관성(캐시 꺼짐 — 적중 검사 무의미).
+
+**성능 기록** (`MemoryBackendBenchTest`, SHARED, 각 1회, 게이트 없음 — 기본 모드는 무변화 확인, opt-in 은 기록만)
+| 셀 | 기본 ms | opt-in ms | 비율 |
+|---|---|---|---|
+| DIRECT C=8 | 5995 | 6103 | 1.02 |
+| HEAP C=8 | 6075 | 6285 | 1.03 |
+| DIRECT C=24 | 22769 | 24076 | 1.06 |
+| HEAP C=24 | 23618 | 23923 | 1.01 |
+| DIRECT C=64 | 60740 | 62203 | 1.02 |
+| HEAP C=64 | 61634 | 63539 | 1.03 |
+| DIRECT grow | 8509 / 8210 | 20746 / 18262 | ≈2.3 |
+| HEAP grow | 8632 / 8689 | 19188 / 18872 | ≈2.2 |
+- 기본 모드: §31 기준선(6554/6771/23549/23927/61917/65585)과 같은 범위 — 무변화.
+- opt-in: 쿼리 부하는 +1~6%, GC 가 늘었다(DIRECT C=64 1092 → 2592ms): 호스트 I/O 가 호출마다 힙 `byte[]` 로 복사(시제품). 쓰기 위주 `grow` 는 2.2~2.3배 —
+  같은 힙 복사 + JVM 페이지 캐시 꺼짐. 다음 후보: `f_read/f_write` 를 페이지의 ByteBuffer/세그먼트 조각으로 바로 (복사 제거).
