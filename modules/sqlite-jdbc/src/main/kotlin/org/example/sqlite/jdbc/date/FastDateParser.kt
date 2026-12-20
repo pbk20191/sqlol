@@ -755,7 +755,7 @@ class FastDateParser(// defining fields
          */
         private const val serialVersionUID = 2L
 
-        val JAPANESE_IMPERIAL: Locale = Locale("ja", "JP", "JP")
+        val JAPANESE_IMPERIAL: Locale = Locale.of("ja", "JP", "JP")
 
         // Support for strategies
         // -----------------------------------------------------------------------

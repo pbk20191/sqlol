@@ -281,7 +281,7 @@ class PagedMemoryTest {
         for (a in listOf(BufferPage.direct(), HeapPages.heap())) {
             val m = PagedMemory(MemoryLimits(64, 64, true), a)
             m.fill(0x5A, 0, 64 * 65536)                                    // 워밍업
-            val tid = Thread.currentThread().id
+            val tid = Thread.currentThread().threadId()
             val before = tmx.getThreadAllocatedBytes(tid)
             m.fill(0xFF.toByte(), 3, 64 * 65536 - 5)                        // 4MiB, 양 끝 정렬 안 됨
             val allocated = tmx.getThreadAllocatedBytes(tid) - before

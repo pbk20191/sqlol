@@ -516,11 +516,13 @@ class JDBC4ResultSet(stmt: CoreStatement) : JDBC3ResultSet(stmt), ResultSet, Res
         throw unsupported()
     }
 
+    @Deprecated("Deprecated in JDBC")
     @Throws(SQLException::class)
     override fun getUnicodeStream(col: Int): InputStream? {
         return getAsciiStream(col)
     }
 
+    @Deprecated("Deprecated in JDBC")
     @Throws(SQLException::class)
     override fun getUnicodeStream(col: String): InputStream? {
         return getAsciiStream(col)
@@ -530,8 +532,8 @@ class JDBC4ResultSet(stmt: CoreStatement) : JDBC3ResultSet(stmt), ResultSet, Res
     override fun getURL(col: Int): URL? {
         val s = getString(col) ?: return null
         try {
-            return URL(s)
-        } catch (e: MalformedURLException) {
+            return java.net.URI(s).toURL()
+        } catch (e: Exception) {   // URISyntaxException·IllegalArgumentException(상대 URI)·MalformedURLException
             throw SQLException("Invalid URL: " + s, e)
         }
     }

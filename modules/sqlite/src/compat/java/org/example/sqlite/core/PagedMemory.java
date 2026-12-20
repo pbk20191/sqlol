@@ -449,6 +449,7 @@ public final class PagedMemory implements Memory {
     private final ConcurrentHashMap<Integer, WaitState> waitStates = new ConcurrentHashMap<>();
 
     @Override
+    @SuppressWarnings("removal")   // endive Memory 의 추상 메서드 (폐기 예정이지만 구현은 필수)
     public Lock lock(int address) {
         if (!shared()) throw new UnsupportedOperationException();
         return waitStates.computeIfAbsent(address, k -> new WaitState()).lock;

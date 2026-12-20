@@ -10,6 +10,7 @@ import run.endive.runtime.Memory
 import run.endive.runtime.Store
 import run.endive.wasm.Parser
 import run.endive.wasm.WasmModule
+import run.endive.wasm.types.MutabilityType
 import run.endive.wasm.types.UnknownCustomSection
 import run.endive.wasm.types.Value
 import java.util.function.Function
@@ -55,8 +56,8 @@ class WasmExtension private constructor(
                 // main 과 같은 메모리 객체를 주면 확장의 data 세그먼트 표가 main 의 표를 덮는다 → 세그먼트 표만 따로 갖는 뷰
                 .addMemory(ImportMemory("env", "memory", SegmentLocalMemory(mem)))
                 .addGlobal(   // register 가 넣은 main 의 0 값 base 를 덮어쓴다
-                    ImportGlobal("env", "__memory_base", GlobalInstance(Value.i32(memBase.toLong()))),
-                    ImportGlobal("env", "__table_base", GlobalInstance(Value.i32(tableBase.toLong()))),
+                    ImportGlobal("env", "__memory_base", GlobalInstance.builder().value(Value.i32(memBase.toLong())).mutabilityType(MutabilityType.Const).build()),
+                    ImportGlobal("env", "__table_base", GlobalInstance.builder().value(Value.i32(tableBase.toLong())).mutabilityType(MutabilityType.Const).build()),
                 )
                 .toImportValues()
             val b = Instance.builder(module).withImportValues(imports).withStart(false)

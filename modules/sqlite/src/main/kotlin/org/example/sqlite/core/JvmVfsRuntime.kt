@@ -140,7 +140,7 @@ internal class JvmVfsRuntime(
         fun hf(a: Long): HostFile? = hostHandles[a.toInt()]
         fun h(a: Long): HostFiles.Handle? = hf(a)?.h
         return arrayOf(
-            HostFunction("vfs", "f_open", listOf(I32, I32), listOf(I32)) { _, a ->
+            HostFunction("vfs", "f_open", FunctionType.of(listOf(I32, I32), listOf(I32))) { _, a ->
                 val r = try {
                     val guest = mem.cstr(a[0].toInt()).orEmpty()
                     val path = hostPathOf(guest)
@@ -155,7 +155,7 @@ internal class JvmVfsRuntime(
                 } catch (e: Exception) { -SQLITE_CANTOPEN }
                 longArrayOf(r.toLong())
             },
-            HostFunction("vfs", "f_read", listOf(I32, I32, I32, I64), listOf(I32)) { _, a ->
+            HostFunction("vfs", "f_read", FunctionType.of(listOf(I32, I32, I32, I64), listOf(I32))) { _, a ->
                 val f = hf(a[0]); val buf = a[1].toInt(); val n = a[2].toInt(); val off = a[3]
                 val rc = if (f == null) SQLITE_IOERR_READ else try {
                     val tok = if (f.pc != 0) pageCache.read(f.pc, mem, buf, n, off) else 0L
@@ -170,7 +170,7 @@ internal class JvmVfsRuntime(
                 } catch (e: Exception) { SQLITE_IOERR_READ }
                 longArrayOf(rc.toLong())
             },
-            HostFunction("vfs", "f_write", listOf(I32, I32, I32, I64), listOf(I32)) { _, a ->
+            HostFunction("vfs", "f_write", FunctionType.of(listOf(I32, I32, I32, I64), listOf(I32))) { _, a ->
                 val f = hf(a[0])
                 val rc = if (f == null) SQLITE_IOERR_WRITE else try {
                     HostFiles.write(f.h, java.nio.ByteBuffer.wrap(mem.readBytes(a[1].toInt(), a[2].toInt())), a[3]); 0
@@ -178,24 +178,24 @@ internal class JvmVfsRuntime(
                 finally { if (f != null && f.pc != 0) pageCache.write(f.pc, a[3], a[2].toInt()) }   // 실패해도 무효화 (부분 쓰기)
                 longArrayOf(rc.toLong())
             },
-            HostFunction("vfs", "f_sync", listOf(I32, I32), listOf(I32)) { _, a ->
+            HostFunction("vfs", "f_sync", FunctionType.of(listOf(I32, I32), listOf(I32))) { _, a ->
                 val hd = h(a[0])
                 val rc = if (hd == null) SQLITE_IOERR_FSYNC else try {
                     HostFiles.sync(hd, a[1].toInt() and SQLITE_SYNC_DATAONLY == 0); 0
                 } catch (e: Exception) { SQLITE_IOERR_FSYNC }
                 longArrayOf(rc.toLong())
             },
-            HostFunction("vfs", "f_size", listOf(I32), listOf(I64)) { _, a ->
+            HostFunction("vfs", "f_size", FunctionType.of(listOf(I32), listOf(I64))) { _, a ->
                 val hd = h(a[0])
                 longArrayOf(if (hd == null) -SQLITE_IOERR_FSTAT.toLong() else try { HostFiles.size(hd) } catch (e: Exception) { -SQLITE_IOERR_FSTAT.toLong() })
             },
-            HostFunction("vfs", "f_truncate", listOf(I32, I64), listOf(I32)) { _, a ->
+            HostFunction("vfs", "f_truncate", FunctionType.of(listOf(I32, I64), listOf(I32))) { _, a ->
                 val f = hf(a[0])
                 val rc = if (f == null) SQLITE_IOERR_TRUNCATE else try { HostFiles.truncate(f.h, a[1]); 0 } catch (e: Exception) { SQLITE_IOERR_TRUNCATE }
                 finally { if (f != null && f.pc != 0) pageCache.truncate(f.pc, a[1]) }
                 longArrayOf(rc.toLong())
             },
-            HostFunction("vfs", "f_close", listOf(I32), emptyList<ValType>()) { _, a ->
+            HostFunction("vfs", "f_close", FunctionType.of(listOf(I32), emptyList<ValType>())) { _, a ->
                 hostHandles.remove(a[0].toInt())?.let { runCatching { HostFiles.close(it.h) } }
                 null
             },
@@ -378,7 +378,7 @@ internal class JvmVfsRuntime(
         @Suppress("UNUSED_PARAMETER")
         fun cstr(i: Instance?, p: Long) = mem.cstr(p.toInt()).orEmpty()
         fun hf(name: String, np: Int, body: (Instance, LongArray) -> Long) =
-            HostFunction("vfs", name, List(np) { ValType.I32 }, listOf(ValType.I32)) { i, a ->
+            HostFunction("vfs", name, FunctionType.of(List(np) { ValType.I32 }, listOf(ValType.I32))) { i, a ->
                 longArrayOf(body(i, a))
             }
 
@@ -414,27 +414,27 @@ internal class JvmVfsRuntime(
         )
         val hostFileImports = hostFileImports()
         // §41 사본이 없으니 할 일이 없다 (C 의 jvm_set_shm_sync 를 켜지 않으면 부르지도 않는다 — import 만 남긴다)
-        val shmBarrier = HostFunction("vfs", "shm_barrier", List(3) { ValType.I32 }, emptyList<ValType>()) { _, _ -> null }
+        val shmBarrier = HostFunction("vfs", "shm_barrier", FunctionType.of(List(3) { ValType.I32 }, emptyList<ValType>())) { _, _ -> null }
 
         val pc = pageCache
         val I32 = ValType.I32; val I64 = ValType.I64
         val pageCacheImports = arrayOf(
-            HostFunction("vfs", "pc_open", listOf(I32, I32), listOf(I32)) { i, a ->
+            HostFunction("vfs", "pc_open", FunctionType.of(listOf(I32, I32), listOf(I32))) { i, a ->
                 longArrayOf(pc.open(cstr(i, a[0])).toLong())
             },
-            HostFunction("vfs", "pc_read", listOf(I32, I32, I32, I64), listOf(I64)) { i, a ->
+            HostFunction("vfs", "pc_read", FunctionType.of(listOf(I32, I32, I32, I64), listOf(I64))) { i, a ->
                 longArrayOf(pc.read(a[0].toInt(), i.memory(), a[1].toInt(), a[2].toInt(), a[3]))
             },
-            HostFunction("vfs", "pc_fill", listOf(I32, I32, I32, I64, I64), emptyList<ValType>()) { i, a ->
+            HostFunction("vfs", "pc_fill", FunctionType.of(listOf(I32, I32, I32, I64, I64), emptyList<ValType>())) { i, a ->
                 pc.fill(a[0].toInt(), i.memory(), a[1].toInt(), a[2].toInt(), a[3], a[4]); null
             },
-            HostFunction("vfs", "pc_write", listOf(I32, I64, I32), emptyList<ValType>()) { _, a ->
+            HostFunction("vfs", "pc_write", FunctionType.of(listOf(I32, I64, I32), emptyList<ValType>())) { _, a ->
                 pc.write(a[0].toInt(), a[1], a[2].toInt()); null
             },
-            HostFunction("vfs", "pc_truncate", listOf(I32, I64), emptyList<ValType>()) { _, a ->
+            HostFunction("vfs", "pc_truncate", FunctionType.of(listOf(I32, I64), emptyList<ValType>())) { _, a ->
                 pc.truncate(a[0].toInt(), a[1]); null
             },
-            HostFunction("vfs", "pc_drop", listOf(I32), emptyList<ValType>()) { i, a ->
+            HostFunction("vfs", "pc_drop", FunctionType.of(listOf(I32), emptyList<ValType>())) { i, a ->
                 pc.drop(cstr(i, a[0])); null
             },
         )
@@ -450,7 +450,7 @@ internal class JvmVfsRuntime(
                     CallResult.of(longArrayOf(GcBridge.dispatchSink(refArgs[0], refArgs[1]).toLong()), null)
             })
 
-        val threadSpawn = HostFunction("wasi", "thread-spawn", listOf(ValType.I32), listOf(ValType.I32), spawnHandle)
+        val threadSpawn = HostFunction("wasi", "thread-spawn", FunctionType.of(listOf(ValType.I32), listOf(ValType.I32)), spawnHandle)
 
         // UDF (§19): helpers.c 트램펄린 → 브리지 gc_udf_call → host.udf(env, udf, kind, ctx, argc, argv).
         // user_data 가 브리지 $objs 핸들이라 Udf 객체와 이 child 의 CallbackEnv 가 externref 로 바로 들어온다 —
@@ -504,32 +504,32 @@ internal class JvmVfsRuntime(
         val i64 = ValType.I64
         val cb = callbacks
         val callbackImports = arrayOf(
-            HostFunction("env", "xCompare", listOf(i32, i32, i32, i32, i32), listOf(i32)) { i, a ->
+            HostFunction("env", "xCompare", FunctionType.of(listOf(i32, i32, i32, i32, i32), listOf(i32))) { i, a ->
                 val m = i.memory()
                 val r = cb.collation(a[0].toInt())
                     .compare(m.readBytes(a[2].toInt(), a[1].toInt()), m.readBytes(a[4].toInt(), a[3].toInt()))
                 longArrayOf(r.toLong())
             },
-            HostFunction("env", "xDestroyCollation", listOf(i32), emptyList<ValType>()) { _, a ->
+            HostFunction("env", "xDestroyCollation", FunctionType.of(listOf(i32), emptyList<ValType>())) { _, a ->
                 cb.free(a[0].toInt()); null
             },
-            HostFunction("env", "xBusy", listOf(i32, i32), listOf(i32)) { _, a ->
+            HostFunction("env", "xBusy", FunctionType.of(listOf(i32, i32), listOf(i32))) { _, a ->
                 longArrayOf(cb.busy(a[0].toInt()).callback(a[1].toInt()).toLong())
             },
-            HostFunction("env", "xProgress", listOf(i32), listOf(i32)) { _, a ->
+            HostFunction("env", "xProgress", FunctionType.of(listOf(i32), listOf(i32))) { _, a ->
                 // §23: 가상 스레드면 여기서 캐리어를 내어 준다 (wasm 프레임도 전부 Java 프레임이라 unmount 가능).
                 // 사용자 progress handler 가 걸린 동안에도 같은 지점에서 양보한다.
                 if (yieldEveryOps > 0 && Thread.currentThread().isVirtual) { vtYields.increment(); Thread.yield() }
                 val k = a[0].toInt()
                 longArrayOf(if (k == YIELD_ONLY_KEY) 0L else cb.progress(k).progress().toLong())
             },
-            HostFunction("env", "xCommit", listOf(i32), listOf(i32)) { _, a ->
+            HostFunction("env", "xCommit", FunctionType.of(listOf(i32), listOf(i32))) { _, a ->
                 longArrayOf(cb.commit(a[0].toInt()).commit().toLong())
             },
-            HostFunction("env", "xRollback", listOf(i32), emptyList<ValType>()) { _, a ->
+            HostFunction("env", "xRollback", FunctionType.of(listOf(i32), emptyList<ValType>())) { _, a ->
                 cb.rollback(a[0].toInt()).rollback(); null
             },
-            HostFunction("env", "xUpdate", listOf(i32, i32, i32, i32, i64), emptyList<ValType>()) { i, a ->
+            HostFunction("env", "xUpdate", FunctionType.of(listOf(i32, i32, i32, i32, i64), emptyList<ValType>())) { i, a ->
                 val m = i.memory()
                 cb.update(a[0].toInt())
                     .update(a[1].toInt(), mem.cstr(a[2].toInt()).orEmpty(), mem.cstr(a[3].toInt()).orEmpty(), a[4])
@@ -566,7 +566,7 @@ internal class JvmVfsRuntime(
             .addFunction(threadSpawn)
             .addFunction(*vfsImports)
             .addFunction(shmBarrier)
-            .addFunction(HostFunction("vfs", "close_main", listOf(ValType.I32), emptyList<ValType>()) { i, a ->
+            .addFunction(HostFunction("vfs", "close_main", FunctionType.of(listOf(ValType.I32), emptyList<ValType>())) { i, a ->
                 hostPathOf(mem.cstr(a[0].toInt()).orEmpty())?.let { HostFileOwners.close(it, fileOwner) }; null
             })
             .addFunction(*pageCacheImports)

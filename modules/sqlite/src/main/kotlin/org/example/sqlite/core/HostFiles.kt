@@ -3,9 +3,6 @@ package org.example.sqlite.core
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
-import java.util.concurrent.Callable
-import java.util.concurrent.ExecutionException
-import java.util.concurrent.Executors
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
@@ -24,7 +21,7 @@ import kotlin.concurrent.withLock
  * - JVM 안 커넥션 간 상태는 [JvmVfsLocks] 가 맡고, 여기는 **프로세스 수준 전이** 만 받는다 (2단).
  * - **인터럽트 금지**: `FileChannel` 의 read/write/size/truncate/force/map 은 호출 스레드가 인터럽트돼 있으면 채널을 닫는다
  *   (`ClosedByInterruptException`) — 그러면 그 fd 의 락이 프로세스 전체에서 풀린다. guest 코드는 호출자 스레드에서 돌므로
- *   (`Future.cancel(true)` 등) I/O 는 같은 fd 의 [RandomAccessFile] (인터럽트 무관) 로, 매핑은 인터럽트되지 않는 전용 스레드에서 한다.
+ *   (`Future.cancel(true)` 등) I/O 는 같은 fd 의 [RandomAccessFile] (인터럽트 무관) 로, 매핑은 호출마다 인터럽트되지 않는 가상 스레드에서 한다.
  *   락(`tryLock`/`release`)은 인터럽트와 무관하다.
  */
 internal object HostFiles {
@@ -157,18 +154,21 @@ internal object HostFiles {
     @Suppress("UNUSED_PARAMETER")
     fun sync(h: Handle, metadata: Boolean) { h.en.raf.fd.sync() }
 
-    /** 매핑 전용 스레드 — `FileChannel.map` 은 인터럽트되면 채널을 닫으므로 guest(호출자) 스레드에서 부르지 않는다. */
-    private val mapper = Executors.newSingleThreadExecutor { r -> Thread(r, "sqlol-shm-map").apply { isDaemon = true } }
-
-    private fun <T> onMapper(f: () -> T): T {
-        val fut = mapper.submit(Callable { f() })
+    /**
+     * `FileChannel.map` 은 호출 스레드가 인터럽트되면 채널을 닫는다 — 그 채널(=fd)이 닫히면 POSIX 는 이 프로세스가 그 파일에
+     * 쥔 fcntl 락을 **전부** 푼다. 같은 스레드에서 인터럽트를 막는 공개 API 는 없으므로 (플래그를 지워도 매핑 도중의 인터럽트와
+     * 경쟁, `FileChannelImpl.setUninterruptible` 은 내부 API) 호출마다 아무도 인터럽트하지 않는 가상 스레드에서 매핑하고,
+     * 호출자는 인터럽트를 미뤄 두고 끝까지 기다린다. 매핑은 wal-index 영역마다 한 번이라 드물다 — 상주 스레드 없음.
+     */
+    private fun <T> uninterruptibly(f: () -> T): T {
+        var r: Result<T>? = null
+        val t = Thread.ofVirtual().name("sqlol-shm-map").start { r = runCatching(f) }
         var interrupted = false
-        try {
-            while (true) {
-                try { return fut.get() } catch (_: InterruptedException) { interrupted = true }
-                  catch (x: ExecutionException) { throw x.cause ?: x }
-            }
-        } finally { if (interrupted) Thread.currentThread().interrupt() }
+        while (true) {
+            try { t.join(); break } catch (_: InterruptedException) { interrupted = true }
+        }
+        if (interrupted) Thread.currentThread().interrupt()
+        return r!!.getOrThrow()   // join 이 happens-before
     }
 
     /**
@@ -176,7 +176,7 @@ internal object HostFiles {
      * 다음 연결의 DMS 절단이 실패하고, POSIX 에서도 네이티브가 지운 `-shm`(옛 inode)을 계속 쥐게 된다.
      * 돌려주는 버퍼는 일반 `DirectByteBuffer` 라 DIRECT 메모리의 페이지와 같은 클래스 (C2 프로필이 갈라지지 않음, BUILD §32).
      */
-    fun mapBuffer(h: Handle, pos: Long, size: Long): ShmMapping = onMapper { ShmMapping.map(h.en.ch, pos, size) }
+    fun mapBuffer(h: Handle, pos: Long, size: Long): ShmMapping = uninterruptibly { ShmMapping.map(h.en.ch, pos, size) }
 
     // ---- DB 파일 락 (os_unix.c unixLock/posixUnlock 순서) ----
 

@@ -168,6 +168,8 @@ open class SQLiteDataSource : DataSource {
      * @param enable True to enable; false to disable.
      * @see [https://www.sqlite.org/pragma.html.pragma_count_changes](https://www.sqlite.org/pragma.html.pragma_count_changes)
      */
+    @Deprecated("SQLite 가 폐기한 PRAGMA count_changes (SQLITE_OMIT_DEPRECATED 빌드에선 무시)")
+    @Suppress("DEPRECATION")
     fun setCountChanges(enable: Boolean) {
         config.enableCountChanges(enable)
     }
@@ -214,6 +216,8 @@ open class SQLiteDataSource : DataSource {
      * @param enable True to enable; false to disable.
      * @see [https://www.sqlite.org/pragma.html.pragma_full_column_names](https://www.sqlite.org/pragma.html.pragma_full_column_names)
      */
+    @Deprecated("SQLite 가 폐기한 PRAGMA full_column_names (SQLITE_OMIT_DEPRECATED 빌드에선 무시)")
+    @Suppress("DEPRECATION")
     fun setFullColumnNames(enable: Boolean) {
         config.enableFullColumnNames(enable)
     }
@@ -565,8 +569,8 @@ open class SQLiteDataSource : DataSource {
                     var resourceAddr = contextCL.getResource(resourceName)
                     if (resourceAddr == null) {
                         try {
-                            resourceAddr = URL(resourceName)
-                        } catch (e: MalformedURLException) {
+                            resourceAddr = java.net.URI(resourceName).toURL()
+                        } catch (e: Exception) {   // URISyntaxException·IllegalArgumentException(상대 URI)·MalformedURLException
                             throw SQLException("resource $resourceName not found: $e")
                         }
                     }
