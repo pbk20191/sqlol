@@ -1,0 +1,99 @@
+package org.example.sqlite.core
+
+import org.junit.jupiter.api.Assumptions.assumeTrue
+import java.lang.management.ManagementFactory
+import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.test.Test
+
+/** 3차 G 자료 수집 전용 (커밋하지 않음): MemoryModeBenchTest 의 1w+8r 를 이름 붙인 스레드로 돌리며 writer 스택을 표본 추출. */
+class StarveProbeTest {
+    private val tmx = ManagementFactory.getThreadMXBean()
+    private val names: Map<Int, String> = System.getProperty("sqlol.funcNames")?.let { f ->
+        java.io.File(f).readLines().associate { l -> l.split('\t').let { it[0].toInt() to it[1] } } } ?: emptyMap()
+    private val futex = setOf("__wasilibc_futex_wait", "__timedwait", "__pthread_mutex_timedlock", "__pthread_mutex_lock", "pthread_mutex_lock",
+        "__pthread_mutex_trylock", "pthreadMutexEnter", "sqlite3_mutex_enter", "__timedwait_cp", "__pthread_cond_timedwait", "pthread_cond_wait")
+    /** atomic wait 중이면 futex/뮤텍스 사슬 아래 C 함수 4개 (어느 뮤텍스를 기다리나), 아니면 null. */
+    private fun waitChain(st: Array<StackTraceElement>): String? {
+        if (st.none { it.methodName == "memoryAtomicWait32" }) return null
+        val fs = st.filter { it.methodName.startsWith("func_") }.map { names[it.methodName.removePrefix("func_").toInt()] ?: it.methodName }
+        return fs.dropWhile { it in futex }.take(4).joinToString(" < ")
+    }
+
+    private fun run(mode: MemoryMode, readers: Int, seconds: Int) {
+        val out = StringBuilder()
+        SqliteDataSource(Files.createTempDirectory("probe"), "m.db", SqliteOptions(memoryMode = mode)).use { ds ->
+            ds.getConnection().use { c ->
+                c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, w INTEGER, k INTEGER, pad TEXT)")
+                c.execute("CREATE TABLE big(x, pad)")
+                c.execute("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<200000) INSERT INTO big SELECT (i*7919)%200003, printf('%.60c','x') FROM r")
+            }
+            val wcon = ds.getConnection().also { it.execute("PRAGMA busy_timeout=5000") }
+            val rcon = (1..readers).map { ds.getConnection() }
+            val stop = AtomicBoolean(false); val reads = AtomicLong(); val writes = AtomicLong(); val retries = AtomicLong(); val go = CountDownLatch(1)
+            val lat = java.util.concurrent.ConcurrentLinkedQueue<Long>()
+            val writer = Thread({
+                go.await(); var k = 0
+                while (!stop.get()) {
+                    val t0 = System.nanoTime()
+                    while (true) {
+                        try { wcon.execute("INSERT INTO t(w,k,pad) VALUES (?,?,printf('%.200c','x'))", 0, k++); break }
+                        catch (e: Exception) { retries.incrementAndGet(); runCatching { wcon.execute("ROLLBACK") }; Thread.yield() }
+                    }
+                    lat += (System.nanoTime() - t0) / 1000; writes.incrementAndGet()
+                }
+            }, "probe-writer")
+            val rts = rcon.mapIndexed { ri, c -> Thread({ go.await(); var i = 0L
+                while (!stop.get()) { c.queryLong("SELECT pad IS NULL FROM big WHERE rowid = ?", 1 + (i++ * 7919 + ri) % 200000); reads.incrementAndGet() } }, "probe-reader-$ri") }
+            writer.start(); rts.forEach { it.start() }
+            val wid = writer.id
+            val rid = rts.firstOrNull()?.id ?: -1L
+            val wchain = HashMap<String, Int>(); val rchain = HashMap<String, Int>(); val rstate = HashMap<String, Int>(); var rsamples = 0
+            val top = HashMap<String, Int>(); val state = HashMap<String, Int>(); val sqlol = HashMap<String, Int>()
+            var samples = 0; val full = ArrayList<String>()
+            val t = System.nanoTime(); go.countDown()
+            while ((System.nanoTime() - t) / 1e9 < seconds) {
+                Thread.sleep(5)
+                val ti = tmx.getThreadInfo(longArrayOf(wid), true, true)[0] ?: continue
+                samples++
+                state.merge(ti.threadState.toString() + (ti.lockName?.let { " on " + it.substringBefore('@') } ?: ""), 1, Int::plus)
+                val st = ti.stackTrace
+                // 맨 위 프레임 (JDK 포함), 그리고 맨 위의 org.example 프레임
+                st.firstOrNull()?.let { top.merge("${it.className.substringAfterLast('.')}.${it.methodName}", 1, Int::plus) }
+                st.firstOrNull { it.className.startsWith("org.example") }?.let { sqlol.merge("${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}", 1, Int::plus) }
+                waitChain(st)?.let { wchain.merge(it, 1, Int::plus) }
+                if (readers > 0) tmx.getThreadInfo(longArrayOf(rid), Int.MAX_VALUE)[0]?.let { ri ->
+                    rsamples++; rstate.merge(ri.threadState.toString(), 1, Int::plus)
+                    waitChain(ri.stackTrace)?.let { rchain.merge(it, 1, Int::plus) }
+                }
+                if (samples % 400 == 1 && full.size < 4) full += st.take(40).joinToString("\n    ", "--- sample $samples state=${ti.threadState}\n    ")
+            }
+            val sec = (System.nanoTime() - t) / 1e9
+            stop.set(true); writer.join(); rts.forEach { it.join() }
+            val ls = lat.sorted()
+            fun p(q: Double) = ls[((ls.size - 1) * q).toInt()]
+            out.append("[probe $mode r=$readers ${"%.1f".format(sec)}s] 쓰기 ${"%.0f".format(writes.get() / sec)}tx/s 읽기 ${"%.0f".format(reads.get() / sec)}q/s 재시도 ${retries.get()} ")
+            out.append("쓰기 지연 µs p50=${p(0.5)} p90=${p(0.9)} p99=${p(0.99)} max=${ls.last()} | 표본 $samples\n")
+            out.append("  상태: " + state.entries.sortedByDescending { it.value }.joinToString { "${it.key}=${"%.1f".format(100.0 * it.value / samples)}%" } + "\n")
+            out.append("  맨 위 프레임: " + top.entries.sortedByDescending { it.value }.take(12).joinToString { "${it.key}=${"%.1f".format(100.0 * it.value / samples)}%" } + "\n")
+            out.append("  맨 위 sqlol 프레임: " + sqlol.entries.sortedByDescending { it.value }.take(12).joinToString { "${it.key}=${"%.1f".format(100.0 * it.value / samples)}%" } + "\n")
+            out.append("  writer 원자 대기 사슬: " + wchain.entries.sortedByDescending { it.value }.take(8).joinToString { "[${it.key}]=${"%.1f".format(100.0 * it.value / samples)}%" } + "\n")
+            if (rsamples > 0) {
+                out.append("  reader-0 상태: " + rstate.entries.sortedByDescending { it.value }.joinToString { "${it.key}=${"%.1f".format(100.0 * it.value / rsamples)}%" } + "\n")
+                out.append("  reader-0 원자 대기 사슬: " + rchain.entries.sortedByDescending { it.value }.take(6).joinToString { "[${it.key}]=${"%.1f".format(100.0 * it.value / rsamples)}%" } + "\n")
+            }
+            (rcon + wcon).forEach { it.close() }
+        }
+        println(out)
+    }
+
+    @Test
+    fun probe() {
+        assumeTrue(System.getProperty("sqlol.bench") == "true")
+        run(MemoryMode.SHARED, 8, 3)   // 워밍업
+        run(MemoryMode.PER_CONNECTION, 8, 3)
+        for (m in listOf(MemoryMode.SHARED, MemoryMode.PER_CONNECTION)) for (r in listOf(0, 1, 4, 8)) if (m == MemoryMode.SHARED || r == 8) run(m, r, 8)
+    }
+}

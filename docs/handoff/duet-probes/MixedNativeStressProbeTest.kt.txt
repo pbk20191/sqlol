@@ -1,0 +1,81 @@
+package org.example.sqlite.core
+
+import org.junit.jupiter.api.Assumptions.assumeTrue
+import java.nio.file.Files
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+/**
+ * 3차 F 보강 (커밋하지 않음): MixedRuntimeTest 를 NATIVE 락으로 더 세게 — 네 설정 런타임이 커넥션을 계속 열고 닫으며(fd 닫힘 경로)
+ * 이체하고, 같은 때 네이티브 sqlite3 CLI 프로세스가 같은 DB 에 이체·합계 확인. 락이 한 번이라도 풀리면 합계가 깨지거나 integrity 실패.
+ */
+class MixedNativeStressProbeTest {
+    @Test
+    fun stress() {
+        assumeTrue(System.getProperty("sqlol.bench") == "true")
+        val cli = System.getProperty("sqlol.sqlite3") ?: "sqlite3"
+        val specs = listOf(
+            SqliteOptions(memoryMode = MemoryMode.SHARED, linearMemory = LinearMemory.HEAP, locking = Locking.NATIVE),
+            SqliteOptions(memoryMode = MemoryMode.SHARED, linearMemory = LinearMemory.DIRECT_BUFFER, locking = Locking.NATIVE),
+            SqliteOptions(memoryMode = MemoryMode.PER_CONNECTION, linearMemory = LinearMemory.HEAP, locking = Locking.NATIVE),
+            SqliteOptions(memoryMode = MemoryMode.PER_CONNECTION, linearMemory = LinearMemory.DIRECT_BUFFER, locking = Locking.NATIVE),
+        )
+        val dir = Files.createTempDirectory("mixstress")
+        SqliteDataSource(dir, "m.db", SqliteOptions(locking = Locking.NATIVE)).use { ds ->
+            ds.getConnection().use { c ->
+                c.execute("CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER)")
+                c.execute("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i < 500) INSERT INTO acct SELECT i, 100 FROM r")
+            }
+            // 네이티브 프로세스 스크립트: 이체 1500 + 50 회마다 합계
+            val rnd = java.util.Random(7)
+            val script = StringBuilder(".timeout 10000\n")
+            repeat(1500) { i ->
+                val a = rnd.nextInt(500) + 1; val b = rnd.nextInt(500) + 1
+                script.append("BEGIN IMMEDIATE; UPDATE acct SET bal = bal - 1 WHERE id = $a; UPDATE acct SET bal = bal + 1 WHERE id = $b; COMMIT;\n")
+                if (i % 50 == 0) script.append("SELECT 'SUM', sum(bal) FROM acct;\n")
+            }
+            val sf = dir.resolve("native.sql"); Files.writeString(sf, script)
+            val proc = ProcessBuilder(cli, dir.resolve("m.db").toString()).redirectInput(sf.toFile()).redirectErrorStream(true).start()
+            val pool = Executors.newFixedThreadPool(12)
+            val t0 = System.nanoTime()
+            try {
+                val jobs = specs.flatMap { o ->
+                    listOf(
+                        pool.submit(Callable {
+                            val r = java.util.Random(o.hashCode().toLong())
+                            repeat(20) {   // 커넥션 20번 열고 닫기 × 이체 20
+                                ds.getConnection(o).use { c ->
+                                    repeat(20) {
+                                        val a = r.nextInt(500) + 1; val b = r.nextInt(500) + 1
+                                        while (runCatching { c.execute("BEGIN IMMEDIATE") }
+                                                .onFailure { if ((it as? SqliteNativeException)?.rc != 5) throw it }.isFailure) Thread.sleep(2)
+                                        c.execute("UPDATE acct SET bal = bal - 1 WHERE id = ?", a)
+                                        c.execute("UPDATE acct SET bal = bal + 1 WHERE id = ?", b)
+                                        c.execute("COMMIT")
+                                    }
+                                }
+                            }
+                        }),
+                        pool.submit(Callable {
+                            repeat(40) { ds.getConnection(o).use { c -> repeat(10) { assertEquals(50_000L, c.queryLong("SELECT sum(bal) FROM acct")) } } }
+                        }),
+                    )
+                }
+                jobs.forEach { it.get(10, TimeUnit.MINUTES) }
+            } finally { pool.shutdown() }
+            check(proc.waitFor(10, TimeUnit.MINUTES))
+            val out = proc.inputStream.bufferedReader().readText()
+            val sums = out.lines().filter { it.startsWith("SUM|") }
+            val bad = out.lines().filter { it.isNotBlank() && !it.startsWith("SUM|50000") }
+            ds.getConnection().use { c ->
+                assertEquals(50_000L, c.queryLong("SELECT sum(bal) FROM acct"))
+                assertEquals("ok", c.queryText("PRAGMA integrity_check"))
+            }
+            println("[mixstress] ${"%.1f".format((System.nanoTime() - t0) / 1e9)}s, native exit=${proc.exitValue()} 합계줄 ${sums.size} 이상한 줄 ${bad.size} ${bad.take(5)}")
+            assertEquals(0, proc.exitValue()); assertEquals(0, bad.size, bad.joinToString("\n"))
+        }
+    }
+}

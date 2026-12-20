@@ -158,3 +158,78 @@ sqlite-vec 를 넣었던 빌드에서는 207 (VEC 테스트 1 포함) 모두 통
 | SHARED | 219, skip 18, 실패 0 | — | 484, skip 23, 실패 1 (root) | — | — |
 
 C 와 같은 수, 멈춤 없음 (감시 덤프 0).
+
+---
+
+# 3차 (2026-12-20) — §51 검증 + SHARED 쓰기 굶음 자료
+
+기준: `duet/linux-verify` 84e9682 (`native-locking` e97832a = §51 + 2차 merge, fast-forward 로 받음 — rebase 없음). 환경은 1·2차와 같다.
+코드는 바꾸지 않았다. 자료 수집용 테스트 두 개는 저장소에 넣지 않고 원문만 `docs/handoff/duet-probes/*.kt.txt` 에 남겼다
+(`modules/sqlite/src/test/kotlin/org/example/sqlite/core/` 에 `.kt` 로 두고 `-Dsqlol.bench=true` 로 돌린다).
+
+## F. §51 Linux 검증
+
+| 세트 | sqlite (JDK 25) | sqlite (JDK 21) | jdbc (JDK 25) | jdbc (JDK 21) | Spring |
+|---|---|---|---|---|---|
+| 기본 | 221, skip 18, 실패 0 | 221, skip 20, 실패 0 | 484, skip 23, 실패 1 (root) | 484, skip 23, 실패 1 (root) | 3 통과 |
+| NATIVE | 221, skip 18, 실패 0 | — | 484, skip 23, 실패 1 (root) | — | — |
+| SHARED | 221, skip 18, 실패 0 | — | 484, skip 23, 실패 1 (root) | — | — |
+
+- Windows 수(sqlite 221 · jdbc 484 · Spring 3)와 같다. 멈춤 없음 (15분 감시, 덤프 0). jdbc `SqlolOptionsTest` 5개 세 세트 모두 통과.
+- **`MixedRuntimeTest` 반복**: `-Dsqlol.locking=NATIVE` 로 `--rerun` 10회, `JVM` 3회 — 전부 통과 (두 테스트, 본 테스트 0.83~0.95초).
+- **fd 확인**: NATIVE 실행 중 테스트 JVM 의 `/proc/<pid>/fd` 를 0.5초마다 봤다. 네 설정의 런타임이 동시에 떠 있어도
+  `m.db` fd 는 5개(쓰기 1 + 읽기 줄 4 로 보임), `m.db-shm` fd 는 **1개**로 일정 — 런타임마다 따로 열지 않고 파일 엔트리 하나를 같이 쓴다.
+  (fd 가 런타임별로 따로 있었다면 어느 런타임이 자기 fd 를 닫는 순간 그 프로세스의 fcntl 락이 전부 풀렸을 것.)
+- **더 센 변형** (`MixedNativeStressProbeTest`, 커밋 안 함): NATIVE 로 네 설정이 커넥션을 각각 20번(쓰기)·40번(읽기) **열고 닫으며**
+  이체 1,600건 + 합계 확인 1,600회를 하는 동안, **네이티브 sqlite3 3.55.0 CLI 프로세스**가 같은 DB 에 이체 1,500건과 합계 확인 30회.
+  3회 모두 통과: 양쪽 합계가 한 번도 50,000 에서 벗어나지 않았고 `integrity_check` ok. 락이 fd 닫힘으로 풀렸다면 여기서 합계가 깨졌을 것.
+- 벤치 (`MemoryModeBenchTest`, JVM 락, 3회 중앙값) — 1차(3.53.1)와 회차 편차 안쪽, 순위 그대로 (공유 모드가 SharedVfs 를 거쳐도 회귀 없음):
+
+| 셀 | 1차 4w+4r tx/s / q/s | 3차 4w+4r tx/s / q/s | 1차 1w+8r tx/s / q/s | 3차 1w+8r tx/s / q/s | 3차 점 조회 µs |
+|---|---|---|---|---|---|
+| SHARED + DIRECT_BUFFER | 1,888 / 53,199 | 2,006 / 60,195 | 620 / 52,768 | 857 / 59,181 | 12.4 |
+| SHARED + HEAP | 2,191 / 54,834 | 1,458 / 59,678 | 707 / 56,754 | 764 / 60,211 | 13.5 |
+| PER_CONNECTION + HEAP | 9,690 / 61,240 | 7,731 / 67,530 | 8,844 / 54,273 | 7,478 / 66,307 | 17.6 |
+
+## G. SHARED 1w+8r 쓰기 굶음 — 자료 (고치지 않음)
+
+방법: `StarveProbeTest` (커밋 안 함) — 벤치와 같은 표·같은 쿼리로 writer 1(자동 커밋 INSERT 를 쉬지 않고) + reader N 을
+이름 붙인 플랫폼 스레드로 8초 돌리며, 5ms 마다 `ThreadMXBean` 으로 writer(와 reader-0) 스택을 뜬다. 원자 대기 중인 표본은
+`memoryAtomicWait32` 아래의 생성 함수 번호(`func_N`)를 링크 산출물(`out/sqlite3-jvmvfs.wasm`)의 `name` 섹션으로 C 함수 이름에 맞췄다
+(merge 뒤 번호는 import 하나만큼 +1).
+
+**writer 처리량 (tx/s, 8초)**
+
+| reader 수 | SHARED | PER_CONNECTION | SHARED, `-DSQLITE_ENABLE_MEMORY_MANAGEMENT` 뺀 실험 빌드 |
+|---|---|---|---|
+| 0 | 6,398 | 6,467 | 6,488 |
+| 1 | 3,752 | 5,280 | 6,095 |
+| 4 | 520 | 1,422 | 1,546 |
+| 8 | **271** | 1,455 | **1,451** |
+
+**SHARED r=8 에서 writer 가 있는 곳** (표본 330)
+- 상태: `WAITING` (AQS Condition) 78.8% · `RUNNABLE` 18.2% · `ReentrantLock` 대기 3.0%.
+- 맨 위 sqlol 프레임: `PagedMemory.await` 83% — 즉 wasm `memory.atomic.wait32` (게스트 pthread 뮤텍스의 futex 대기).
+  `JvmVfsLocks`·`dbGate` 쪽 대기는 거의 없다 (`JvmVfsLocks.shmLock` < 1%).
+- 원자 대기의 C 호출 사슬 (`__pthread_mutex_lock`/`pthreadMutexEnter` 아래):
+  - `pcache1Fetch < getPageNormal < btreeBeginTrans < sqlite3BtreeBeginTrans` 39.7%
+  - `pcache1Fetch < getPageNormal < getAndInitPage < moveToRoot` 19.4%
+  - `pcache1Unpin < sqlite3PcacheCleanAll < sqlite3PagerCommitPhaseOne` 8.2%
+  - `pcache1Unpin < sqlite3PcacheRelease < btreeReleaseAllCursorPages` 7.3%
+  - `pcache1Unpin < … < vdbeCommit` 2.7%, `pcache1Truncate < … pager_end_transaction` 등
+- reader-0 도 63~79% 를 같은 곳(`pcache1Unpin`·`pcache1Fetch`·`pcache1Truncate`)에서 기다린다.
+
+**결론 후보 (검증된 사실 + 해석)**
+- 사실: writer 는 **pcache1 의 뮤텍스**에서 굶는다. SQLite 는 `SQLITE_ENABLE_MEMORY_MANAGEMENT` 가 정의되면 pcache1 을 무조건
+  "통합 캐시(mode-2)" 로 쓴다 (`sqlite3.c` `pcache1Init`: `#if defined(SQLITE_ENABLE_MEMORY_MANAGEMENT) pcache1.separateCache = 0;`).
+  그러면 한 SQLite 인스턴스(= SHARED 런타임 하나)의 모든 커넥션이 페이지 캐시 그룹 하나와 그 뮤텍스(LRU) 하나를 같이 쓴다.
+  읽기 8개가 점 조회마다 Fetch/Unpin 으로 그 뮤텍스를 잡고 놓으니, 트랜잭션마다 여러 번 잡아야 하는 writer 가 밀린다.
+- 실험: build.sh 에서 `-DSQLITE_ENABLE_MEMORY_MANAGEMENT` 만 빼고 다시 빌드하면 (실험용 사본, 저장소엔 안 올림)
+  SHARED r=8 writer 가 271 → **1,451 tx/s** 로 PER_CONNECTION(1,455~1,734)과 같아지고, writer 의 원자 대기가 0 이 된다.
+  읽기도 15.4k → 16.8k q/s 로 줄지 않는다. PER_CONNECTION 은 인스턴스가 커넥션마다 따로라 원래 이 뮤텍스를 나누지 않는다.
+- 그 뒤에 남는 것 (두 모드 같음): writer 의 ~20% 가 `ReentrantLock` 대기 — `JvmVfsLocks.shmLock:115` 와
+  `JvmPageCache$CachedFile.write:74` 쪽, 그리고 `HostFiles.sync` (fsync) 22~30%. 1w+8r 이 1w+0r 의 1/4 인 건 이쪽 몫.
+- 판단할 것 (Windows 쪽): `ENABLE_MEMORY_MANAGEMENT` 를 빼면 `sqlite3_release_memory()` 가 아무것도 안 한다.
+  §17 고정 C 힙(memsys5)의 soft heap limit 이 페이지 캐시를 줄이는 동작이 그 함수·통합 캐시에 기대는지 확인이 필요하다
+  (`sqlite3_soft_heap_limit64` 자체는 이 옵션 없이도 동작한다). 다른 길은 옵션은 두고 SHARED 에서만 `SQLITE_CONFIG_PCACHE2` 로 갈라 쓰기 등.
+- 1·3차 벤치의 SHARED 1w+8r (620~860 tx/s) 와 이 프로브 수치가 다른 건 writer 부하 모양 차이 (벤치는 INSERT 1,000건을 끝까지, 프로브는 8초간 쉬지 않고).
