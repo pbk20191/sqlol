@@ -37,7 +37,7 @@ internal class IsolatedWalGroup(
             // 소유 락을 잡은 뒤의 실패는 전부 여기서 되돌린다 (아니면 이 JVM 안에서 그 DB 를 다시 못 연다)
             HostFileOwners.pin(mainFile, shared)
             Files.createDirectories(tmp)
-            JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), 0, null, 0, shared, linearMemory).use { rt ->   // 파일 선-생성 + WAL 영속화
+            JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), 0, null, 0, shared, true, linearMemory).use { rt ->   // 파일 선-생성 + WAL 영속화
                 val db = rt.openDb(guestPath)
                 rt.exec(db, "PRAGMA journal_mode=WAL")
                 rt.closeDb(db)
@@ -49,7 +49,7 @@ internal class IsolatedWalGroup(
 
     fun connect(): Connection {
         check(!closed.get()) { "group closed" }
-        val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), 0, null, yieldEveryOps, shared, linearMemory)
+        val rt = JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), 0, null, yieldEveryOps, shared, true, linearMemory)
         try {
             // 기본 모드와 같은 실행 경로: 워커(child 인스턴스 + 그 WAL 커넥션, busy_timeout=5000)를 쓴다.
             // 다른 점은 그 워커가 기대는 메모리가 이 커넥션 전용이라는 것뿐.

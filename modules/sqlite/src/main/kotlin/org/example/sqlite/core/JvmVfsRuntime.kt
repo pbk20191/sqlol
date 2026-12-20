@@ -64,13 +64,15 @@ internal class JvmVfsRuntime(
     executor: ExecutorService?,
     val yieldEveryOps: Int,
     /**
-     * null = 기본 모드 (커넥션들이 이 런타임의 공유 memory 0 하나를 같이 쓴다).
-     * 아니면 커넥션별 메모리 모드(§21): 이 런타임이 커넥션 하나이고, 락·wal-index 원본·페이지 캐시만 [shared] 로 나눈다.
+     * 파일 단위 조정 상태 (락·wal-index 원본·페이지 캐시·락 규약, §51) — 같은 파일을 여는 런타임은 모두 같은 것을 받는다.
      */
-    private val shared: SharedVfs?,
+    private val shared: SharedVfs,
+    /**
+     * false = 공유 메모리 모드 (커넥션들이 이 런타임의 memory 0 하나를 child 인스턴스로 같이 쓴다).
+     * true = 커넥션별 메모리 모드(§21): 이 런타임이 커넥션 하나 ([directMain]).
+     */
+    private val perConnection: Boolean,
     val linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
-    /** §32 네이티브 호환 락 (opt-in) — [SqliteOptions.nativeLocking]. */
-    val nativeLocking: Boolean = false,
     /** 커넥션마다 등록할 정적 링크 확장 비트 ([SqliteExtension.bit] 의 OR, §47). */
     val extensions: Int = SqliteExtension.DEFAULT_MASK,
 ) : AutoCloseable {
@@ -82,19 +84,22 @@ internal class JvmVfsRuntime(
         executor: ExecutorService? = null,
         yieldEveryOps: Int = 0,
         linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
-    ) : this(preopens, fixedHeapBytes, executor, yieldEveryOps, null, linearMemory)
+    ) : this(preopens, fixedHeapBytes, executor, yieldEveryOps, SharedVfs(), false, linearMemory)
+
+    /** §32 네이티브 호환 락 — 파일 단위 ([SharedVfs.nativeLocking]). */
+    val nativeLocking: Boolean get() = shared.nativeLocking
 
     /**
      * §24 파일 소유자 — 기본 모드는 이 런타임, 커넥션별 메모리 모드는 같은 파일을 나눠 여는 런타임 묶음([SharedVfs]).
      */
-    internal val fileOwner: Any get() = shared ?: this
+    internal val fileOwner: Any get() = shared
 
     /**
      * 커넥션별 메모리 모드(§21, §36)의 런타임 = 커넥션 하나 → 커넥션을 child 없이 **main 인스턴스에서 직접** 돌린다
      * (child 인스턴스 하나만큼 열기 비용·메모리 절약). main 을 만지는 호출은 [mainLock] 하나로 직렬화되고, 실행 중 문장 취소는
      * export 를 부르지 않고 interrupt 플래그를 직접 쓴다 ([interruptDb]). SQLite 보조 스레드(정렬)는 그대로 child 로 뜬다.
      */
-    internal val directMain: Boolean get() = shared != null
+    internal val directMain: Boolean get() = perConnection
     /**
      * guest 경로 → 호스트 실제 경로 (가장 긴 preopen 접두사 기준). preopen 밖이면 null (WASI 가 어차피 못 연다).
      * §24 소유권 키 — guest 경로는 런타임마다 매핑이 달라 같은 파일을 가리키는지 알 수 없다.
@@ -114,13 +119,13 @@ internal class JvmVfsRuntime(
     val vtYields = java.util.concurrent.atomic.LongAdder()
 
     /** 커넥션별 메모리 모드면 이 런타임의 conn 키 상위 32비트 (파일 핸들 포인터가 메모리마다 겹치므로). */
-    private val connTag: Long = (shared?.nextRuntimeId() ?: 0).toLong() shl 32
+    private val connTag: Long = shared.nextRuntimeId().toLong() shl 32
     private fun conn(raw: Long): Long = connTag or (raw and 0xffffffffL)
 
     /**
      * linear memory (§25, §29, §31) — [LinearMemory] 참고. [PagedMemory] + 페이지 백엔드. 둘 다 절대 인덱스 벌크 + 락 없는 VarHandle 원자 연산.
      */
-    val mem: Memory = MemoryLimits(if (shared == null) INITIAL_PAGES else ISOLATED_INITIAL_PAGES, MAX_PAGES, true).let {
+    val mem: Memory = MemoryLimits(if (perConnection) ISOLATED_INITIAL_PAGES else INITIAL_PAGES, MAX_PAGES, true).let {
         when (linearMemory) {
             LinearMemory.DIRECT_BUFFER -> PagedMemory(it, BufferPage.direct())
             LinearMemory.HEAP -> PagedMemory(it, HeapPages.heap())   // §39: 21 = byte[], 22+ = long[] 세그먼트
@@ -235,7 +240,7 @@ internal class JvmVfsRuntime(
      */
     private val spawnLock = ReentrantLock()
 
-    internal val locks = (shared?.locks ?: JvmVfsLocks()).also { l ->
+    internal val locks = shared.locks.also { l ->
         // §32 바깥 단: 커넥션별 모드면 런타임들이 같은 locks 를 나누므로 처음 한 번만 (preopens 가 같다)
         if (nativeLocking) synchronized(l) { if (l.outer == null) l.outer = ProcessLocks(::hostPathOf) }
     }
@@ -256,10 +261,10 @@ internal class JvmVfsRuntime(
     private val walIndex = WalIndexShm(
         mem as PagedMemory,
         (shmBytesForTest ?: SHM_BYTES) / Page.SIZE,
-        if (nativeLocking) FileShmSource(::hostPathOf, this.executor) else shared?.shmPages ?: HeapShmPages(),
+        if (nativeLocking) FileShmSource(::hostPathOf, this.executor) else shared.shmPages,
     )
     internal fun walIndexPagesForTest(): List<Page> = walIndex.sharedPages()
-    internal val shmPagesForTest: HeapShmPages? get() = shared?.shmPages
+    internal val shmPagesForTest: HeapShmPages get() = shared.shmPages
     val workerErrors = ConcurrentLinkedQueue<Throwable>()
 
     /** 하이브리드 디스패처가 진짜 spawn 으로 위임한 횟수 (child 내부 pthread_create — 예: sorter 보조 스레드). */
@@ -287,7 +292,7 @@ internal class JvmVfsRuntime(
     val callbacks = JvmCallbacks()
 
     /** JVM 힙 페이지 캐시 (os_jvm.c `vfs.pc_*` 짝, §16) — 이 런타임의 모든 커넥션이 공유. */
-    val pageCache = shared?.pageCache ?: JvmPageCache()
+    val pageCache = shared.pageCache
 
     /**
      * child 인스턴스의 [CallbackEnv] — 브리지가 child 마다 첫 UDF 호출 때 `host.env` 로 1회 받아 자기 전역에 둔다 (§19).

@@ -167,6 +167,22 @@ data class SqliteOptions @JvmOverloads constructor(
         require(yieldEveryOps >= 0) { "yieldEveryOps must be >= 0" }
     }
 
+    /**
+     * 파일 단위 옵션 (§51) — 한 파일의 모든 커넥션이 같아야 한다: 락 규약([locking]), JVM 페이지 캐시([jvmPageCache], 파일마다 하나),
+     * 임시 저장소([tempStore]), ATTACH 디렉터리([attachDirs], 락 경로 해석이 파일 단위). 나머지는 런타임(커넥션) 단위라
+     * [SqliteDataSource.getConnection] 에 커넥션마다 다르게 줄 수 있다.
+     */
+    internal fun fileLevel(): List<Any?> =
+        listOf(locking, jvmPageCache, tempStore, attachDirs.map { it.toAbsolutePath().normalize() })
+
+    /** 파일 단위 옵션 중 [other] 와 다른 것 (이름=이쪽/저쪽) — 비면 같다. */
+    internal fun fileLevelDiff(other: SqliteOptions): List<String> = buildList {
+        if (locking != other.locking) add("locking=$locking/${other.locking}")
+        if (jvmPageCache != other.jvmPageCache) add("jvmPageCache=$jvmPageCache/${other.jvmPageCache}")
+        if (tempStore != other.tempStore) add("tempStore=$tempStore/${other.tempStore}")
+        if (fileLevel()[3] != other.fileLevel()[3]) add("attachDirs=$attachDirs/${other.attachDirs}")
+    }
+
     companion object {
         /**
          * [attachDirs] 안의 호스트 파일을 `ATTACH` 할 때 쓸 guest 경로. POSIX 는 호스트 절대 경로 그대로,

@@ -36,7 +36,7 @@ class IsolatedWalBenchTest {
 
     private class SharedMode(dir: java.nio.file.Path) : Mode {
         override val name = "공유"
-        private val h = SqliteDataSource.openRuntimeHandle(dir, "b.db", linearMemory = benchMem)
+        private val h = SqliteDataSource.openRuntimeHandle(dir, "b.db", SqliteOptions(linearMemory = benchMem))
         override fun connect(): Conn {
             val w = h.rt.newWorker(h.guestPath)
             return object : Conn {

@@ -94,8 +94,8 @@ class SqliteWal private constructor(
             try {
                 // newWorker 가 런타임의 spawn 락으로 하나씩 만든다 (§9: 동시 open/WAL/memory.grow 경합 방지)
                 repeat(readers + 1) {
-                    val crt = h.connectionRuntime()
-                    if (crt !== h.rt) owned += crt
+                    val (crt, own) = h.connectionRuntime()
+                    if (own) owned += crt
                     spawned += crt.newWorker(h.guestPath)
                     options.cacheSizeKiB?.let { kib -> spawned.last().run("PRAGMA cache_size=-$kib", isQuery = false) }
                 }

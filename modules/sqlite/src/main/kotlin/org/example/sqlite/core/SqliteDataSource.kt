@@ -49,36 +49,61 @@ class SqliteDataSource private constructor(
         rt.pageCache.enabled = options.jvmPageCache   // §37: NATIVE 락도 wal-index 로 일관성 판정
     }
 
-    /** 커넥션 생성 — 워커를 그때그때 spawn (open+WAL+warmup 완료 후 반환). */
-    fun getConnection(): SqliteConnection {
+    /** 커넥션 생성 — 워커를 그때그때 spawn (open+WAL+warmup 완료 후 반환). 이 DataSource 의 옵션을 쓴다. */
+    fun getConnection(): SqliteConnection = connect(null)
+
+    /**
+     * 이 커넥션만의 런타임 옵션으로 연다 (§51) — [SqliteOptions.memoryMode]·[SqliteOptions.linearMemory]·
+     * [SqliteOptions.fixedHeapMiB]·[SqliteOptions.yieldEveryOps]·[SqliteOptions.extensions]·[SqliteOptions.executor]·
+     * [SqliteOptions.cacheSizeKiB] 는 커넥션마다 달라도 된다 (같은 파일의 락·wal-index·페이지 캐시는 하나를 같이 쓴다).
+     * 파일 단위 옵션(`locking`·`jvmPageCache`·`tempStore`·`attachDirs`)은 이 DataSource 의 것과 같아야 한다 —
+     * 다르면 [IllegalArgumentException].
+     */
+    fun getConnection(options: SqliteOptions): SqliteConnection = connect(options)
+
+    private fun connect(requested: SqliteOptions?): SqliteConnection {
         check(!closed.get()) { "DataSource closed" }
-        // §27 커넥션별 메모리 모드면 커넥션마다 런타임 하나 (커넥션이 소유, close 때 함께 닫힘)
-        val crt = handle.connectionRuntime()
+        val o = requested?.also(::checkFileLevel) ?: options
+        // 커넥션별 메모리 모드면 커넥션마다 런타임 하나 (커넥션이 소유, close 때 함께 닫힘)
+        val (crt, owned) = handle.connectionRuntime(RuntimeSpec.of(o), o.executor)
         val con = try {
-            SqliteConnection(this, crt, crt.newWorker(handle.guestPath), ownsRuntime = crt !== rt)
+            SqliteConnection(this, crt, crt.newWorker(handle.guestPath), ownsRuntime = owned)
         } catch (t: Throwable) {
-            if (crt !== rt) runCatching { crt.close() }
+            if (owned) runCatching { crt.close() }
             throw t
         }
         connections += con
         // close() 와 경합했으면 방금 만든 커넥션은 close() 의 스냅샷에 빠졌을 수 있다 → 직접 닫는다.
         if (closed.get()) { con.close(); error("DataSource closed") }
-        options.cacheSizeKiB?.let { kib ->
+        o.cacheSizeKiB?.let { kib ->
             runCatching { con.execute("PRAGMA cache_size=-$kib") }.onFailure { con.close(); throw it }
         }
         return con
+    }
+
+    /** 파일 단위 옵션은 파일마다 하나 — `:memory:` 는 커넥션마다 사유 DB 라 보지 않는다. */
+    private fun checkFileLevel(requested: SqliteOptions) {
+        if (handle.ownerLock == null) return
+        val diff = options.fileLevelDiff(requested)
+        require(diff.isEmpty()) {
+            "파일 단위 옵션은 이 DataSource 와 같아야 한다 (같은 파일의 락·wal-index·페이지 캐시를 같이 쓴다): " +
+                diff.joinToString { it.replace('/', '→') } + " (열린 값→요청 값)"
+        }
     }
 
     /**
      * 저수준 커넥션 (§42) — `sqlite3*` 하나를 stmt 핸들 수준(prepare/step/bind/column, 콜백 레지스트리, backup)으로 직접 다룬다.
      * JDBC 드라이버 같은 바인딩용: 일반 사용은 [getConnection]. 닫으면 워커가 내려가고, DataSource 를 닫으면 남은 포트도 닫힌다.
      * @param onClose 포트가 닫힌 뒤 한 번 (워커 정지 후) — 예: 공유 캐시의 refcount 반납.
+     * @param options 이 포트만의 런타임 옵션 (§51, [getConnection] 과 같은 규칙). null = 이 DataSource 의 옵션.
+     *   [SqliteOptions.cacheSizeKiB] 는 포트에선 쓰지 않는다 (드라이버가 PRAGMA 로).
      */
     @JvmOverloads
-    fun openPort(readOnly: Boolean = false, onClose: Runnable? = null): WorkerDbPort {
+    fun openPort(readOnly: Boolean = false, onClose: Runnable? = null, options: SqliteOptions? = null): WorkerDbPort {
         check(!closed.get()) { "DataSource closed" }
+        val o = options?.also(::checkFileLevel) ?: this.options
         lateinit var port: WorkerDbPort
-        port = handle.spawnPort(readOnly) { try { ports -= port } finally { onClose?.run() } }
+        port = handle.spawnPort(readOnly, RuntimeSpec.of(o), o.executor) { try { ports -= port } finally { onClose?.run() } }
         ports += port
         if (closed.get()) { port.close(); error("DataSource closed") }
         return port
@@ -120,8 +145,10 @@ class SqliteDataSource private constructor(
     }
 
     /**
-     * 런타임 수명의 **유일한 주인** — [SqliteDataSource]·[SqliteWal] 이 이것 하나로 연다/닫는다.
-     * close 순서: 런타임(WASI·spawn 실행기) → 단독 소유 락 → 임시 저장소. 앞 단계가 실패해도 뒤는 반드시 돈다.
+     * 런타임 묶음 (§51) — 한 파일(또는 `:memory:` 묶음)의 [SharedVfs] 하나 위에 런타임 여럿:
+     * [rt] (이 DataSource 의 옵션, 파일 준비·통계용), 공유 메모리 모드 런타임은 [RuntimeSpec] 마다 하나([groups], 커넥션 여럿이 child 로),
+     * 커넥션별 모드는 커넥션마다 하나(커넥션이 소유). 수명의 **유일한 주인** — [SqliteDataSource]·[SqliteWal] 이 이것으로 연다/닫는다.
+     * close 순서: 런타임들(WASI·spawn 실행기) → 단독 소유 락 → 임시 저장소. 앞 단계가 실패해도 뒤는 반드시 돈다.
      */
     internal class RuntimeHandle(
         internal val rt: JvmVfsRuntime,
@@ -131,27 +158,42 @@ class SqliteDataSource private constructor(
         private val deleteTmpOnClose: Boolean,
         private val tmpFs: java.nio.file.FileSystem? = null,   // TempStore.JVM_HEAP 의 인메모리 FS
         private val mainFile: Path? = null,                    // §24 소유권 pin (null = :memory:)
-        val memoryMode: MemoryMode,
-        /** §27 커넥션별 메모리 모드면 커넥션 런타임을 만드는 법 (null = 공유 모드, 모든 커넥션이 [rt]). */
-        private val perConnection: (() -> JvmVfsRuntime)? = null,
+        private val shared: SharedVfs,
+        private val preopens: Map<String, Path>,
+        private val base: RuntimeSpec,
+        private val baseExecutor: java.util.concurrent.ExecutorService?,
     ) {
         private val closed = AtomicBoolean(false)
+        private val connRuntimes = ConcurrentHashMap.newKeySet<JvmVfsRuntime>()
+        /** [rt] 와 다른 설정의 공유 메모리 모드 런타임 — 설정마다 하나, 핸들과 같이 닫힌다. */
+        private val groups = HashMap<RuntimeSpec, JvmVfsRuntime>()
 
-        /** 새 커넥션이 쓸 런타임 — 공유 모드는 [rt], 커넥션별 모드는 새 런타임(호출측이 소유·close). */
-        internal fun connectionRuntime(): JvmVfsRuntime {
+        internal fun newRuntime(spec: RuntimeSpec, executor: java.util.concurrent.ExecutorService?) =
+            JvmVfsRuntime(preopens, spec.fixedHeapMiB * 1024 * 1024, executor, spec.yieldEveryOps, shared,
+                spec.memoryMode.perConnection, spec.linearMemory, spec.extensions)
+
+        /**
+         * 새 커넥션이 쓸 런타임과, 호출측이 그것을 소유(close)하는지.
+         * 커넥션별 모드 = 새 런타임(소유), 공유 모드 = [base] 와 같으면 [rt], 아니면 설정별 공용 런타임 (실행기는 처음 만든 쪽 것).
+         */
+        internal fun connectionRuntime(spec: RuntimeSpec = base, executor: java.util.concurrent.ExecutorService? = baseExecutor): Pair<JvmVfsRuntime, Boolean> {
             check(!closed.get()) { "runtime closed" }
-            val f = perConnection ?: return rt
-            return f().also { r -> connRuntimes += r; r.onClose = { connRuntimes -= r } }
+            if (spec.memoryMode.perConnection)
+                return newRuntime(spec, executor).also { r -> connRuntimes += r; r.onClose = { connRuntimes -= r } } to true
+            if (spec == base) return rt to false
+            return synchronized(groups) {
+                check(!closed.get()) { "runtime closed" }
+                groups.getOrPut(spec) { newRuntime(spec, executor) }
+            } to false
         }
 
-        private val connRuntimes = ConcurrentHashMap.newKeySet<JvmVfsRuntime>()
+        /** 지금 살아 있는 이 핸들의 런타임 전부 — 진단·측정용. */
+        internal fun runtimes(): List<JvmVfsRuntime> =
+            listOf(rt) + synchronized(groups) { groups.values.toList() } + connRuntimes.filterNot { it.isClosed }
 
-        /** 지금 살아 있는 이 핸들의 런타임 전부 (기본 런타임 + 커넥션별 모드의 커넥션 런타임) — 진단·측정용. */
-        internal fun runtimes(): List<JvmVfsRuntime> = listOf(rt) + connRuntimes.filterNot { it.isClosed }
-
-        fun spawnPort(readOnly: Boolean, release: Runnable): WorkerDbPort {
-            val crt = connectionRuntime()
-            if (crt === rt) return WorkerDbPort.spawn(rt, guestPath, readOnly, hostTmp, release)
+        fun spawnPort(readOnly: Boolean, spec: RuntimeSpec, executor: java.util.concurrent.ExecutorService?, release: Runnable): WorkerDbPort {
+            val (crt, owned) = connectionRuntime(spec, executor)
+            if (!owned) return WorkerDbPort.spawn(crt, guestPath, readOnly, hostTmp, release)
             return try {
                 WorkerDbPort.spawn(crt, guestPath, readOnly, hostTmp) {
                     try { release.run() } finally { crt.close() }
@@ -165,6 +207,7 @@ class SqliteDataSource private constructor(
         fun close() {
             if (!closed.compareAndSet(false, true)) return
             try {
+                synchronized(groups) { groups.values.toList().also { groups.clear() } }.forEach { runCatching { it.close() } }
                 rt.close()
             } finally {
                 mainFile?.let { HostFileOwners.unpin(it, rt.fileOwner) }
@@ -178,59 +221,55 @@ class SqliteDataSource private constructor(
         }
     }
 
+    /** 런타임(= wasm 메모리 하나)을 만드는 설정 — 커넥션마다 달라도 되는 옵션 (§51). 실행기는 넣지 않는다 (객체 동일성). */
+    internal data class RuntimeSpec(
+        val memoryMode: MemoryMode,
+        val linearMemory: LinearMemory,
+        val fixedHeapMiB: Int,
+        val yieldEveryOps: Int,
+        val extensions: Int,
+    ) {
+        companion object {
+            fun of(o: SqliteOptions) = RuntimeSpec(o.memoryMode, o.linearMemory ?: o.memoryMode.defaultLinearMemory(),
+                o.fixedHeapMiB ?: 0, o.yieldEveryOps, SqliteExtension.mask(o.extensions))
+        }
+    }
+
     companion object {
         /**
          * 커넥션(포트)마다 자기만의 `:memory:` DB 를 갖는 DataSource (§42) — 서로 공유하지 않는다 (SQLite 기본 `:memory:` 시맨틱).
-         * 파일·락이 없으므로 [SqliteOptions] 중 [SqliteOptions.memoryMode]·[SqliteOptions.cacheSizeKiB]·[SqliteOptions.jvmPageCache] 만 쓴다.
+         * 파일이 없으므로 파일 단위 옵션(락·임시 저장소·ATTACH)은 쓰지 않는다.
          */
         @JvmStatic
         @JvmOverloads
         fun inMemory(options: SqliteOptions = SqliteOptions()): SqliteDataSource =
-            SqliteDataSource(openMemoryHandle(options.memoryMode), options)
+            SqliteDataSource(openMemoryHandle(options), options)
 
         /**
          * 파일 런타임 + 준비 공통 경로 ([SqliteWal] 과 공유):
          * **단독 소유 락([DbOwnerLock]) 선획득** → "/db"(데이터) + "/tmp"(sorter PMA 스필·VACUUM·
          * 임시 테이블) preopen → 파일 선-생성 + WAL 영속화 (동시 생성/wal-index 초기화 경합 방지).
+         * 파일 단위 상태([SharedVfs])는 여기서 하나 만들고, 런타임은 [RuntimeHandle.connectionRuntime] 이 설정대로 붙인다 (§51).
          */
-        /** 옵션 → 런타임. [SqliteDataSource]·[SqliteWal] 이 모두 이리로 와서 옵션이 경로마다 달리 빠지지 않는다 (§48). */
-        internal fun openRuntimeHandle(hostDir: Path, fileName: String, options: SqliteOptions): RuntimeHandle =
-            openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.executor, options.yieldEveryOps,
-                options.attachDirs, options.linearMemory, options.memoryMode, options.locking == Locking.NATIVE,
-                SqliteExtension.mask(options.extensions),
-            ).also { it.rt.pageCache.enabled = options.jvmPageCache }
-
-        internal fun openRuntimeHandle(
-            hostDir: Path,
-            fileName: String,
-            tempStore: TempStore = TempStore.DISK,
-            fixedHeapMiB: Int = 0,
-            executor: java.util.concurrent.ExecutorService? = null,
-            yieldEveryOps: Int = 0,
-            attachDirs: List<Path> = emptyList(),
-            linearMemory: LinearMemory? = null,
-            memoryMode: MemoryMode = MemoryMode.default(),
-            nativeLocking: Boolean = Locking.default() == Locking.NATIVE,
-            extensions: Int = SqliteExtension.DEFAULT_MASK,
-        ): RuntimeHandle {
+        internal fun openRuntimeHandle(hostDir: Path, fileName: String, options: SqliteOptions = SqliteOptions()): RuntimeHandle {
+            val nativeLocking = options.locking == Locking.NATIVE
             val ownerLock = DbOwnerLock.acquire(hostDir, fileName, shared = nativeLocking)
             var tmpFs: java.nio.file.FileSystem? = null
             try {
-                val tmp = when (tempStore) {
+                val tmp = when (options.tempStore) {
                     TempStore.DISK -> hostDir.resolve(".tmp").also { Files.createDirectories(it) }
                     TempStore.JVM_HEAP -> heapTmpDir().also { tmpFs = it.fileSystem }
                 }
                 // ATTACH 허용 디렉터리 (§24): guest 경로 = 호스트 절대 경로 그대로 → `ATTACH '/abs/dir/x.db'` 가 그대로 통한다
-                val attach = attachDirs.associate { d -> SqliteOptions.attachPath(d) to d.toAbsolutePath().normalize() }
+                val attach = options.attachDirs.associate { d -> SqliteOptions.attachPath(d) to d.toAbsolutePath().normalize() }
                 val preopens = mapOf("/db" to hostDir, "/tmp" to tmp) + attach
-                val mem = linearMemory ?: memoryMode.defaultLinearMemory()
-                // §27 커넥션별: 모든 런타임이 같은 SharedVfs(락·wal-index 원본·페이지 캐시·파일 소유자)를 쓴다
-                val shared = if (memoryMode.perConnection) SharedVfs() else null
-                fun newRt() = JvmVfsRuntime(preopens, fixedHeapMiB * 1024 * 1024, executor, yieldEveryOps, shared, mem, nativeLocking, extensions)
-                val rt = newRt()
+                val shared = SharedVfs(nativeLocking).also { it.pageCache.enabled = options.jvmPageCache }
+                val spec = RuntimeSpec.of(options)
+                val rt = JvmVfsRuntime(preopens, spec.fixedHeapMiB * 1024 * 1024, options.executor, spec.yieldEveryOps, shared,
+                    spec.memoryMode.perConnection, spec.linearMemory, spec.extensions)
                 val mainFile = hostDir.resolve(fileName)
                 try {
-                    HostFileOwners.pin(mainFile, rt.fileOwner)   // 이 런타임(묶음)의 자기 파일 — 다른 런타임의 ATTACH 를 막는다
+                    HostFileOwners.pin(mainFile, rt.fileOwner)   // 이 파일 묶음의 자기 파일 — 다른 DataSource 의 ATTACH 를 막는다
                     val guestPath = "/db/$fileName"
                     val init = rt.openDb(guestPath)
                     val mode = rt.scalarText(init, "PRAGMA journal_mode=WAL")
@@ -238,7 +277,7 @@ class SqliteDataSource private constructor(
                     check(!nativeLocking || mode.equals("wal", ignoreCase = true)) { "Locking.NATIVE 는 WAL 전용: journal_mode=$mode" }
                     rt.closeDb(init)
                     return RuntimeHandle(rt, guestPath, tmp, ownerLock, deleteTmpOnClose = false, tmpFs = tmpFs, mainFile = mainFile,
-                        memoryMode = memoryMode, perConnection = if (shared != null) ::newRt else null)
+                        shared = shared, preopens = preopens, base = spec, baseExecutor = options.executor)
                 } catch (t: Throwable) {
                     HostFileOwners.unpin(mainFile, rt.fileOwner)
                     runCatching { rt.close() }
@@ -256,15 +295,16 @@ class SqliteDataSource private constructor(
             HeapFileSystem.create().getPath("/tmp").also { Files.createDirectories(it) }
 
         /** `:memory:` 런타임 — 워커별 사유 인메모리 DB. backup/restore 중계용 "/tmp" preopen. */
-        internal fun openMemoryHandle(memoryMode: MemoryMode): RuntimeHandle {
+        internal fun openMemoryHandle(options: SqliteOptions = SqliteOptions()): RuntimeHandle {
             val tmp = Files.createTempDirectory("sqlite-jvm-mem")
             try {
-                val shared = if (memoryMode.perConnection) SharedVfs() else null
-                val mem = memoryMode.defaultLinearMemory()
-                fun newRt() = JvmVfsRuntime(mapOf("/tmp" to tmp), 0, null, 0, shared, mem)
-                val rt = newRt()
+                val shared = SharedVfs().also { it.pageCache.enabled = options.jvmPageCache }
+                val spec = RuntimeSpec.of(options)
+                val preopens = mapOf("/tmp" to tmp)
+                val rt = JvmVfsRuntime(preopens, spec.fixedHeapMiB * 1024 * 1024, options.executor, spec.yieldEveryOps, shared,
+                    spec.memoryMode.perConnection, spec.linearMemory, spec.extensions)
                 return RuntimeHandle(rt, ":memory:", tmp, ownerLock = null, deleteTmpOnClose = true,
-                    memoryMode = memoryMode, perConnection = if (shared != null) ::newRt else null)
+                    shared = shared, preopens = preopens, base = spec, baseExecutor = options.executor)
             } catch (t: Throwable) {
                 runCatching { Files.deleteIfExists(tmp) }
                 throw t

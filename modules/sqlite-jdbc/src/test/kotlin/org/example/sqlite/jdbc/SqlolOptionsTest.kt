@@ -60,26 +60,28 @@ class SqlolOptionsTest {
     }
 
     @Test
-    fun `같은 파일 - 다른 옵션을 지정하면 거절, 지정 안 하면 합류`() {
+    fun `같은 파일 - 런타임 옵션은 커넥션마다 달라도 되고, 파일 단위 옵션이 다르면 거절`() {
         val db = Files.createTempDirectory("sqlolopt-mix").resolve("a.db")
+        fun count(c: java.sql.Connection) = c.createStatement().use { st -> st.executeQuery("SELECT count(*) FROM t").let { it.next(); it.getInt(1) } }
         DriverManager.getConnection("jdbc:sqlite:$db?sqlol.memoryMode=SHARED").use { a ->
             a.createStatement().use { it.executeUpdate("CREATE TABLE t(x)") }
-            val e = assertFailsWith<SQLException> { DriverManager.getConnection("jdbc:sqlite:$db?sqlol.memoryMode=PER_CONNECTION").close() }
-            assertTrue(e.message!!.contains("다른 sqlol 옵션"), e.message)
-            DriverManager.getConnection("jdbc:sqlite:$db?sqlol.memoryMode=shared").use { b ->   // 같은 옵션 (대소문자 무관)
+            // 메모리 모드·선형 메모리·확장이 다른 커넥션이 같은 파일을 같이 쓴다 (§51)
+            DriverManager.getConnection("jdbc:sqlite:$db?sqlol.memoryMode=PER_CONNECTION").use { b ->
                 b.createStatement().use { it.executeUpdate("INSERT INTO t VALUES(1)") }
+                assertEquals(1, count(a))
+                DriverManager.getConnection("jdbc:sqlite:$db?sqlol.memoryMode=SHARED&sqlol.linearMemory=DIRECT_BUFFER&sqlol.extensions=NONE").use { c ->
+                    a.createStatement().use { it.executeUpdate("INSERT INTO t VALUES(2)") }
+                    assertEquals(2, count(b)); assertEquals(2, count(c))
+                    assertFailsWith<SQLException> { c.createStatement().use { it.executeQuery("SELECT uuid()").close() } }   // 확장 NONE
+                }
             }
-            // 실행기만 다르면 같은 옵션으로 본다 (먼저 연 쪽 것을 쓴다)
-            java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor().use { ex ->
-                val p = Properties().apply { this["sqlol.memoryMode"] = "SHARED"; this["sqlol.executor"] = ex }
-                DriverManager.getConnection("jdbc:sqlite:$db", p).close()
-            }
-            DriverManager.getConnection("jdbc:sqlite:$db").use { c ->   // 지정 안 함 → 합류
-                assertEquals(1, c.createStatement().use { st -> st.executeQuery("SELECT count(*) FROM t").let { it.next(); it.getInt(1) } })
-            }
+            // 파일 단위 옵션이 다르면 거절 — 무엇이 다른지 말한다
+            val e = assertFailsWith<SQLException> { DriverManager.getConnection("jdbc:sqlite:$db?sqlol.jvmPageCache=false").close() }
+            assertTrue(e.message!!.contains("jvmPageCache"), e.message)
+            DriverManager.getConnection("jdbc:sqlite:$db").use { c -> assertEquals(2, count(c)) }   // 지정 안 함 → 합류
         }
-        // 다 닫힌 뒤엔 다른 옵션으로 새로 열 수 있다
-        DriverManager.getConnection("jdbc:sqlite:$db?sqlol.memoryMode=PER_CONNECTION").close()
+        // 다 닫힌 뒤엔 다른 파일 단위 옵션으로 새로 열 수 있다
+        DriverManager.getConnection("jdbc:sqlite:$db?sqlol.jvmPageCache=false").close()
     }
 
     @Test

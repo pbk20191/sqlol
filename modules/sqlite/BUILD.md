@@ -2204,3 +2204,26 @@ JDBC `SQLException` errorCode 9). 뮤텍스·join 대기나 체크포인트처�
 `GuestThreadsTest` 의 NATIVE 매핑 인터럽트 테스트는 이제 "플래그가 남고 문장·close 가 정상으로 끝난다" 를 본다.
 
 검증 (Windows 11): sqlite 219 (JDK 25·21) / jdbc 484 (JDK 25·21) / Spring 3, NATIVE sqlite 219 / jdbc 484 — 실패 0.
+
+## §51. 파일마다 조정 상태 하나, 런타임은 커넥션 옵션대로 (2026-12-20)
+
+§48 의 남은 한계 ("같은 파일 = 런타임 하나 = 옵션 하나", 여는 순서에 따라 거절) 를 푼다. 네이티브 SQLite 에서 프로세스에 하나뿐인 것은
+라이브러리가 아니라 파일별 inode 표(락·shm)다. 여기서 그 역할은 [SharedVfs] (락 표·wal-index 공유 페이지·JVM 페이지 캐시) 인데,
+지금까지는 커넥션별 모드에서만 썼고 공유 모드 런타임은 자기 것을 따로 가졌다.
+
+- `SharedVfs` 를 **파일마다 하나, 모든 모드에서** 쓴다. 락 규약(`nativeLocking`)도 여기로 (파일 단위).
+  `JvmVfsRuntime(…, shared: SharedVfs, perConnection: Boolean, …)` — 전엔 `shared == null` 이 곧 공유 모드였다.
+- `RuntimeHandle` 은 그 위에 런타임을 설정(`RuntimeSpec` = memoryMode·linearMemory·fixedHeapMiB·yieldEveryOps·extensions)대로 붙인다:
+  커넥션별 모드 = 커넥션마다 새 런타임(커넥션 소유), 공유 모드 = DataSource 기본 설정이면 `rt`, 아니면 설정마다 하나(핸들과 같이 닫힘).
+  실행기는 설정 키에 넣지 않는다 (객체 동일성 — 공유 모드 런타임은 처음 만든 쪽 실행기를 쓴다).
+- 공개 API: `SqliteDataSource.getConnection(options)`, `openPort(readOnly, onClose, options)`. 파일 단위 옵션
+  (`locking`·`jvmPageCache`·`tempStore`·`attachDirs`) 이 DataSource 와 다르면 `IllegalArgumentException` (무엇이 다른지 말한다).
+  `tempStore`(JVM_HEAP 은 핸들이 FS 를 소유)·`attachDirs`(NATIVE 락의 경로 해석이 첫 런타임 기준) 는 파일 단위로 남겼다.
+- JDBC: `WorkerDbRuntimes` 가 자체 비교를 버리고 core 에 맡긴다 — 런타임 옵션은 커넥션마다 달라도 되고(같은 파일 상태 위에
+  그 설정의 런타임), 파일 단위 옵션이 다르면 SQLException. 옵션을 지정하지 않은 커넥션은 DataSource 옵션으로 합류.
+  앞 예("맨 URL 이 먼저 열면 `memoryMode=SHARED` 가 거절된다") 는 이제 둘 다 열린다.
+- `:memory:` DataSource 도 옵션(fixedHeap·실행기·확장 등)을 그대로 쓴다 (전엔 memoryMode 만).
+
+테스트: `MixedRuntimeTest` (공유/커넥션별 × HEAP/DIRECT 네 설정의 쓰기·읽기 커넥션이 같은 파일에서 동시에 — 합계 불변·integrity_check,
+JVM·NATIVE 락 둘 다), 파일 단위 옵션 거절. jdbc `SqlolOptionsTest` 를 새 규칙으로 (메모리 모드·선형 메모리·확장이 다른 세 커넥션이
+같은 데이터를 보고, `jvmPageCache` 가 다르면 거절).

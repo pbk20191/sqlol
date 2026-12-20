@@ -35,9 +35,11 @@ import java.util.concurrent.ExecutorService
  *
  * 모르는 `sqlol.*` 키·잘못된 값은 [SQLException] — 오타가 조용히 기본값이 되지 않게.
  *
- * 같은 JVM 에서 한 파일은 런타임 하나를 같이 쓴다 (락·wal-index 를 한 곳에서 조정해야 한다 — `locking=NATIVE` 도 다른
- * **프로세스**와의 호환용이지 같은 JVM 의 두 번째 런타임과는 조정되지 않는다). 그래서 이미 열린 파일을 다른 옵션을 **지정해**
- * 열면 [SQLException], 지정하지 않으면 열린 쪽에 합류한다. `executor` 는 비교하지 않는다 (먼저 연 쪽 것을 쓴다).
+ * 같은 JVM 에서 한 파일은 락·wal-index·페이지 캐시를 하나 같이 쓴다 (§51 — `locking=NATIVE` 도 다른 **프로세스**와의
+ * 호환용이지 같은 JVM 의 두 조정 상태끼리는 조정되지 않는다). 그 위의 런타임은 커넥션 옵션대로 만들어지므로:
+ * - 런타임 옵션 (`memoryMode`·`linearMemory`·`fixedHeapMiB`·`yieldEveryOps`·`extensions`·`executor`) 은 커넥션마다 달라도 된다.
+ * - 파일 단위 옵션 (`locking`·`jvmPageCache`·`tempStore`·`attachDirs`) 이 이미 열린 것과 다르면 [SQLException].
+ * - 옵션을 지정하지 않은 커넥션은 열린 쪽 옵션으로 합류한다.
  */
 object SqlolProperties {
     const val PREFIX = "sqlol."
