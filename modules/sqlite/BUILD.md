@@ -1631,14 +1631,14 @@ CREATE) / eponymous 전용 `xCreate=0` / `create()` 를 덮은 모듈용 `xCreat
 - `LinearMemory.DIRECT_BUFFER` = `PagedMemory + BufferPage.direct()`, `HEAP` = `PagedMemory + SegmentPage.heap()`. 바깥 API 그대로.
 - 닫힌 계층: `Page` 생성자가 package-private. `sealed` 는 안 쓴다 — Java sealed 는 `--release 11` 불가, Kotlin sealed 는 같은 컴파일 모듈 제약이
   compat/main 분할과 충돌, JIT 는 sealed(`PermittedSubclasses`)를 devirtualization 에 쓰지 않는다(CHA + 타입 프로파일).
-- 공유 메모리 + 원자 불가 allocator → 생성 시 `UnsupportedOperationException`. 원자 불가 페이지는 원자 메서드 = 일반 접근(비공유 전용).
+- 공유 메모리 + 원자 불가 allocator → 생성 시 `UnsupportedOperationException`. allocator 의 `atomic()` 만 믿지 않고 페이지마다 `Page.atomic()` 확인 (생성자 = 예외, grow = -1). 원자 불가 페이지는 원자 메서드 = 일반 접근(비공유 전용).
 - 페이지 혼합이 가능하다 (`replacePage` 는 지금은 패키지 내부·테스트 전용). `-shm` mmap 이나 커넥션 간 공유 페이지를 꽂는 기반 — 미구현.
 - 줄 수: 1149 → 1031 (Page 구현 셋이 메서드 목록을 각자 가져서 기대보다 덜 줄었다; 공통 로직은 한 곳).
 
-**검증**: `PagedMemoryTest` 11개 — 공유 가능한 allocator 마다(direct, SegmentPage, 이 JVM 에서 되면 heap/ArrayPage) 병렬 벌크 경합,
+**검증**: `PagedMemoryTest` 12개 — 공유 가능한 allocator 마다(direct, SegmentPage, 이 JVM 에서 되면 heap/ArrayPage) 병렬 벌크 경합,
 좁은/넓은 원자 + 페이지 마지막 정렬 워드, trap·LE·grow, 겹치는 copy 양방향(경계 둘), grow 와 동시 접근, C 문자열(endive 기본과 동등),
 혼합 페이지(Segment/Buffer/Array/Segment) 경계 걸친 값·copy·fill·C 문자열, SegmentPage 크기·정렬 거부, 실제 DB 동시 쓰기.
-전체: sqlite 3모드 각 147 (기존 142 + PagedMemoryTest 11 − 옮겨 온 NioBufferMemoryTest 6) / jdbc 473, 실패 0.
+전체: sqlite 3모드 각 148 (기존 142 + PagedMemoryTest 12 − 옮겨 온 NioBufferMemoryTest 6) / jdbc 473, 실패 0.
 
 **성능 게이트** (`MemoryBackendBenchTest`, JDK 25, 셀마다 3회 중앙값, 기준선 = 변경 전 `7ba1933` 같은 머신 재측정)
 | 셀 | 기준선 ms | PagedMemory ms | 비율 |

@@ -52,7 +52,12 @@ public final class PagedMemory implements Memory {
         this.limits = limits;
         this.alloc = alloc;
         this.pages = new Page[min(limits.maximumPages(), RUNTIME_MAX_PAGES)];
-        for (int i = 0; i < limits.initialPages(); i++) pages[i] = alloc.allocate();
+        for (int i = 0; i < limits.initialPages(); i++) {
+            Page p = alloc.allocate();
+            if (limits.shared() && !p.atomic())
+                throw new UnsupportedOperationException("shared memory needs atomic pages; " + alloc + " returned a non-atomic page");
+            pages[i] = p;
+        }
         this.nPages = limits.initialPages();
     }
 
@@ -79,7 +84,14 @@ public final class PagedMemory implements Memory {
         try {
             int prev = nPages, n = prev + size;
             if (n > maximumPages() || n < prev) return -1;
-            for (int i = prev; i < n; i++) pages[i] = alloc.allocate();
+            Page[] fresh = new Page[size];
+            for (int i = 0; i < size; i++) {
+                fresh[i] = alloc.allocate();
+                // 공유 메모리에 원자 불가 페이지가 조용히 섞이지 않게 (allocator 의 atomic() 만 믿지 않는다).
+                // 예외 대신 -1 — memory.grow 실패는 wasm 의 정상 결과라 Java 예외가 wasm 프레임을 넘지 않는다.
+                if (shared() && !fresh[i].atomic()) return -1;
+            }
+            System.arraycopy(fresh, 0, pages, prev, size);
             nPages = n; // volatile 발행 — 페이지를 다 넣은 뒤
             return prev;
         } finally {

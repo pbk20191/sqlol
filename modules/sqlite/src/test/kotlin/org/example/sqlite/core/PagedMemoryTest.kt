@@ -258,6 +258,22 @@ class PagedMemoryTest {
     }
 
     @Test
+    fun `공유 메모리 - allocator 가 atomic 이라고 해도 원자 불가 페이지는 거부`() {
+        if (ArrayPage.ATOMICS) return
+        var handOut = 0
+        val lying = object : PageAllocator {
+            override fun allocate(): Page = if (handOut++ < 4) SegmentPage.heap().allocate() else ArrayPage.allocator().allocate()
+            override fun atomic() = true
+        }
+        val m = PagedMemory(lim(), lying)                       // 처음 4장은 진짜 원자 페이지
+        assertEquals(-1, m.grow(1), "grow 가 원자 불가 페이지를 받으면 실패")
+        assertEquals(4, m.pages())
+        assertFailsWith<WasmRuntimeException> { m.read(4 * 65536) }
+        handOut = 4
+        assertFailsWith<UnsupportedOperationException> { PagedMemory(MemoryLimits(5, 64, true), lying) }
+    }
+
+    @Test
     fun `SegmentPage - 크기·정렬 위반 거부`() {
         assertFailsWith<IllegalArgumentException> { SegmentPage(java.lang.foreign.MemorySegment.ofArray(ByteArray(65536))) }
         assertFailsWith<IllegalArgumentException> { SegmentPage(java.lang.foreign.MemorySegment.ofArray(LongArray(10))) }
