@@ -1253,7 +1253,7 @@ SQLite 전역 상태·C 힙·WASI fd 표가 커넥션마다 따로라 여러 프
      (스택/TLS 해제, thread list 정리)과 wasi_thread_start 의 락 해제·notify 가 이 스레드에서 돈다 — 예전 워커 VT 가 깨어나 타던 경로와 같다.
      start_args 는 새 스레드 스택 맨 위(SP 시작점)에 있어 그 아래로 자라는 스택이 덮지 않는다.
 - 남는 pthread_create: SQLite 가 스스로 부르는 경우(정렬 보조 스레드, `PRAGMA threads`) — 단명 스레드. 이건 **호출측 실행기를 받을 수 있다**
-  (bring your own thread): `SqliteOptions(guestThreads = executor)` / `JvmVfsRuntime(..., guestThreads)`. null 이면 런타임 소유 가상 스레드
+  (bring your own thread): `SqliteOptions(executor = …)` (§45 에서 guestThreads → executor: ExecutorService) / `JvmVfsRuntime(..., executor)`. null 이면 런타임 소유 가상 스레드
   실행기(이름 `sqlite-guest-N`, close 때 닫음), 넘긴 실행기는 닫지 않는다. SQLite 가 pthread_join 으로 기다리므로 작업이 끝까지 동시에
   돌 수 있어야 한다 (caller-runs·꽉 찬 고정 풀은 교착). 실행기가 거절하면 그 spawn 은 EAGAIN 으로 실패하고 SQLite 는 보조 스레드 없이
   계속한다 (`GuestThreadsTest`). guest pthread_create 안(__tl_lock 구간)이라 실행기 예외는 wasm 으로 흘리지 않고 음수 반환.
@@ -2023,3 +2023,21 @@ NATIVE 락은 세 셀 모두 쓰기 4.3~5.9k tx/s·읽기 76~108k q/s — 프로
   공유가 필요한 wal-index 는 §41 의 페이지 교체가 C 수정 없이 같은 효과를 낸다.
 - SHARED 전용 메모리 성장 테스트 3개(FixedHeap·HeapTempStore·JvmPageCache)는 기본값에 기대지 않고 SHARED 를 명시.
 - 검증: 기본 sqlite 199 / JDK 21 199 / jdbc 473, `-Dsqlol.memoryMode=SHARED` sqlite 199 / jdbc 473.
+
+## §45. 실행기 옵션 — 정렬 보조 스레드 + `-shm` 매핑 (2026-12-20)
+
+`-shm` 매핑을 숨은 스레드(처음엔 상주 단일 스레드 executor, 잠깐 호출마다 가상 스레드)에서 하던 것을 **드러난 옵션**으로.
+
+- `SqliteOptions.guestThreads: Executor?` → **`executor: ExecutorService?`**. 쓰임 둘: ① `PRAGMA threads` 정렬 보조 스레드 (guest
+  `pthread_create`, §22) ② `Locking.NATIVE` 의 wal-index 영역 매핑. null = 런타임마다 가상 스레드 실행기(`sqlite-guest-N`)를 만들고
+  close 에서 닫는다 (실행기 소유를 `SpawnWorkerHandle` 에서 `JvmVfsRuntime` 으로 옮김). 넘긴 실행기는 닫지 않는다.
+- 왜 호출 스레드에서 매핑하지 않나: `FileChannel.map` 은 인터럽트되면 채널을 닫는다. 그 채널은 프로세스가 같이 쓰는 `-shm` 엔트리라
+  다른 커넥션이 깨지고, POSIX 는 fd 하나만 닫혀도 그 파일의 fcntl 락이 **전부** 풀린다. 같은 스레드에서 막는 공개 API 는 없고
+  (`FileChannelImpl.setUninterruptible` 은 내부), 매핑 채널을 따로 두는 것도 POSIX 에선 같은 함정 (Windows 만 핸들 단위 락이라 안전).
+  락 획득은 `tryLock` 만 써서 (begin/end 구간 없음) 인터럽트와 무관하다.
+- 호출자 계약: 매핑을 맡기고 인터럽트를 받지 않고 끝까지 기다린 뒤 인터럽트 상태를 되살린다. 그 뒤 endive 가 wasm 실행 지점에서
+  `WasmInterruptedException` 으로 드러낸다 (이미 인터럽트된 스레드로 들어오면 매핑 전에 바로 던진다 — 확인함).
+- 실행기 계약 (KDoc): 작업이 동시에 끝까지 돌 수 있을 것 (caller-runs·꽉 찬 고정 풀 = 정렬 교착, 작은 고정 풀 = 매핑이 정렬 뒤에
+  줄 섬), 쓰는 동안 그 스레드를 인터럽트하지 말 것 (`shutdownNow()` 금지), 거절 시 정렬은 보조 스레드 없이·매핑은 SQLITE_IOERR_SHMMAP.
+- 테스트 `GuestThreadsTest`: NATIVE 매핑이 넘긴 실행기로 가고, 매핑 도중 호출 스레드를 인터럽트해도 먼저 열린 커넥션이 같은
+  `-shm` 으로 계속 쓴다 (공유 채널 생존), 인터럽트는 플래그 또는 WasmInterruptedException 으로 보인다.

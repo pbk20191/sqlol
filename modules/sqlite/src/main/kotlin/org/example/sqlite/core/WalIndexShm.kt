@@ -183,7 +183,11 @@ internal class HeapShmPages : WalIndexShm.Source {
  * 갈라져 grow 2.2배, §32). 마지막 사용자가 [HostFiles.dmsDetach] — `deleteFlag` 면 os_unix.c 처럼 파일을 지운다.
  * 연결이 없는데 매핑을 들고 있으면 네이티브가 지운 파일(옛 inode)을 계속 보게 되므로 반드시 거둔다.
  */
-internal class FileShmSource(private val resolve: (String) -> Path?) : WalIndexShm.Source {
+internal class FileShmSource(
+    private val resolve: (String) -> Path?,
+    /** 매핑을 돌릴 실행기 — 런타임의 [JvmVfsRuntime.executor] ([HostFiles.mapBuffer] 가 왜 호출 스레드에서 매핑하지 않는지). */
+    private val executor: java.util.concurrent.ExecutorService,
+) : WalIndexShm.Source {
     override fun attach(name: String): WalIndexShm.Attached {
         val db = resolve(name) ?: throw WalIndexShm.ShmError(WalIndexShm.SQLITE_IOERR_SHMOPEN)
         val path = Path.of("$db-shm")
@@ -200,7 +204,7 @@ internal class FileShmSource(private val resolve: (String) -> Path?) : WalIndexS
                     val erc = HostFiles.extendShm(h, need)
                     if (erc != 0) throw WalIndexShm.ShmError(erc)
                 }
-                val mapping = HostFiles.mapBuffer(h, pairNo.toLong() * Page.SIZE, Page.SIZE.toLong())
+                val mapping = HostFiles.mapBuffer(h, pairNo.toLong() * Page.SIZE, Page.SIZE.toLong(), executor)
                 return WalIndexShm.Shared(BufferPage(mapping.buffer())) { mapping.release() }
             }
 

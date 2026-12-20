@@ -36,7 +36,7 @@ class SqliteDataSource private constructor(
     /** 파일 DB `hostDir/fileName` (WAL). 같은 파일은 프로세스(JVM)마다 DataSource 하나 ([DbOwnerLock], §24). */
     @JvmOverloads
     constructor(hostDir: Path, fileName: String, options: SqliteOptions = SqliteOptions()) : this(
-        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads, options.yieldEveryOps,
+        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.executor, options.yieldEveryOps,
             options.attachDirs, options.linearMemory, options.memoryMode, options.locking == Locking.NATIVE),
         options,
     )
@@ -197,7 +197,7 @@ class SqliteDataSource private constructor(
             fileName: String,
             tempStore: TempStore = TempStore.DISK,
             fixedHeapMiB: Int = 0,
-            guestThreads: java.util.concurrent.Executor? = null,
+            executor: java.util.concurrent.ExecutorService? = null,
             yieldEveryOps: Int = 0,
             attachDirs: List<Path> = emptyList(),
             linearMemory: LinearMemory? = null,
@@ -217,7 +217,7 @@ class SqliteDataSource private constructor(
                 val mem = linearMemory ?: memoryMode.defaultLinearMemory()
                 // §27 커넥션별: 모든 런타임이 같은 SharedVfs(락·wal-index 원본·페이지 캐시·파일 소유자)를 쓴다
                 val shared = if (memoryMode.perConnection) SharedVfs() else null
-                fun newRt() = JvmVfsRuntime(preopens, fixedHeapMiB * 1024 * 1024, guestThreads, yieldEveryOps, shared, mem, nativeLocking)
+                fun newRt() = JvmVfsRuntime(preopens, fixedHeapMiB * 1024 * 1024, executor, yieldEveryOps, shared, mem, nativeLocking)
                 val rt = newRt()
                 val mainFile = hostDir.resolve(fileName)
                 try {

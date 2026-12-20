@@ -8,6 +8,9 @@ import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Path
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -155,28 +158,24 @@ internal object HostFiles {
     fun sync(h: Handle, metadata: Boolean) { h.en.raf.fd.sync() }
 
     /**
-     * `FileChannel.map` 은 호출 스레드가 인터럽트되면 채널을 닫는다 — 그 채널(=fd)이 닫히면 POSIX 는 이 프로세스가 그 파일에
-     * 쥔 fcntl 락을 **전부** 푼다. 같은 스레드에서 인터럽트를 막는 공개 API 는 없으므로 (플래그를 지워도 매핑 도중의 인터럽트와
-     * 경쟁, `FileChannelImpl.setUninterruptible` 은 내부 API) 호출마다 아무도 인터럽트하지 않는 가상 스레드에서 매핑하고,
-     * 호출자는 인터럽트를 미뤄 두고 끝까지 기다린다. 매핑은 wal-index 영역마다 한 번이라 드물다 — 상주 스레드 없음.
-     */
-    private fun <T> uninterruptibly(f: () -> T): T {
-        var r: Result<T>? = null
-        val t = Thread.ofVirtual().name("sqlol-shm-map").start { r = runCatching(f) }
-        var interrupted = false
-        while (true) {
-            try { t.join(); break } catch (_: InterruptedException) { interrupted = true }
-        }
-        if (interrupted) Thread.currentThread().interrupt()
-        return r!!.getOrThrow()   // join 이 happens-before
-    }
-
-    /**
      * [arena] 수명의 매핑 (그 arena 를 닫으면 바로 풀린다). GC 에 맡기면 안 된다: Windows 는 매핑이 남은 파일을 자를 수 없어
      * 다음 연결의 DMS 절단이 실패하고, POSIX 에서도 네이티브가 지운 `-shm`(옛 inode)을 계속 쥐게 된다.
-     * 돌려주는 버퍼는 일반 `DirectByteBuffer` 라 DIRECT 메모리의 페이지와 같은 클래스 (C2 프로필이 갈라지지 않음, BUILD §32).
+     *
+     * **[executor] 에서 매핑한다 (§45)** — `FileChannel.map` 은 호출 스레드가 인터럽트되면 채널을 닫는데, 그 채널(=fd)은 이 프로세스가
+     * 같이 쓰는 `-shm` 엔트리라 다른 커넥션이 깨지고 POSIX 는 그 파일의 fcntl 락이 **전부** 풀린다. 같은 스레드에서 인터럽트를 막는
+     * 공개 API 는 없으므로 (플래그를 지워도 매핑 도중의 인터럽트와 경쟁, `FileChannelImpl.setUninterruptible` 은 내부 API)
+     * 실행기에 맡기고, 호출자는 인터럽트를 받지 않고 끝까지 기다린 뒤 인터럽트 상태를 되살린다.
      */
-    fun mapBuffer(h: Handle, pos: Long, size: Long): ShmMapping = uninterruptibly { ShmMapping.map(h.en.ch, pos, size) }
+    fun mapBuffer(h: Handle, pos: Long, size: Long, executor: ExecutorService): ShmMapping {
+        val fut = executor.submit(Callable { ShmMapping.map(h.en.ch, pos, size) })
+        var interrupted = false
+        try {
+            while (true) {
+                try { return fut.get() } catch (_: InterruptedException) { interrupted = true }
+                  catch (x: ExecutionException) { throw x.cause ?: x }
+            }
+        } finally { if (interrupted) Thread.currentThread().interrupt() }
+    }
 
     // ---- DB 파일 락 (os_unix.c unixLock/posixUnlock 순서) ----
 

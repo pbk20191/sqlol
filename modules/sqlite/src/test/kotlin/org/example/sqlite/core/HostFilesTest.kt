@@ -185,7 +185,7 @@ class HostFilesTest {
         try {
             assertEquals(0, HostFiles.dmsAttach(h))
             HostFiles.extendShm(h, 32768)
-            val m = HostFiles.mapBuffer(h, 0, 32768)
+            val m = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor().use { HostFiles.mapBuffer(h, 0, 32768, it) }
             m.buffer().putInt(200, 42)
             assertTrue(m.release())
             assertTrue(m.release())   // 멱등

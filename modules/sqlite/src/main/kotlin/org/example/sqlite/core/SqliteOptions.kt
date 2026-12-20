@@ -78,9 +78,20 @@ enum class TempStore {
  *   모든 커넥션의 SQLite 할당이 시작 때 한 번 잡은 풀 안에서 돌아 선형 메모리가 더 커지지 않는다.
  *   풀의 3/4 에서 soft heap limit 이 걸려 페이지 캐시가 스스로 줄고, 그 미스는 [jvmPageCache] 가 받는다.
  *   주의: 한 번에 풀의 절반 이상인 할당(예: 풀만 한 BLOB 하나)은 SQLITE_NOMEM 이 된다.
- * @param guestThreads SQLite 가 스스로 만드는 스레드(`PRAGMA threads` 의 정렬 보조 스레드)를 돌릴 실행기 —
- *   bring your own thread. null = 런타임이 가상 스레드로 돌린다. 넘긴 실행기는 닫지 않는다. 작업이 끝까지 동시에
- *   돌 수 있어야 한다 (caller-runs·꽉 찬 고정 풀은 교착). 워커 커넥션 자체는 스레드를 쓰지 않는다 (§22).
+ * @param executor sqlol 이 호출 스레드 밖에서 돌리는 작업의 실행기 (§45) — bring your own thread. 쓰임은 둘뿐이다:
+ *   1. SQLite 가 스스로 만드는 스레드 (`PRAGMA threads` 의 정렬 보조 스레드, guest `pthread_create`).
+ *   2. [Locking.NATIVE] 의 `-shm` 영역 매핑 (wal-index 32KiB 영역 둘마다 한 번). `FileChannel.map` 은 호출 스레드가
+ *      인터럽트되면 프로세스가 같이 쓰는 `-shm` 채널을 닫아 (POSIX 는 그 파일의 fcntl 락까지 전부 풀려) 다른 커넥션을
+ *      깨뜨리므로 호출 스레드에서 하지 않는다. 호출자는 매핑이 끝날 때까지 인터럽트를 받지 않고 기다렸다가
+ *      인터럽트 상태를 되살린다 (취소는 다음 인터럽트 지점에서 보인다).
+ *
+ *   null = 런타임마다 가상 스레드 실행기(`Executors.newVirtualThreadPerTaskExecutor` 와 같음, 스레드 이름 `sqlite-guest-N`)를
+ *   만들어 쓰고 close 때 닫는다. 넘긴 실행기는 닫지 않는다 (호출측 소유). 넘길 때의 계약:
+ *   - 작업이 끝까지 **동시에** 돌 수 있어야 한다 — caller-runs·꽉 찬 고정 풀은 정렬에서 교착. 작은 고정 풀은 매핑이
+ *     긴 정렬 작업 뒤에 줄을 서서 늦어진다 (교착은 아님).
+ *   - sqlol 이 쓰는 동안 그 스레드를 **인터럽트하지 말 것** — DataSource 를 닫기 전에 `shutdownNow()` 금지.
+ *   - 거절(RejectedExecutionException)하면 정렬은 보조 스레드 없이 계속하고, 매핑은 SQLITE_IOERR_SHMMAP.
+ *   워커 커넥션 자체는 스레드를 쓰지 않는다 (§22).
  * @param yieldEveryOps 0 보다 크면 SQLite VM 명령 이 개수마다, 호출 스레드가 가상 스레드일 때 `Thread.yield()` (§23).
  *   가상 스레드 여러 개가 쿼리를 쉬지 않고 돌릴 때 다른 가상 스레드가 캐리어를 못 얻어 굶는 것을 막는다. 0 = 끔.
  * @param attachDirs `ATTACH` 를 허용할 호스트 디렉터리 (§24). guest 경로가 호스트 절대 경로와 같아서
@@ -94,7 +105,7 @@ data class SqliteOptions @JvmOverloads constructor(
     val cacheSizeKiB: Int? = null,
     val jvmPageCache: Boolean = true,
     val fixedHeapMiB: Int? = null,
-    val guestThreads: java.util.concurrent.Executor? = null,
+    val executor: java.util.concurrent.ExecutorService? = null,
     val yieldEveryOps: Int = 0,
     val attachDirs: List<java.nio.file.Path> = emptyList(),
     val linearMemory: LinearMemory? = null,

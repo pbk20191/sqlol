@@ -49,7 +49,7 @@ import kotlin.concurrent.write
  *
  * @param preopens guest 경로 → host 디렉터리 (예: "/db" to dbDir)
  * @param fixedHeapBytes 0 보다 크면 SQLite C 힙을 이 크기의 memsys5 고정 풀로 (§17). 0 = dlmalloc (기존).
- * @param guestThreads SQLite 가 스스로 만드는 스레드(정렬 보조 스레드 등 guest `pthread_create`)를 돌릴 실행기 (§22).
+ * @param executor 정렬 보조 스레드(guest `pthread_create`, §22)와 NATIVE `-shm` 매핑(§45)을 돌릴 실행기 — [SqliteOptions.executor].
  *   null = 런타임이 가상 스레드 실행기를 만들고 close 때 닫는다. 넘긴 실행기는 닫지 않는다 (호출측 소유).
  *   작업은 SQLite 가 pthread_join 으로 기다리는 동안 끝까지 돌아야 하므로, 호출 스레드에서 바로 돌리거나(caller-runs)
  *   슬롯이 모자라 대기열에서 막히는 실행기는 교착된다. 거절(RejectedExecutionException)하면 그 spawn 만 실패하고
@@ -61,7 +61,7 @@ import kotlin.concurrent.write
 internal class JvmVfsRuntime(
     private val preopens: Map<String, Path>,
     val fixedHeapBytes: Int,
-    guestThreads: Executor?,
+    executor: ExecutorService?,
     val yieldEveryOps: Int,
     /**
      * null = 기본 모드 (커넥션들이 이 런타임의 공유 memory 0 하나를 같이 쓴다).
@@ -77,10 +77,10 @@ internal class JvmVfsRuntime(
     constructor(
         preopens: Map<String, Path> = emptyMap(),
         fixedHeapBytes: Int = 0,
-        guestThreads: Executor? = null,
+        executor: ExecutorService? = null,
         yieldEveryOps: Int = 0,
         linearMemory: LinearMemory = LinearMemory.DIRECT_BUFFER,
-    ) : this(preopens, fixedHeapBytes, guestThreads, yieldEveryOps, null, linearMemory)
+    ) : this(preopens, fixedHeapBytes, executor, yieldEveryOps, null, linearMemory)
 
     /**
      * §24 파일 소유자 — 기본 모드는 이 런타임, 커넥션별 메모리 모드는 같은 파일을 나눠 여는 런타임 묶음([SharedVfs]).
@@ -241,10 +241,20 @@ internal class JvmVfsRuntime(
      * wal-index — 모든 모드의 단일 백엔드 (§41): region 쌍 슬롯을 공유 페이지로 교체. JVM 락 = [HeapShmPages] (커넥션별 모드면
      * 묶음 공용, 아니면 이 런타임 것), 네이티브 락 = `<db>-shm` 매핑 ([FileShmSource]).
      */
+    /** 자체 실행기 (호출측이 넘기지 않았을 때만) — 런타임이 소유하고 close 에서 닫는다. */
+    private val ownedExecutor: ExecutorService? = if (executor != null) null else Executors.newThreadPerTaskExecutor(
+        Thread.ofVirtual().name("sqlite-guest-", 1)
+            .uncaughtExceptionHandler { _, e -> workerErrors.add(e) }.inheritInheritableThreadLocals(false)
+            .factory()
+    )
+
+    /** 정렬 보조 스레드·NATIVE `-shm` 매핑이 쓰는 실행기 ([SqliteOptions.executor]). */
+    internal val executor: ExecutorService = executor ?: ownedExecutor!!
+
     private val walIndex = WalIndexShm(
         mem as PagedMemory,
         (shmBytesForTest ?: SHM_BYTES) / Page.SIZE,
-        if (nativeLocking) FileShmSource(::hostPathOf) else shared?.shmPages ?: HeapShmPages(),
+        if (nativeLocking) FileShmSource(::hostPathOf, this.executor) else shared?.shmPages ?: HeapShmPages(),
     )
     internal fun walIndexPagesForTest(): List<Page> = walIndex.sharedPages()
     internal val shmPagesForTest: HeapShmPages? get() = shared?.shmPages
@@ -312,7 +322,7 @@ internal class JvmVfsRuntime(
         error("thread-spawn import 못 찾음")
     }
 
-    private val spawnHandle = SpawnWorkerHandle(delegatedSpawns, spawnFuncIdx, { importValues }, guestThreads) { t, e ->
+    private val spawnHandle = SpawnWorkerHandle(delegatedSpawns, spawnFuncIdx, { importValues }, this.executor) { t, e ->
         workerErrors.add(e)
     }
 
@@ -773,7 +783,7 @@ internal class JvmVfsRuntime(
             hostHandles.values.forEach { runCatching { HostFiles.close(it.h) } }
             hostHandles.clear()
         } finally {
-            try { spawnHandle.shutdown() } finally { onClose?.invoke(); onClose = null }
+            try { ownedExecutor?.shutdown() } finally { onClose?.invoke(); onClose = null }
         }
     }
 
@@ -822,8 +832,8 @@ internal class SpawnWorkerHandle(
     val spawnFuncIdx: Int,
     /** child 인스턴스의 import — 런타임 [JvmVfsRuntime.store] 의 한 벌 (첫 spawn 때 읽으므로 지연 공급). */
     private val imports: () -> ImportValues,
-    /** guest 발 스레드 실행기 (null = 자체 가상 스레드 실행기, 소유). */
-    guestThreads: Executor?,
+    /** guest 발 스레드 실행기 — 런타임의 [JvmVfsRuntime.executor] (소유·종료는 런타임). */
+    private val executor: Executor,
     private val workerErrors: Thread.UncaughtExceptionHandler,
 ) : WasmFunctionHandle {
 
@@ -857,16 +867,6 @@ internal class SpawnWorkerHandle(
         internal const val START_ARG_OFFSET = 12
     }
 
-    /** 자체 실행기 (호출측이 실행기를 넘기지 않았을 때만) — 런타임이 소유하고 [shutdown] 에서 닫는다. */
-    private val owned: ExecutorService? = if (guestThreads != null) null else Executors.newThreadPerTaskExecutor(
-        Thread.ofVirtual().name("sqlite-guest-", 1)
-            .uncaughtExceptionHandler(workerErrors).inheritInheritableThreadLocals(false)
-            .factory()
-    )
-    private val executor: Executor = guestThreads ?: owned!!
-
-    /** 런타임 종료 시 — 자체 실행기만 닫는다 (넘겨받은 실행기는 호출측 소유). sorter 스레드는 단명. */
-    fun shutdown() { owned?.shutdown() }
 
     /** child 인스턴스 생성 + 트램펄린 패치 — route A(eager)와 진짜 spawn(lazy) 공용. */
     private fun buildChild(instance: Instance): Instance {

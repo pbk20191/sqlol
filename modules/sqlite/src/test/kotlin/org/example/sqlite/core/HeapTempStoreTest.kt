@@ -101,7 +101,7 @@ class HeapTempStoreTest {
         val pool = java.util.concurrent.Executors.newCachedThreadPool()
         try {
             SqliteDataSource(Files.createTempDirectory("tsall"), "d.db",
-                SqliteOptions(tempStore = TempStore.JVM_HEAP, cacheSizeKiB = 256, memoryMode = mode, guestThreads = pool)).use { ds ->
+                SqliteOptions(tempStore = TempStore.JVM_HEAP, cacheSizeKiB = 256, memoryMode = mode, executor = pool)).use { ds ->
                 ds.getConnection().use { c ->
                     c.execute("PRAGMA threads=4")
                     c.execute("CREATE TABLE t(a INTEGER, b TEXT)")
