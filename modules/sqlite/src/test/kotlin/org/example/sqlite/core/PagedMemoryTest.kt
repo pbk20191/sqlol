@@ -19,6 +19,7 @@ class PagedMemoryTest {
     /** 공유 메모리에 쓸 수 있는 allocator (이 JVM 에서 원자 연산이 되는 것). */
     private val sharedAllocs: List<PageAllocator> = buildList {
         add(BufferPage.direct())
+        add(SegmentPage.heap())
         if (BufferPage.HEAP_ATOMICS) add(BufferPage.heap())
         if (ArrayPage.ATOMICS) add(ArrayPage.allocator())
     }
@@ -195,6 +196,72 @@ class PagedMemoryTest {
         assertFailsWith<WasmRuntimeException> { m.atomicAddInt(10, 1) }
         trapsAndLe(PagedMemory(MemoryLimits(4, 64, false), a))
         overlappingCopies(PagedMemory(MemoryLimits(4, 64, false), a))
+    }
+
+    /** C 문자열 — 페이지 안·걸침·메모리 끝·charset, endive 기본 구현과 같은 결과. [m] 은 4페이지 메모리. */
+    private fun cStrings(m: Memory) {
+        val dflt = object : Memory by m {}   // Kotlin 위임은 Java default 를 넘기지 않음 → endive 기본 readCString/writeCString
+        fun put(a: Int, s: String) { val b = s.toByteArray(); m.write(a, b, 0, b.size); m.writeByte(a + b.size, 0) }
+        val cases = listOf(1003 to "", 2001 to "a", 3005 to "héllo wörld ✓", 4096 to "x".repeat(1000),
+            65536 - 5 to "cross-page-string", 2 * 65536 - 1 to "z".repeat(70_000))   // 마지막: 페이지 둘을 넘음
+        for ((a, s) in cases) {
+            put(a, s)
+            assertEquals(s, m.readCString(a), "readCString @$a")
+            assertEquals(dflt.readCString(a), m.readCString(a), "endive 기본과 같음 @$a")
+            assertEquals(s, m.cstr(a), "CStrings.cstr @$a")
+        }
+        m.write(500, byteArrayOf(0x41, 0, 0x42, 0, 0, 0), 0, 6)
+        assertEquals(dflt.readCString(500, Charsets.UTF_16LE), m.readCString(500, Charsets.UTF_16LE))
+        m.fill(1, 4 * 65536 - 16, 4 * 65536)
+        assertFailsWith<WasmRuntimeException> { m.readCString(4 * 65536 - 16) }
+        assertFailsWith<WasmRuntimeException> { m.readCString(4 * 65536) }
+        for ((a, s) in listOf(7000 to "plain ascii", 9000 to "한글 ✓ \uD83D\uDE00", 65536 - 3 to "spans pages", 0 to "")) {
+            m.writeCString(a, s)
+            assertEquals(s, m.readCString(a), "writeCString @$a")
+            assertEquals(0.toByte(), m.read(a + s.toByteArray().size), "NUL @$a")
+        }
+        assertFailsWith<WasmRuntimeException> { m.writeCString(4 * 65536 - 3, "abc") }
+    }
+
+    @Test
+    fun `C 문자열 - 페이지 안·걸침·메모리 끝·charset·endive 기본과 같은 결과`() {
+        for (a in sharedAllocs) cStrings(PagedMemory(lim(), a))
+        cStrings(PagedMemory(MemoryLimits(4, 64, false), ArrayPage.allocator()))
+        cStrings(PagedMemory(MemoryLimits(4, 64, false), BufferPage.heap()))
+    }
+
+    /** 페이지 0 = SegmentPage, 1 = BufferPage(direct), 2 = ArrayPage, 3 = SegmentPage — 경계마다 종류가 바뀐다. */
+    private fun mixed(): PagedMemory = PagedMemory(MemoryLimits(4, 64, false), SegmentPage.heap()).also {
+        it.replacePage(1, BufferPage.direct().allocate())
+        it.replacePage(2, ArrayPage.allocator().allocate())
+    }
+
+    @Test
+    fun `혼합 페이지 - 경계 걸친 단일 값·copy·fill·C 문자열`() {
+        trapsAndLe(mixed())
+        overlappingCopies(mixed())
+        cStrings(mixed())
+        val m = mixed()
+        m.writeLong(2 * 65536 - 4, 0x1122334455667788L)                    // Buffer/Array 경계
+        assertEquals(0x1122334455667788L, m.readLong(2 * 65536 - 4))
+        val ref = ByteArray(4 * 65536)
+        m.write(0, ByteArray(4 * 65536), 0, 4 * 65536)
+        m.fill(9, 65536 - 10, 2 * 65536 + 10); java.util.Arrays.fill(ref, 65536 - 10, 2 * 65536 + 10, 9)
+        m.copy(3 * 65536 - 50, 65536 - 100, 200); System.arraycopy(ref, 65536 - 100, ref, 3 * 65536 - 50, 200)
+        assertEquals(ref.toList(), m.readBytes(0, 4 * 65536).toList())
+        val s = "x".repeat(65536 + 40)                                       // Segment → Buffer → Array 로 이어지는 C 문자열
+        m.writeCString(65536 - 20, s)
+        assertEquals(s, m.readCString(65536 - 20))
+        if (!ArrayPage.ATOMICS) assertFailsWith<IllegalArgumentException>("공유 메모리에 원자 불가 페이지") {
+            PagedMemory(lim(), SegmentPage.heap()).replacePage(1, ArrayPage.allocator().allocate())
+        }
+    }
+
+    @Test
+    fun `SegmentPage - 크기·정렬 위반 거부`() {
+        assertFailsWith<IllegalArgumentException> { SegmentPage(java.lang.foreign.MemorySegment.ofArray(ByteArray(65536))) }
+        assertFailsWith<IllegalArgumentException> { SegmentPage(java.lang.foreign.MemorySegment.ofArray(LongArray(10))) }
+        SegmentPage(java.lang.foreign.MemorySegment.ofArray(LongArray(8192)))
     }
 
     @Test
