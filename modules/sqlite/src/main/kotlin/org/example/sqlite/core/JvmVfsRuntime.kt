@@ -186,6 +186,9 @@ class JvmVfsRuntime internal constructor(
         )
     }
 
+    /** `vfs.check_reserved` — 이 JVM 의 다른 커넥션 또는 (nativeLocking) 다른 프로세스가 RESERVED 이상이면 1. */
+    internal fun checkReserved(rawConn: Long, name: String): Int = locks.checkReserved(conn(rawConn), name)
+
     /** VFS 파일명 intern 표 (os_jvm.c `vfs.name_id`) — 락/shm 호출은 이름 대신 id 로 들어온다. */
     private val fileNames = FileNameTable()
 
@@ -201,7 +204,10 @@ class JvmVfsRuntime internal constructor(
      */
     private val spawnLock = ReentrantLock()
 
-    internal val locks = shared?.locks ?: JvmVfsLocks()
+    internal val locks = (shared?.locks ?: JvmVfsLocks()).also { l ->
+        // §32 바깥 단: 커넥션별 모드면 런타임들이 같은 locks 를 나누므로 처음 한 번만 (preopens 가 같다)
+        if (nativeLocking) synchronized(l) { if (l.outer == null) l.outer = ProcessLocks(::hostPathOf) }
+    }
     internal val arena = ShmArena(mem)
     /** 커넥션별 메모리 모드의 wal-index 사본 (기본 모드면 null — arena 가 곧 공유 wal-index). */
     private val replica: ShmReplica? = shared?.let { ShmReplica(mem, it.hub, arena) }
@@ -349,7 +355,7 @@ class JvmVfsRuntime internal constructor(
             hf("open_main", 1) { i, a -> hostPathOf(cstr(i, a[0]))?.let { HostFileOwners.open(it, fileOwner) }?.toLong() ?: 0L },
             hf("lock", 4) { _, a -> locks.lock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
             hf("unlock", 4) { _, a -> locks.unlock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
-            hf("check_reserved", 3) { _, a -> locks.checkReserved(conn(a[0]), key(a[1], a[2])).toLong() },
+            hf("check_reserved", 3) { _, a -> checkReserved(a[0], key(a[1], a[2])).toLong() },
             hf("shm_map", 5) { _, a ->
                 val n = key(a[0], a[1])
                 (replica?.map(n, a[2].toInt(), a[3].toInt(), a[4].toInt())

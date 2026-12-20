@@ -42,6 +42,9 @@ internal class JvmVfsLocks  {
         val excl = LongArray(SHM_NLOCK) { -1L }            // 슬롯별 배타 보유 conn (-1=없음)
     }
 
+    /** §32 nativeLocking 의 바깥 단 (프로세스 수준 fcntl 락). null = JVM 안에서만. 커넥션이 생기기 전에 한 번 설정. */
+    @Volatile var outer: ProcessLocks? = null
+
     private val files = ConcurrentHashMap<String, FileState>()
     private val shms = ConcurrentHashMap<String, ShmState>()
 
@@ -63,6 +66,14 @@ internal class JvmVfsLocks  {
                 else -> false
             }
             if (blocked) return BUSY
+            val o = outer
+            if (o != null) {
+                val newMax = maxOf(target, st.levels.values.maxOrNull() ?: NONE)
+                if (newMax > o.level(name)) {
+                    val rc = o.lockTo(name, newMax)
+                    if (rc != OK) return rc
+                }
+            }
             st.levels[conn] = target
             return OK
         }
@@ -73,7 +84,9 @@ internal class JvmVfsLocks  {
         val st = fileState(name)
         st.lock.withLock {
             if (target <= NONE) st.levels.remove(conn) else st.levels[conn] = target
-            return OK
+            val o = outer ?: return OK
+            val newMax = st.levels.values.maxOrNull() ?: NONE
+            return if (newMax <= SHARED && o.level(name) > newMax) o.unlockTo(name, newMax) else OK
         }
     }
 
@@ -81,7 +94,8 @@ internal class JvmVfsLocks  {
     fun checkReserved(conn: Long, name: String): Int {
         val st = fileState(name)
         st.lock.withLock {
-            return if (st.levels.any { (c, l) -> c != conn && l >= RESERVED }) 1 else 0
+            if (st.levels.any { (c, l) -> c != conn && l >= RESERVED }) return 1
+            return if (outer?.otherReserved(name) == true) 1 else 0
 
         }
 
@@ -97,7 +111,7 @@ internal class JvmVfsLocks  {
         st.lock.withLock {
             when {
                 flags and SHM_UNLOCK != 0 -> {
-                    for (s in slots) { st.shared[s].remove(conn); if (st.excl[s] == conn) st.excl[s] = -1L }
+                    for (s in slots) release(st, name, s, conn)
                     return OK
                 }
                 flags and SHM_EXCLUSIVE != 0 -> {
@@ -105,16 +119,44 @@ internal class JvmVfsLocks  {
                         if (st.excl[s] != -1L && st.excl[s] != conn) return BUSY
                         if (st.shared[s].any { it != conn }) return BUSY
                     }
+                    val o = outer
+                    if (o != null) {
+                        val got = ArrayList<Int>()
+                        for (s in slots) {
+                            if (st.excl[s] == conn) continue
+                            if (conn in st.shared[s]) { o.shmUnlock(name, s); st.shared[s].remove(conn) }   // wal.c 는 안 하지만 안전하게
+                            val rc = o.shmLock(name, s, true)
+                            if (rc != OK) { got.forEach { o.shmUnlock(name, it) }; return rc }
+                            got += s
+                        }
+                    }
                     for (s in slots) { st.excl[s] = conn; st.shared[s].remove(conn) }
                     return OK
                 }
                 else -> { // SHARED
                     for (s in slots) if (st.excl[s] != -1L && st.excl[s] != conn) return BUSY
+                    val o = outer
+                    if (o != null) {
+                        val got = ArrayList<Int>()
+                        for (s in slots) {
+                            if (conn in st.shared[s] || st.excl[s] == conn) continue
+                            val rc = o.shmLock(name, s, false)
+                            if (rc != OK) { got.forEach { o.shmUnlock(name, it) }; return rc }
+                            got += s
+                        }
+                    }
                     for (s in slots) st.shared[s].add(conn)
                     return OK
                 }
             }
         }
+    }
+
+    /** conn 이 슬롯 s 에 쥔 것(shared/exclusive)을 푼다 — 프로세스 수준에서도 (바깥 단). */
+    private fun release(st: ShmState, name: String, s: Int, conn: Long) {
+        val had = st.shared[s].remove(conn) or (st.excl[s] == conn)
+        if (st.excl[s] == conn) st.excl[s] = -1L
+        if (had) outer?.shmUnlock(name, s)
     }
 
     fun dumpShm(name: String): String {
@@ -126,7 +168,7 @@ internal class JvmVfsLocks  {
     fun shmUnmap(conn: Long, name: String): Int {
         val st = shmState(name)
         st.lock.withLock {
-            for (s in 0 until SHM_NLOCK) { st.shared[s].remove(conn); if (st.excl[s] == conn) st.excl[s] = -1L }
+            for (s in 0 until SHM_NLOCK) release(st, name, s, conn)
 
         }
 

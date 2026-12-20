@@ -3,12 +3,31 @@ package org.example.sqlite.core
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
+import kotlin.test.AfterTest
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /** §32 nativeLocking — 메인 DB·WAL 이 HostFiles(프로세스 전역 채널)를 거친다. */
 class NativeLockingIoTest {
+    private val probes = ArrayList<Process>()
+
+    /** 자식 JVM [LockProbe] — 이 DB 파일과 그 `-shm` 에 프로세스 수준 락을 잡는다. */
+    private inner class Probe(db: Path) {
+        private val p = ProcessBuilder(
+            Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+            "-cp", System.getProperty("java.class.path"), "org.example.sqlite.core.LockProbeKt", db.toString(), "$db-shm",
+        ).redirectError(ProcessBuilder.Redirect.INHERIT).start().also { probes += it }
+        private val r = p.inputStream.bufferedReader()
+        private val w = p.outputStream.bufferedWriter()
+        init { assertEquals("ready", r.readLine()) }
+        fun cmd(c: String): String { w.write(c + "\n"); w.flush(); return r.readLine() }
+    }
+
+    @AfterTest
+    fun killProbes() { probes.forEach { it.destroyForcibly().waitFor() } }
+
     private fun opts(native: Boolean, mode: MemoryMode = MemoryMode.SHARED) =
         SqliteOptions(nativeLocking = native, memoryMode = mode)
 
@@ -47,6 +66,54 @@ class NativeLockingIoTest {
                 assertFalse(HostFiles.isOpen(dir.resolve("a.db")))
                 assertFalse(HostFiles.isOpen(dir.resolve("a.db-wal")))
             }
+        }
+    }
+
+    @Test
+    fun `다른 프로세스 EXCLUSIVE 면 SHARED 가 BUSY`() {
+        val dir: Path = Files.createTempDirectory("nl-lock")
+        SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+            fill(ds)   // 연결을 다 닫았다 — WAL 모드의 열린 연결은 SHARED 를 계속 쥐어 남이 EXCLUSIVE 를 못 잡는다
+            val c = Probe(dir.resolve("a.db"))
+            for (l in listOf("shared", "reserved", "pending", "exclusive")) assertEquals("ok", c.cmd(l))
+            assertEquals(5, ds.rt.locks.lock(1L, "/db/a.db", 1))
+            assertEquals("ok", c.cmd("unlock 0"))
+            assertEquals(0, ds.rt.locks.lock(1L, "/db/a.db", 1))
+            assertEquals("busy", c.cmd("exclusive"))   // 이제 우리가 SHARED
+            ds.rt.locks.unlock(1L, "/db/a.db", 0)
+            assertEquals("ok", c.cmd("exclusive"))
+            assertEquals("ok", c.cmd("unlock 0"))
+        }
+    }
+
+    @Test
+    fun `다른 프로세스가 WAL 쓰기 락을 쥐면 쓰기 BUSY`() {
+        val dir: Path = Files.createTempDirectory("nl-wlock")
+        SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+            fill(ds)
+            ds.getConnection().use { con ->
+                con.execute("PRAGMA busy_timeout=0")
+                val c = Probe(dir.resolve("a.db"))
+                assertEquals("ok", c.cmd("shm 0 x"))   // WAL_WRITE_LOCK
+                val e = assertFailsWith<Exception> { con.execute("INSERT INTO t(y) VALUES ('x')") }
+                assertTrue(e.message.orEmpty().contains("BUSY") || e.message.orEmpty().contains("locked"), e.message)
+                assertEquals("ok", c.cmd("shmun 0"))
+                con.execute("INSERT INTO t(y) VALUES ('x')")
+                assertEquals(1001L, con.queryLong("SELECT count(*) FROM t"))
+            }
+        }
+    }
+
+    @Test
+    fun `다른 프로세스 RESERVED 를 check_reserved 가 본다`() {
+        val dir: Path = Files.createTempDirectory("nl-resv")
+        SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+            fill(ds)
+            val c = Probe(dir.resolve("a.db"))
+            assertEquals("ok", c.cmd("shared")); assertEquals("ok", c.cmd("reserved"))
+            assertEquals(1, ds.rt.checkReserved(0, "/db/a.db"))
+            assertEquals("ok", c.cmd("unlock 0"))
+            assertEquals(0, ds.rt.checkReserved(0, "/db/a.db"))
         }
     }
 }
