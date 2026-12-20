@@ -93,4 +93,25 @@ class AttachSafetyTest {
             }
         }
     }
+
+    @Test
+    fun `하위 디렉터리의 상대 심볼릭 링크(dotdot)로 ATTACH 하면 링크 대상 DB 를 연다`() {
+        // endive path_readlink 가 링크 대상의 마지막 이름만 돌려줘 sub/up.db -> ../a.db 가 sub/a.db (새 빈 DB) 로 풀렸다
+        val dir = Files.createTempDirectory("att-link")
+        Files.createDirectories(dir.resolve("sub"))
+        Files.createSymbolicLink(dir.resolve("sub/up.db"), java.nio.file.Path.of("../a.db"))
+        Files.createSymbolicLink(dir.resolve("abs.db"), dir.resolve("a.db"))          // 절대 경로 링크 (preopen 안)
+        SqliteDataSource(dir, "a.db").use { ds ->
+            ds.getConnection().use { c ->
+                c.execute("CREATE TABLE t(x)"); c.execute("INSERT INTO t VALUES (1)")
+                c.execute("ATTACH '/db/sub/up.db' AS u")
+                assertEquals("/db/a.db", c.queryText("SELECT file FROM pragma_database_list WHERE name='u'"))
+                assertEquals(1L, c.queryLong("SELECT count(*) FROM u.t"))
+                c.execute("DETACH u")
+                c.execute("ATTACH '/db/abs.db' AS b")
+                assertEquals("/db/a.db", c.queryText("SELECT file FROM pragma_database_list WHERE name='b'"))
+            }
+        }
+        assertTrue(!Files.exists(dir.resolve("sub/a.db")), "엉뚱한 빈 DB 가 생겼다")
+    }
 }

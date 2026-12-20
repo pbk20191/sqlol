@@ -264,7 +264,10 @@ class JvmVfsRuntime internal constructor(
         )
         .build()
 
+    /** wasm 모듈과 그 AOT 머신은 짝으로 고른다 (스레드 없는 전문화 빌드 = St). child(spawn)는 스레드 빌드에만 있다. */
     private val module = if (singleThreaded) JvmVfsModuleSt.load() else JvmVfsModule.load()
+    private val machineFactory: (Instance) -> run.endive.runtime.Machine =
+        if (singleThreaded) JvmVfsModuleSt::create else JvmVfsModule::create
 
     /** 함수 인덱스 공간에서 `wasi.thread-spawn` 의 인덱스 (import 가 0..N-1 선점) — 테이블 ref 대상. */
     private val spawnFuncIdx: Int = run {
@@ -293,7 +296,7 @@ class JvmVfsRuntime internal constructor(
     private val importValues: ImportValues = store.toImportValues()
 
     val main: Instance = Instance.builder(module)
-        .withMachineFactory { i -> if (singleThreaded) JvmVfsModuleSt.create(i) else JvmVfsModule.create(i) }
+        .withMachineFactory(machineFactory)
         .withImportValues(importValues)
         .withStart(false).withInitialize(true).build()
 
@@ -541,6 +544,10 @@ class JvmVfsRuntime internal constructor(
         val lockedWasi = wasi.toHostFunctions().map { old ->
             val name = old.name()
             when {
+                name == "path_readlink" ->
+                    HostFunction(old.module(), old.name(), old.functionType()) { a, b ->
+                        wasiGuard(name) { wasiLock.read { readlink(a, b) ?: old.handle().apply(a, *b) } }
+                    }
                 name == "path_open" || name == "fd_close" || name == "fd_renumber" ->
                     HostFunction(old.module(), old.name(), old.functionType()) { a, b ->
                         wasiGuard(name) { wasiLock.write { old.handle().apply(a, *b) } }
@@ -725,6 +732,35 @@ class JvmVfsRuntime internal constructor(
     /** WASI(in-flight I/O 와 배타) + sorter/워커 VT executor 종료. 워커는 호출측이 먼저 닫는다 ([RuntimeHandle]). */
     private val closedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
     val isClosed: Boolean get() = closedFlag.get()
+
+    /**
+     * `path_readlink` 우회 — endive 1.1.0 은 링크 대상의 **마지막 이름만** 돌려준다 (`link.getFileName()`). 그러면 SQLite
+     * `unixFullPathname` 이 `sub/up.db -> ../a.db` 를 `/db/sub/a.db` 로 풀어 엉뚱한 새 DB 를 만든다. 원래 링크 내용을 돌려준다:
+     * 상대 경로는 그대로 (SQLite 가 guest 공간에서 풀고, 샌드박스는 열 때 WASI 가 지킨다), 호스트 절대 경로는 preopen 안이면 guest 절대
+     * 경로로, 밖이면 그대로 (guest 에서 열리지 않음 = 안전한 실패). 성공 경로만 다루고 오류(errno)는 원래 구현에 맡긴다 (null).
+     * dirFd: wasi-libc 의 readlink 는 preopen fd(3 부터, [preopens] 순서 = endive 의 LinkedHashMap 순서) + 상대 경로로 부른다.
+     */
+    private fun readlink(inst: Instance, a: LongArray): LongArray? {
+        val pre = preopens.entries.toList().getOrNull(a[0].toInt() - 3) ?: return null
+        val m = inst.memory()
+        val raw = m.readString(a[1].toInt(), a[2].toInt())
+        if (raw.startsWith("/")) return null
+        val dir = pre.value.toAbsolutePath().normalize()
+        val path = dir.resolve(raw).normalize()
+        if (!path.startsWith(dir)) return null
+        val target = try { java.nio.file.Files.readSymbolicLink(path) } catch (_: Exception) { return null }
+        val out = if (!target.isAbsolute) target.toString() else {
+            val t = target.normalize()
+            preopens.entries.firstOrNull { t.startsWith(it.value.toAbsolutePath().normalize()) }
+                ?.let { (g, h) -> g.trimEnd('/') + "/" + h.toAbsolutePath().normalize().relativize(t).toString() }
+                ?: t.toString()
+        }
+        val bytes = out.toByteArray(Charsets.UTF_8)
+        val used = minOf(bytes.size, a[4].toInt())
+        m.write(a[3].toInt(), bytes, 0, used)
+        m.writeI32(a[5].toInt(), used)
+        return longArrayOf(0L)
+    }
 
     /** close 직후 한 번 불린다 — 이 런타임을 목록에 둔 쪽이 참조를 놓게 (§27 커넥션 런타임 회수). */
     @Volatile internal var onClose: (() -> Unit)? = null

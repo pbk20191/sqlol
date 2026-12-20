@@ -1757,9 +1757,12 @@ RESERVED 반영, `-shm` 디스크·헤더 3007000·마지막 연결 때 삭제, 
 - 테스트: shared 대기 테스트의 홀드를 300 → 100ms (부하 시 예산 ~500ms 에 근접).
 
 **판단으로 남긴 것** (고치지 않음 — 이유와 비용)
-- **한 파일을 두 guest 이름으로** (심볼릭 링크 등): 락 키만의 문제가 아니라 `-wal` 이 `link.db-wal`/`a.db-wal` 둘로 갈린다. 네이티브는 `xFullPathname` 에서
-  링크를 푼다 — 같게 하려면 os_jvm.c 의 full pathname 이 호스트 realpath 를 물어야 한다 (wasm ABI 변경·재빌드). 기본 모드에도 있던 한계. 비용: 링크로 같은 DB 를
-  두 이름으로 열면 WAL 분리 → 손상 가능. 운영상 금지.
+- **한 파일을 두 guest 이름으로** (심볼릭 링크 등) — 조사 결과 대부분 이미 된다: SQLite `unixFullPathname` 이 WASI 안에서도 링크를 풀어
+  `link.db`·`./`·`sub/../` 가 모두 `/db/a.db` 가 된다 (`-wal` 도 하나). 대소문자 별칭(`A.db`)은 사이드카 fileKey 로 거부된다.
+  **진짜 버그 하나를 찾아 고쳤다**: endive 1.1.0 `path_readlink` 가 링크 대상의 **마지막 이름만** 돌려줘(`link.getFileName()`)
+  `sub/up.db -> ../a.db` 가 `/db/sub/a.db` 로 풀려 **엉뚱한 빈 DB 를 새로 만들었다** (기본·opt-in 모두, 네이티브 sqlite3 는 정상).
+  → `JvmVfsRuntime.readlink` 가 이 import 만 감싸 원래 링크 내용을 돌려준다 (호스트 절대 경로는 preopen 안이면 guest 경로로, 오류는
+  원래 구현에). endive 는 고치지 않음 (함정 5 와 같은 방침). 남은 것: 하드 링크·preopen 밖을 가리키는 링크(열기 실패 = 안전).
 - **쓰기 불가 파일의 읽기 전용 대체 열기**: 지금은 `CANTOPEN` (안전하게 실패). 지원하려면 `f_open` 이 읽기 전용 여부를 돌려줘 C 가 `pOutFlags` 에 `READONLY`
   를 세워야 한다 (ABI 변경) + 읽기 전용 Entry 의 exclusive 락 처리.
 - **파일당 I/O 직렬화** (`Entry.io`, seek+read): 위 벤치에서 회귀로 보이지 않음. 읽기 동시성이 큰 파일 DB 에서 한계가 되면 fd 여러 개 줄무늬
@@ -1771,3 +1774,6 @@ RESERVED 반영, `-shm` 디스크·헤더 3007000·마지막 연결 때 삭제, 
 **릴리스 노트 (동작 변경)**: 기본 모드에서 같은 DB 를 다른 프로세스(다른 JVM 의 sqlol)가 이미 열고 있으면 이제 **실제로** 열기가 거부된다
 (`IllegalStateException: … 다른 프로세스가 사용 중`). 이전에는 `DbOwnerLock` 버그로 거부가 동작하지 않아 두 프로세스가 같이 열 수 있었다 (그리고 서로의 WAL
 락을 못 봐 손상 위험). 여러 프로세스가 함께 써야 하면 모든 프로세스에서 `nativeLocking = true`.
+
+**작은 경로 정리** (동작 무변화, 세 모드 통합은 보류): wasm 모듈과 AOT 머신 팩토리를 한 곳에서 짝으로 선택, `RuntimeHandle.memoryMode` 는
+되계산 대신 보관, 열 때 `journal_mode=WAL` 은 한 경로 (검사만 opt-in 조건).

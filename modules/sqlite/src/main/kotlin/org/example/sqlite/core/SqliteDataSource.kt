@@ -122,16 +122,11 @@ class SqliteDataSource @JvmOverloads constructor(
         private val deleteTmpOnClose: Boolean,
         private val tmpFs: java.nio.file.FileSystem? = null,   // TempStore.JVM_HEAP 의 인메모리 FS
         private val mainFile: Path? = null,                    // §24 소유권 pin (null = :memory:)
+        override val memoryMode: MemoryMode,
         /** §27 커넥션별 메모리 모드면 커넥션 런타임을 만드는 법 (null = 공유 모드, 모든 커넥션이 [rt]). */
         private val perConnection: (() -> JvmVfsRuntime)? = null,
     ) : IRuntimeHandle {
         private val closed = AtomicBoolean(false)
-
-        override val memoryMode: MemoryMode get() = when {
-            perConnection == null -> MemoryMode.SHARED
-            rt.singleThreaded -> MemoryMode.PER_CONNECTION_NO_THREADS
-            else -> MemoryMode.PER_CONNECTION
-        }
 
         /** 새 커넥션이 쓸 런타임 — 공유 모드는 [rt], 커넥션별 모드는 새 런타임(호출측이 소유·close). */
         internal fun connectionRuntime(): JvmVfsRuntime {
@@ -228,16 +223,12 @@ class SqliteDataSource @JvmOverloads constructor(
                     HostFileOwners.pin(mainFile, rt.fileOwner)   // 이 런타임(묶음)의 자기 파일 — 다른 런타임의 ATTACH 를 막는다
                     val guestPath = "/db/$fileName"
                     val init = rt.openDb(guestPath)
-                    if (nativeLocking) {
-                        // §32 WAL 전용 — 다른 프로세스가 롤백 저널 모드로 쓰는 중이면 전환이 실패한다
-                        val mode = rt.scalarText(init, "PRAGMA journal_mode=WAL")
-                        check(mode.equals("wal", ignoreCase = true)) { "nativeLocking 은 WAL 전용: journal_mode=$mode" }
-                    } else {
-                        rt.exec(init, "PRAGMA journal_mode=WAL")
-                    }
+                    val mode = rt.scalarText(init, "PRAGMA journal_mode=WAL")
+                    // §32 WAL 전용 — 다른 프로세스가 롤백 저널 모드로 쓰는 중이면 전환이 실패한다 (기본 모드는 단독 소유라 늘 성공)
+                    check(!nativeLocking || mode.equals("wal", ignoreCase = true)) { "nativeLocking 은 WAL 전용: journal_mode=$mode" }
                     rt.closeDb(init)
                     return RuntimeHandle(rt, guestPath, tmp, ownerLock, deleteTmpOnClose = false, tmpFs = tmpFs, mainFile = mainFile,
-                        perConnection = if (shared != null) ::newRt else null)
+                        memoryMode = memoryMode, perConnection = if (shared != null) ::newRt else null)
                 } catch (t: Throwable) {
                     HostFileOwners.unpin(mainFile, rt.fileOwner)
                     runCatching { rt.close() }
@@ -276,7 +267,7 @@ class SqliteDataSource @JvmOverloads constructor(
                 fun newRt() = JvmVfsRuntime(mapOf("/tmp" to tmp), 0, null, 0, shared, mem, memoryMode.singleThreaded)
                 val rt = newRt()
                 return RuntimeHandle(rt, ":memory:", tmp, ownerLock = null, deleteTmpOnClose = true,
-                    perConnection = if (shared != null) ::newRt else null)
+                    memoryMode = memoryMode, perConnection = if (shared != null) ::newRt else null)
             } catch (t: Throwable) {
                 runCatching { Files.deleteIfExists(tmp) }
                 throw t
