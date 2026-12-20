@@ -211,6 +211,14 @@ class JvmPthreadBootstrapSpikeTest {
             vfsStub("pc_write", listOf(i32, i64, i32), emptyList()),
             vfsStub("pc_truncate", listOf(i32, i64), emptyList()),
             vfsStub("pc_drop", listOf(i32), emptyList()),
+            // §32 호스트 파일 I/O (스파이크는 nativeLocking 안 씀 — 불리지 않는다)
+            vfsStub("f_open", listOf(i32, i32), listOf(i32)),
+            vfsStub("f_read", listOf(i32, i32, i32, i64), listOf(i32)),
+            vfsStub("f_write", listOf(i32, i32, i32, i64), listOf(i32)),
+            vfsStub("f_sync", listOf(i32, i32), listOf(i32)),
+            vfsStub("f_size", listOf(i32), listOf(i64)),
+            vfsStub("f_truncate", listOf(i32, i64), listOf(i32)),
+            vfsStub("f_close", listOf(i32), emptyList()),
             // §24 메인 DB 소유권 (스파이크는 항상 허용)
             vfsStub("open_main", listOf(i32), listOf(i32)),
             vfsStub("close_main", listOf(i32), emptyList()),

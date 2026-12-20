@@ -123,6 +123,69 @@ class JvmVfsRuntime internal constructor(
         }
     }
 
+    /** §32 nativeLocking 의 호스트 파일 핸들 (os_jvm.c `vfs.f_*`) — 핸들 번호 → [HostFiles.Handle]. */
+    private val hostHandles = ConcurrentHashMap<Int, HostFiles.Handle>()
+    private val nextHostHandle = AtomicInteger(1)
+
+    /**
+     * §32 `vfs.f_*` — 메인 DB/WAL I/O 를 [HostFiles] 채널로. 예외는 wasm 으로 던지지 않고 SQLite rc 로 바꾼다.
+     * linear memory ↔ 채널은 힙 배열 복사 (시제품).
+     */
+    private fun hostFileImports(): Array<HostFunction> {
+        val I32 = ValType.I32; val I64 = ValType.I64
+        fun h(a: Long): HostFiles.Handle? = hostHandles[a.toInt()]
+        return arrayOf(
+            HostFunction("vfs", "f_open", listOf(I32, I32), listOf(I32)) { _, a ->
+                val r = try {
+                    val path = hostPathOf(mem.cstr(a[0].toInt()).orEmpty())
+                    if (path == null) -SQLITE_CANTOPEN else {
+                        val id = nextHostHandle.getAndIncrement()
+                        hostHandles[id] = HostFiles.open(path)
+                        id
+                    }
+                } catch (e: Exception) { -SQLITE_CANTOPEN }
+                longArrayOf(r.toLong())
+            },
+            HostFunction("vfs", "f_read", listOf(I32, I32, I32, I64), listOf(I32)) { _, a ->
+                val hd = h(a[0]); val buf = a[1].toInt(); val n = a[2].toInt()
+                val rc = if (hd == null) SQLITE_IOERR_READ else try {
+                    val arr = ByteArray(n)
+                    val got = HostFiles.read(hd, java.nio.ByteBuffer.wrap(arr), a[3])
+                    mem.write(buf, arr, 0, n)   // 짧은 읽기면 나머지는 0 (os_unix 와 같음)
+                    if (got < n) SQLITE_IOERR_SHORT_READ else 0
+                } catch (e: Exception) { SQLITE_IOERR_READ }
+                longArrayOf(rc.toLong())
+            },
+            HostFunction("vfs", "f_write", listOf(I32, I32, I32, I64), listOf(I32)) { _, a ->
+                val hd = h(a[0])
+                val rc = if (hd == null) SQLITE_IOERR_WRITE else try {
+                    HostFiles.write(hd, java.nio.ByteBuffer.wrap(mem.readBytes(a[1].toInt(), a[2].toInt())), a[3]); 0
+                } catch (e: Exception) { SQLITE_IOERR_WRITE }
+                longArrayOf(rc.toLong())
+            },
+            HostFunction("vfs", "f_sync", listOf(I32, I32), listOf(I32)) { _, a ->
+                val hd = h(a[0])
+                val rc = if (hd == null) SQLITE_IOERR_FSYNC else try {
+                    HostFiles.sync(hd, a[1].toInt() and SQLITE_SYNC_DATAONLY == 0); 0
+                } catch (e: Exception) { SQLITE_IOERR_FSYNC }
+                longArrayOf(rc.toLong())
+            },
+            HostFunction("vfs", "f_size", listOf(I32), listOf(I64)) { _, a ->
+                val hd = h(a[0])
+                longArrayOf(if (hd == null) -SQLITE_IOERR_FSTAT.toLong() else try { HostFiles.size(hd) } catch (e: Exception) { -SQLITE_IOERR_FSTAT.toLong() })
+            },
+            HostFunction("vfs", "f_truncate", listOf(I32, I64), listOf(I32)) { _, a ->
+                val hd = h(a[0])
+                val rc = if (hd == null) SQLITE_IOERR_TRUNCATE else try { HostFiles.truncate(hd, a[1]); 0 } catch (e: Exception) { SQLITE_IOERR_TRUNCATE }
+                longArrayOf(rc.toLong())
+            },
+            HostFunction("vfs", "f_close", listOf(I32), emptyList<ValType>()) { _, a ->
+                hostHandles.remove(a[0].toInt())?.let { runCatching { HostFiles.close(it) } }
+                null
+            },
+        )
+    }
+
     /** VFS 파일명 intern 표 (os_jvm.c `vfs.name_id`) — 락/shm 호출은 이름 대신 id 로 들어온다. */
     private val fileNames = FileNameTable()
 
@@ -231,6 +294,7 @@ class JvmVfsRuntime internal constructor(
             val rc = exports.jvmConfigFixedHeap(fixedHeapBytes, FIXED_HEAP_MIN_ALLOC)
             check(rc == 0) { "memsys5 고정 힙 설정 실패 rc=$rc (${fixedHeapBytes}B)" }
         }
+        if (nativeLocking) exports.jvmSetNativeLocking(1)
         check(exports.installJvmVfs() == 0) { "install_jvm_vfs 실패" }
         if (fixedHeapBytes > 0) {
             // 풀의 3/4 에서 soft limit: 넘으면 pcache1 이 새 페이지 대신 LRU 재활용 + sqlite3_release_memory.
@@ -317,6 +381,7 @@ class JvmVfsRuntime internal constructor(
                 0L
             },
         )
+        val hostFileImports = hostFileImports()
         val shmBarrier = HostFunction("vfs", "shm_barrier", List(3) { ValType.I32 }, emptyList<ValType>()) { _, a ->
             replica?.sync(key(a[1], a[2])); null
         }
@@ -471,6 +536,7 @@ class JvmVfsRuntime internal constructor(
                 hostPathOf(mem.cstr(a[0].toInt()).orEmpty())?.let { HostFileOwners.close(it, fileOwner) }; null
             })
             .addFunction(*pageCacheImports)
+            .addFunction(*hostFileImports)
             .addFunction(gcSink, udfHost, envHost, vtHost)
             .addFunction(*callbackImports)
             .addMemory(ImportMemory("env", "memory", mem))
@@ -640,6 +706,9 @@ class JvmVfsRuntime internal constructor(
         if (!closedFlag.compareAndSet(false, true)) return
         try {
             wasiLock.write { wasi.close() }
+            // §32 닫히지 않은 호스트 파일(비정상 종료 경로) — 참조를 돌려줘야 채널·락이 남지 않는다
+            hostHandles.values.forEach { runCatching { HostFiles.close(it) } }
+            hostHandles.clear()
         } finally {
             try { spawnHandle.shutdown() } finally { onClose?.invoke(); onClose = null }
         }
@@ -657,6 +726,15 @@ class JvmVfsRuntime internal constructor(
         private const val ARENA_BYTES = 8 * 1024 * 1024
         /** memsys5 최소 할당 단위 — 작은 할당은 lookaside 가 받으므로 64B 면 제어 바이트 오버헤드 ~1.5%. */
         private const val FIXED_HEAP_MIN_ALLOC = 64
+        // §32 호스트 파일 I/O 결과 코드 (sqlite3.h)
+        private const val SQLITE_CANTOPEN = 14
+        private const val SQLITE_IOERR_READ = 266
+        private const val SQLITE_IOERR_SHORT_READ = 522
+        private const val SQLITE_IOERR_WRITE = 778
+        private const val SQLITE_IOERR_FSYNC = 1034
+        private const val SQLITE_IOERR_TRUNCATE = 1546
+        private const val SQLITE_IOERR_FSTAT = 1802
+        private const val SQLITE_SYNC_DATAONLY = 0x10
     }
 }
 

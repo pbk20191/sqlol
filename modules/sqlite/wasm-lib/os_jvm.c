@@ -45,12 +45,28 @@ VFSIMPORT("pc_write")       extern void      jvm_pc_write(int id, long long off,
 VFSIMPORT("pc_truncate")    extern void      jvm_pc_truncate(int id, long long size);
 VFSIMPORT("pc_drop")        extern void      jvm_pc_drop(const char *z);
 
+/* --- §32 네이티브 호환 락 (opt-in): 메인 DB / WAL 을 JVM 프로세스 전역 FileChannel(HostFiles)로 ------------------
+ * 락을 그 채널의 fcntl 바이트 락으로 잡으려면 I/O 도 같은 채널이어야 한다 (POSIX: 같은 파일의 다른 fd 를 닫으면 락이 풀림).
+ *   f_open(z, flags)     -> 핸들(>0) | -rc        f_read/f_write(h, buf, n, off) -> rc (짧은 읽기 = 0 채움 + SHORT_READ)
+ *   f_sync(h, flags) / f_truncate(h, size) -> rc  f_size(h) -> 크기 | -rc     f_close(h) */
+VFSIMPORT("f_open")         extern int       jvm_f_open(const char *z, int flags);
+VFSIMPORT("f_read")         extern int       jvm_f_read(int h, void *buf, int n, long long off);
+VFSIMPORT("f_write")        extern int       jvm_f_write(int h, const void *buf, int n, long long off);
+VFSIMPORT("f_sync")         extern int       jvm_f_sync(int h, int flags);
+VFSIMPORT("f_size")         extern long long jvm_f_size(int h);
+VFSIMPORT("f_truncate")     extern int       jvm_f_truncate(int h, long long size);
+VFSIMPORT("f_close")        extern void      jvm_f_close(int h);
+static int gNative = 0;
+__attribute__((export_name("jvm_set_native_locking")))
+void jvm_set_native_locking(int on){ gNative=on; }
+
 static sqlite3_vfs *gOrig;          /* 위임 대상(기본 WASI VFS) */
 static sqlite3_vfs  gJvmVfs;
 
 typedef struct JvmFile {
     sqlite3_file base;              /* 우리 io_methods */
-    sqlite3_file *real;             /* 위임 대상 파일 핸들 */
+    sqlite3_file *real;             /* 위임 대상 파일 핸들 (hf 파일이면 NULL) */
+    int hf;                         /* §32 JVM 호스트 파일 핸들 (0 = WASI 위임) */
     int pcId;                       /* JVM 페이지 캐시 id (0 = 캐시 안 함) */
     int nameId;                     /* JVM intern 파일명 id (0 = 안 함 → zName 으로) */
     int ownsMain;                   /* open_main 이 허락한 메인 DB 핸들 → close 때 close_main */
@@ -61,14 +77,18 @@ typedef struct JvmFile {
 #define NAME(f) (((JvmFile *)(f))->zName)
 #define NID(f)  (((JvmFile *)(f))->nameId)
 #define CONN(f) ((int)(intptr_t)(f))     /* 커넥션 식별자 = 파일 핸들 포인터 */
+#define HF(f)   (((JvmFile *)(f))->hf)
 
 static int    jClose(sqlite3_file *f){
-    int rc=REAL(f)->pMethods->xClose(REAL(f)); sqlite3_free(REAL(f));
+    int rc=SQLITE_OK;
+    if(HF(f)) jvm_f_close(HF(f));
+    else { rc=REAL(f)->pMethods->xClose(REAL(f)); sqlite3_free(REAL(f)); }
     if(((JvmFile *)f)->ownsMain) jvm_close_main(((JvmFile *)f)->zName);
     return rc;
 }
 #define PCID(f) (((JvmFile *)(f))->pcId)
 static int    jRead(sqlite3_file *f,void *b,int n,sqlite3_int64 o){
+    if(HF(f)) return jvm_f_read(HF(f),b,n,o);
     int id=PCID(f);
     if(!id) return REAL(f)->pMethods->xRead(REAL(f),b,n,o);
     long long tok=jvm_pc_read(id,b,n,o);
@@ -78,20 +98,25 @@ static int    jRead(sqlite3_file *f,void *b,int n,sqlite3_int64 o){
     return rc;
 }
 static int    jWrite(sqlite3_file *f,const void *b,int n,sqlite3_int64 o){
+    if(HF(f)) return jvm_f_write(HF(f),b,n,o);
     int rc=REAL(f)->pMethods->xWrite(REAL(f),b,n,o);
     if(PCID(f)) jvm_pc_write(PCID(f),o,n);            /* 실패해도 무효화 (부분 쓰기 가능성) */
     return rc;
 }
 static int    jTruncate(sqlite3_file *f,sqlite3_int64 sz){
+    if(HF(f)) return jvm_f_truncate(HF(f),sz);
     int rc=REAL(f)->pMethods->xTruncate(REAL(f),sz);
     if(PCID(f)) jvm_pc_truncate(PCID(f),sz);
     return rc;
 }
-static int    jSync(sqlite3_file *f,int flags){ return REAL(f)->pMethods->xSync(REAL(f),flags); }
-static int    jFileSize(sqlite3_file *f,sqlite3_int64 *p){ return REAL(f)->pMethods->xFileSize(REAL(f),p); }
-static int    jFileControl(sqlite3_file *f,int op,void *a){ sqlite3_io_methods const*m=REAL(f)->pMethods; return m->xFileControl? m->xFileControl(REAL(f),op,a):SQLITE_NOTFOUND; }
-static int    jSectorSize(sqlite3_file *f){ sqlite3_io_methods const*m=REAL(f)->pMethods; return m->xSectorSize? m->xSectorSize(REAL(f)):4096; }
-static int    jDeviceChar(sqlite3_file *f){ sqlite3_io_methods const*m=REAL(f)->pMethods; return m->xDeviceCharacteristics? m->xDeviceCharacteristics(REAL(f)):0; }
+static int    jSync(sqlite3_file *f,int flags){ return HF(f)? jvm_f_sync(HF(f),flags) : REAL(f)->pMethods->xSync(REAL(f),flags); }
+static int    jFileSize(sqlite3_file *f,sqlite3_int64 *p){
+    if(HF(f)){ long long sz=jvm_f_size(HF(f)); if(sz<0) return (int)-sz; *p=sz; return SQLITE_OK; }
+    return REAL(f)->pMethods->xFileSize(REAL(f),p);
+}
+static int    jFileControl(sqlite3_file *f,int op,void *a){ if(HF(f)) return SQLITE_NOTFOUND; sqlite3_io_methods const*m=REAL(f)->pMethods; return m->xFileControl? m->xFileControl(REAL(f),op,a):SQLITE_NOTFOUND; }
+static int    jSectorSize(sqlite3_file *f){ if(HF(f)) return 4096; sqlite3_io_methods const*m=REAL(f)->pMethods; return m->xSectorSize? m->xSectorSize(REAL(f)):4096; }
+static int    jDeviceChar(sqlite3_file *f){ if(HF(f)) return SQLITE_IOCAP_POWERSAFE_OVERWRITE; sqlite3_io_methods const*m=REAL(f)->pMethods; return m->xDeviceCharacteristics? m->xDeviceCharacteristics(REAL(f)):0; }
 
 /* --- 락: JVM 인메모리 --- */
 static int    jLock(sqlite3_file *f,int level){ return jvm_lock(CONN(f),NID(f),NAME(f),level); }
@@ -130,6 +155,18 @@ static int jOpen(sqlite3_vfs *v,const char *zName,sqlite3_file *pFile,int flags,
     if(isMain){
         int orc=jvm_open_main(zName);
         if(orc!=SQLITE_OK) return orc;
+    }
+    int isHost = gNative && zName && (flags & (SQLITE_OPEN_MAIN_DB|SQLITE_OPEN_WAL)) && !(flags & SQLITE_OPEN_DELETEONCLOSE);
+    if(isHost){
+        int h=jvm_f_open(zName,flags);
+        if(h<=0){ if(isMain) jvm_close_main(zName); return h<0 ? -h : SQLITE_CANTOPEN; }
+        p->hf=h;
+        if(pOut) *pOut=flags;
+        strncpy(p->zName,zName,sizeof(p->zName)-1);
+        p->ownsMain=isMain;
+        p->nameId=jvm_name_id(p->zName);   /* 페이지 캐시는 안 씀 (다른 프로세스가 쓰므로) */
+        p->base.pMethods=&JVM_IO;
+        return SQLITE_OK;
     }
     p->real=(sqlite3_file *)sqlite3_malloc(gOrig->szOsFile);
     if(!p->real){ if(isMain) jvm_close_main(zName); return SQLITE_NOMEM; }
