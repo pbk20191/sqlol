@@ -4,8 +4,7 @@ import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
-/** UDF 안에서 같은 커넥션으로 queryGc — 바깥 queryGc 의 누적 결과가 보존된다 (리뷰 2026-12-19, archive/wasmgc-bridge 6a201bc 에서 이식 §48: 전엔 wasm trap). */
-@org.junit.jupiter.api.Disabled("wasm 재빌드 필요 — gc_collect 누적기 스택·gc_abort (archive/wasmgc-bridge 6a201bc 의 sqlite_gc_bridge.wat), docs/handoff/duet-linux.md B")
+/** UDF 안에서 같은 커넥션으로 queryGc — 바깥 queryGc 의 누적 결과가 보존된다 (리뷰 2026-12-19: 전엔 wasm trap). */
 class GcCollectReentryTest {
     @Test
     fun `중첩 queryGc`() {

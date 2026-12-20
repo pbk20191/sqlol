@@ -130,6 +130,7 @@ internal class SqliteWorker private constructor(
                 s.exec("PRAGMA synchronous=NORMAL")
                 s.exec("PRAGMA busy_timeout=5000")
                 rt.installYield(s.x, s.db)   // §23 (yieldEveryOps=0 이면 아무것도 안 건다)
+                rt.installExtensions(s.x, s.db)   // §47 정적 링크 확장
                 check(s.run("SELECT 1", isQuery = true).long == 1L) { "warmup 실패" }
                 return s
             } catch (t: Throwable) {

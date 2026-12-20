@@ -3,6 +3,7 @@ package org.example.sqlite.jdbc
 import org.example.sqlite.core.LinearMemory
 import org.example.sqlite.core.Locking
 import org.example.sqlite.core.MemoryMode
+import org.example.sqlite.core.SqliteExtension
 import org.example.sqlite.core.SqliteOptions
 import org.example.sqlite.core.TempStore
 import java.io.File
@@ -27,6 +28,7 @@ import java.util.concurrent.ExecutorService
  * | `sqlol.fixedHeapMiB` · `sqlol.yieldEveryOps` | 정수 |
  * | `sqlol.jvmPageCache` | `true` · `false` |
  * | `sqlol.attachDirs` | 디렉터리들 ([File.pathSeparator] 로 구분) |
+ * | `sqlol.extensions` | 정적 링크 확장: `DEFAULT`(CSV 뺀 전부, 기본) · `NONE` · 이름 목록 (`,` 구분, 예 `DEFAULT,CSV` · `REGEXP,UUID`) |
  * | `sqlol.executor` | [ExecutorService] 객체 (Properties 로만) |
  *
  * 페이지 캐시 크기는 커넥션마다 거는 것이라 여기 없다 — 드라이버의 `cache_size` 를 쓴다.
@@ -62,6 +64,7 @@ object SqlolProperties {
                 "yieldeveryops" -> o.copy(yieldEveryOps = int(k, v))
                 "jvmpagecache" -> o.copy(jvmPageCache = bool(k, v))
                 "attachdirs" -> o.copy(attachDirs = v.toString().split(File.pathSeparator).filter { it.isNotBlank() }.map { Path.of(it.trim()) })
+                "extensions" -> o.copy(extensions = extensions(k, v))
                 "executor" -> o.copy(executor = v as? ExecutorService
                     ?: throw SQLException("sqlol.executor 는 ExecutorService 객체여야 한다 (Properties.put 으로, URL 로는 불가): $v"))
                 else -> throw SQLException("알 수 없는 sqlol 옵션: $PREFIX$k")
@@ -73,6 +76,17 @@ object SqlolProperties {
     private inline fun <reified E : Enum<E>> enumOf(k: String, v: Any?): E =
         enumValues<E>().firstOrNull { it.name.equals(v.toString().trim(), ignoreCase = true) }
             ?: throw SQLException("$PREFIX$k=$v — 가능한 값: ${enumValues<E>().joinToString { it.name }}")
+
+    /** `DEFAULT`·`NONE`·확장 이름을 `,` 로 — 합집합. 빈 값은 NONE. */
+    private fun extensions(k: String, v: Any?): Set<SqliteExtension> {
+        val out = java.util.EnumSet.noneOf(SqliteExtension::class.java)
+        for (t in v.toString().split(',').map { it.trim() }.filter { it.isNotEmpty() }) when (t.uppercase()) {
+            "DEFAULT" -> out += SqliteExtension.DEFAULT
+            "NONE" -> {}
+            else -> out += enumOf<SqliteExtension>(k, t)
+        }
+        return java.util.Collections.unmodifiableSet(out)
+    }
 
     private fun int(k: String, v: Any?): Int =
         v.toString().trim().toIntOrNull() ?: throw SQLException("$PREFIX$k=$v — 정수여야 한다")

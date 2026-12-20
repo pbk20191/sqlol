@@ -70,8 +70,10 @@ class GuestThreadsTest {
             pool.execute(task)
         }
         try {
+            // 커넥션별 메모리 모드에 고정 (§47): wal-index 매핑은 런타임마다 하나라, SHARED 에선 두 번째 커넥션이 첫 커넥션의
+            // 매핑을 그대로 쓰고 새로 매핑하지 않는다 (`-Dsqlol.memoryMode=SHARED` 전체 실행에서 "새 커넥션이 매핑했어야 함" 실패)
             SqliteDataSource(Files.createTempDirectory("guest-map"), "m.db",
-                SqliteOptions(executor = exec, locking = Locking.NATIVE)).use { ds ->
+                SqliteOptions(executor = exec, locking = Locking.NATIVE, memoryMode = MemoryMode.PER_CONNECTION)).use { ds ->
                 ds.getConnection().use { c ->
                     c.execute("PRAGMA journal_mode=WAL")
                     c.execute("CREATE TABLE t(x)")

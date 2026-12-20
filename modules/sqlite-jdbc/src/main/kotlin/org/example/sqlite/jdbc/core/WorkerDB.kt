@@ -843,7 +843,7 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
         /** 벤더링된 SQLiteJDBCLoader 가 드라이버 버전으로 사용 (sqlite 아말감 버전 고정).  */
         @JvmStatic
         fun version(): String {
-            return "3.53.0"
+            return "3.55.0"
         }
 
         // ---- 수명 ----

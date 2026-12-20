@@ -29,6 +29,26 @@ class SqlolOptionsTest {
     }
 
     @Test
+    fun `정적 확장 고르기 - sqlol extensions`() {
+        val dir = Files.createTempDirectory("sqlolopt-ext")
+        fun scalar(url: String, sql: String): String? = DriverManager.getConnection(url).use { c ->
+            c.createStatement().use { st -> st.executeQuery(sql).let { it.next(); it.getString(1) } }
+        }
+        // 기본 = CSV 를 뺀 전부 (§47)
+        assertEquals("1", scalar("jdbc:sqlite:${dir.resolve("d.db")}", "SELECT 'a1' REGEXP '[0-9]'"))
+        // NONE = 순정 SQLite
+        assertFailsWith<SQLException> { scalar("jdbc:sqlite:${dir.resolve("n.db")}?sqlol.extensions=NONE", "SELECT uuid()") }
+        // 이름 목록
+        val url = "jdbc:sqlite:${dir.resolve("s.db")}?sqlol.extensions=regexp,UUID"
+        assertEquals(36, scalar(url, "SELECT uuid()")!!.length)
+        assertFailsWith<SQLException> { scalar(url, "SELECT decimal_add('1','2')") }
+        // DEFAULT + CSV
+        assertEquals("3", scalar("jdbc:sqlite:${dir.resolve("c.db")}?sqlol.extensions=DEFAULT,CSV",
+            "SELECT decimal_add('1','2')"))
+        assertFailsWith<SQLException> { DriverManager.getConnection("jdbc:sqlite:${dir.resolve("x.db")}?sqlol.extensions=VEC").close() }
+    }
+
+    @Test
     fun `모르는 키와 잘못된 값은 SQLException`() {
         val db = Files.createTempDirectory("sqlolopt-bad").resolve("a.db")
         val e1 = assertFailsWith<SQLException> { DriverManager.getConnection("jdbc:sqlite:$db?sqlol.memoryMod=SHARED").close() }

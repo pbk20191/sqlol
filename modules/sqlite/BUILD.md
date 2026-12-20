@@ -2053,6 +2053,62 @@ NATIVE 락은 세 셀 모두 쓰기 4.3~5.9k tx/s·읽기 76~108k q/s — 프로
   `archive/wasmgc-bridge`·`archive/dummy_wip` 태그로 보관 후 삭제.
 - 검증 (Windows 11): sqlite 201 (JDK 25·21) / jdbc 473 (JDK 25·21) / Spring 3, `-Dsqlol.locking=NATIVE` sqlite 201 / jdbc 473.
 
+## §47. Linux 검증 + wasm 재빌드: SQLite 3.55.0 · wasi-sdk 35 · 정적 확장 · gc_collect 중첩 (2026-12-20, Duet `duet/linux-verify`)
+
+결과 요약은 `docs/handoff/duet-linux-results.md`. 여기는 코드·빌드에 남는 결정만.
+
+**Linux 에서 찾은 것 (A)**
+- `GuestThreadsTest` "NATIVE 락 - -shm 매핑은 넘긴 실행기에서…" 가 `-Dsqlol.memoryMode=SHARED` 전체 실행에서 실패 ("새 커넥션이 매핑했어야 함").
+  POSIX 고유 문제가 아니라 테스트 전제: wal-index 매핑([WalIndexShm]) 은 런타임마다 하나라 SHARED 에선 두 번째 커넥션이 첫 커넥션의 매핑을
+  그대로 쓴다. 이 테스트는 "열린 커넥션이 채널을 쥔 채 새 커넥션이 매핑" 을 재현해야 하므로 `memoryMode = PER_CONNECTION` 으로 고정
+  (§44 의 SHARED 전용 테스트를 SHARED 로 고정한 것과 같은 방식). Windows 도 SHARED 로 돌리면 같은 결과일 것 (확인은 못 함).
+- `ConnectionTest.failsOpenDatabaseNoCreateUnavailablePath` 는 root 로 돌리면 `/NON-EXISTENT9123` 을 만들 수 있어 실패 — 환경 문제 (컨테이너가 root).
+- 나머지 POSIX 경로 (fcntl `HostFiles`·`NativeLocking*`·`DbOwnerLock` fileKey 재검증·`CrashRecoveryTest`·JDK 21 `invokeCleaner` 해제·
+  `GuestThreadsTest` NATIVE) 는 기본·NATIVE·SHARED·JDK 21 모두 통과. 건너뜀 1개 차이(sqlite 18 vs Windows 17)는 `HostFilesTest` 의
+  "fileKey 없는 FS" — Windows 전용 경로라 POSIX 에서 건너뛴다.
+
+**툴체인·아말감 갱신**
+- SQLite **3.53.1 → 3.55.0** (2026-12-07, `c63252be…`). sqlite.org 는 이 환경에서 막혀 있어 공식 GitHub 미러 `sqlite/sqlite` 의 태그
+  `version-3.55.0` 에서 `configure && make sqlite3.c shell.c` 로 아말감을 만들었다 (`manifest.uuid` 가 있어 `SQLITE_SOURCE_ID` 는 공식 배포본과 같다).
+  `SqliteBuildFeaturesTest` 의 버전 기대값 갱신. jdbc 의 `WorkerDB.version()` 은 아직 `"3.53.0"` (jdbc 쪽 작업과 겹치지 않게 손대지 않음).
+- wasi-sdk **34 → 35** (clang 23.1.6), binaryen 134 (`version_134.a` 릴리스 자산), wasm-tools 1.264. build.sh 기본 경로·주석만 바뀜.
+- 재현성: 같은 소스(3.53.1)를 wasi-sdk 34 로 다시 빌드하면 코드 섹션은 커밋본과 같고, wasi-libc 의 `.debug_*` 섹션만
+  빌드 경로 문자열 차이로 다르다 (2,037,279 → 2,036,831 B). AOT 는 디버그 섹션을 쓰지 않는다.
+
+**정적 링크 확장 (archive `bcba2d7` 의 의도 이식)**
+- `wasm-lib/ext/`: `gen_ext_misc.sh` (shell.c 의 ext/misc — regexp·decimal·ieee754·sha3·sha1·uint·base64·base85·series — 를 표식으로 잘라
+  uuid.c·csv.c 와 한 번역 단위로), `jvm_ext.c` (`jvm_register_extensions(db, mask)`), uuid.c·csv.c 는 3.55.0 소스의 `ext/misc` 사본.
+- `SqliteExtension` (비트는 `jvm_ext.c` 와 짝) + `SqliteOptions.extensions` (기본 `DEFAULT` = CSV 를 뺀 전부, `NONE` = 순정).
+  `JvmVfsRuntime.extensions` (비트 마스크) → `SqliteWorker.openSession` 에서 `installExtensions` — SHARED 의 child 워커와
+  PER_CONNECTION 의 main 직접 경로가 같은 곳을 지난다. `:memory:`·`IsolatedWalGroup`·`SqliteWal` 은 `DEFAULT`.
+  JDBC 는 코어 기본값을 그대로 받는다 (URL/Properties 로 고르는 건 jdbc 쪽 작업 몫).
+- 옛 브랜치와 다른 점: 전문화 모듈(§36 에서 제거)에 링크하던 부분은 없음. `StaticExtensionsTest` 4개 (기본 전부·CSV·NONE·일부).
+
+**gc_collect 중첩 (archive `6a201bc` 의 브리지 부분)**
+- Windows 쪽이 jdbc 로 옮긴 "중첩 queryGc" 테스트가 wasm 재빌드가 필요했던 이유: 브리지의 `gc_collect` 누적기가 인스턴스 전역 하나라,
+  UDF 안에서 같은 커넥션으로 `queryGc` 하면 바깥 누적기를 덮어써 trap. WAT 에 누적기 스택(`$saved`) + 결과 칸(`$out`) + `gc_abort`
+  (예외로 빠질 때 한 단계 되돌림), `GcBridge.collect` 가 예외 시 `gcAbort()`. `GcCollectReentryTest` (코어, 2단계 중첩) 통과.
+
+**sqlite-vec — 넣었다가 뺌**
+- §28 에서 런타임 로드는 비-PIC `libc.a` 때문에 막혔지만, 정적 링크는 그 문제가 없다는 것은 확인했다: asg017/sqlite-vec v0.1.9 의 `sqlite-vec.c` 를
+  별도 번역 단위로 (`-DSQLITE_CORE -DSQLITE_VEC_STATIC -DNDEBUG`) 링크하면 `vec0` KNN·거리 함수가 동작했다 (opt-in `SqliteExtension.VEC` 시제품).
+- 사용자 결정으로 빼서 커밋하지 않았다 (wasm −115 KB). 다시 넣는다면 같은 방식으로 정적 링크하고, 1.0 전 판이며 `vec_npy_file()` 이
+  WASI 로 파일을 열 수 있으므로 CSV 처럼 기본은 끈다.
+
+**Wasm SIMD (v128) 검토** — 켜지 않음
+- endive 1.3.1 은 SIMD 명령을 지원하지만 구현은 `V128Words` — v128 을 `long` 두 개로 들고 레인 연산을 SWAR/스칼라로 푼다.
+  `jdk.incubator.vector` 를 쓰지 않는다 (runtime·compiler jar 확인). AOT(`V128Emitter`) 도 이 정적 메서드를 부르는 코드를 낸다.
+- `-msimd128` 로 빌드하면 clang 이 구조체 0 채우기·복사를 `v128.store`/`v128.const` 로 바꾸는 게 대부분 (v128.store 1,423 · shuffle 251 · lane 수백).
+  AOT 는 SIMD 모듈도 인터프리터 폴백 없이 생성된다. `MemoryModeBenchTest` (JVM 락, 3회씩 번갈아) 에서 이득은 없고 PER_CONNECTION 점 조회
+  중앙값이 13.9 → 17.4µs, 4w+4r 쓰기 7,962 → 6,636 tx/s 로 오히려 느린 쪽 (회차 편차 안쪽이지만 방향은 일관). wasm 은 +23KB.
+  Vector API 가 정식이 되고 endive 가 그걸로 v128 을 내리기 전까지는 켜지 않는다 (그때 다시 잴 것: 정렬 비교·memcpy).
+- 남은 건너뜀(jdbc 23) 중 수학 관련은 전부 xerial 의 `JDBC_EXTENSIONS` (extension-functions.c: `square`·`cot`·`reverse` 등, `log`=ln)
+  를 요구 — `SQLITE_ENABLE_MATH_FUNCTIONS` 는 이미 켜져 있다. 비표준 함수이고 `log` 의미가 SQLite 와 반대라 넣지 않는다.
+
+**크기**: 코어 jar 1,696,561 → 1,796,688 B (+98 KiB, +5.9%). wasm 2,037,279 → 2,262,272 B (코드 섹션 1,639,572 → 1,763,055).
+단계별 wasm(디버그 섹션 포함): 3.53.1 재빌드 2,036,831 → +ext/misc·uuid·csv 2,173,838 → 3.55.0·wasi-sdk 35 2,262,156 → +gc 중첩 2,262,272
+(sqlite-vec 시제품을 넣으면 2,377,774).
+
 ## §48. 회귀 수정 이식 (archive/wasmgc-bridge `6a201bc`) + JDBC 의 sqlol 옵션 (2026-12-20)
 
 `6a201bc`(리뷰 수정) 의 회귀 테스트를 먼저 옮겨 HEAD 에서 실제로 재현되는 것만 고쳤다.
@@ -2064,7 +2120,7 @@ NATIVE 락은 세 셀 모두 쓰기 4.3~5.9k tx/s·읽기 76~108k q/s — 프로
 | `CallbackExceptionTest` | 콜백 예외가 wasm 을 넘어 메모리 범위 밖 접근 | jdbc `WorkerDB`: busy·progress·commit·rollback·update·collation 콜백을 `guarded` 로 감싸 오류를 보관 → 호출 끝에 SQLException. 중첩 UDF 호출 상태 저장·복원 |
 | `FileUriTest` | `file:` 이 작업 디렉터리 상대 경로로 (`InvalidPathException` on Windows) | jdbc `openDB` 에서 URI 해석: 퍼센트 디코딩, `file://`(빈·localhost 호스트), Windows `/C:/`, `mode=memory`·`mode=ro` |
 | `WalIndexReuseTest` | 통과 (§41 로 이미 해결) | — |
-| `GcCollectReentryTest` | 중첩 `queryGc` 가 null 참조 trap | **wasm 재빌드 필요** (gc_collect 누적기 스택·`gc_abort`, `sqlite_gc_bridge.wat`) → `@Disabled`, Duet 핸드오프 B |
+| `GcCollectReentryTest` | 중첩 `queryGc` 가 null 참조 trap | wasm 재빌드로 해결 — §47 (Duet: 누적기 스택·`gc_abort`). 이 커밋의 `@Disabled` 판은 §47 의 테스트로 대체 |
 
 함께 옮긴 것 (테스트 없이 코드 리뷰로):
 - `SqliteWorker.interrupt()` 를 `dbGate` 락 아래로 (닫는 중 해제된 db 에 interrupt 금지), `stop()` 은 진행 중 문장을 1 초 기다리고
@@ -2096,6 +2152,9 @@ PRAGMA 라 드라이버의 `cache_size` 로 (안내 메시지와 함께 SQLExcep
 다음 단계로 SharedVfs(락·wal-index·페이지 캐시)를 파일당 하나로 두고 런타임은 커넥션 옵션대로 만들어 그 위에 붙이면
 `locking`·`jvmPageCache` 만 파일 단위로 남고 나머지는 커넥션마다 달라도 된다.
 
+`sqlol.extensions` (§47 의 `SqliteExtension`): `DEFAULT`(기본, CSV 뺀 전부)·`NONE`·이름 목록(`,`), 합집합 — 예 `DEFAULT,CSV`.
+드라이버가 알리는 SQLite 버전(`WorkerDB.version()`·`sqlite-jdbc.properties`)도 3.55.0 으로 (§47 의 남은 일).
+
 ### BUSY 창이 드러낸 것
 
 JDK 21 전체 실행에서 `JvmPageCacheTest`(쓰기 2 + 읽기 4 + 60 트랜잭션마다 `wal_checkpoint(RESTART)`)가 `BEGIN IMMEDIATE` 의
@@ -2111,3 +2170,5 @@ endive 가 `WasmInterruptedException` 으로 게스트 프레임을 풀어 sqlit
 공유 모드는 런타임 전체).
 
 검증 (Windows 11): sqlite 211 (JDK 25·21) / jdbc 481 (JDK 25·21) / Spring 3, `-Dsqlol.locking=NATIVE` sqlite 211 / jdbc 481 — 실패 0.
+merge (§47 Duet + §48) 후 (Windows 11, SQLite 3.55.0 wasm): sqlite 215 (JDK 25·21, 건너뜀 17·19) / jdbc 482 (JDK 25·21) / Spring 3,
+NATIVE sqlite 215 / jdbc 482 — 실패 0.
