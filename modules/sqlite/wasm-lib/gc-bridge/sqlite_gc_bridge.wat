@@ -27,7 +27,9 @@
     ;; 행 싱크 — typed function reference 로 넘기는 콜백 시그니처 (call_ref 대상, 테이블/서명검사 없음).
     ;; 첫 인자 = 호출자 컨텍스트(externref) — C 의 `void *pArg` 콜백 패턴 (sqlite3_exec 의 4번째 인자와 같은 역할).
     ;; 호스트 싱크는 이 컨텍스트로 소비자 객체를 직접 받는다 → ThreadLocal/전역 레지스트리 없음.
-    (type $sink (func (param externref) (param anyref) (result i32))))
+    (type $sink (func (param externref) (param anyref) (result i32)))
+    ;; gc_collect 중첩용 — 바깥 collect 의 누적기를 쌓아 둔다 (UDF 안에서 같은 커넥션으로 또 queryGc).
+    (type $saved (struct (field $acc (ref null $rowvec)) (field $n i32) (field $prev (ref null $saved)))))
 
   (import "sqlite" "memory" (memory $heap 64 32768 shared))
 
@@ -69,6 +71,9 @@
   ;; collect() 누적기 (call_ref 싱크가 쓰는 상태 — 함수 참조엔 클로저가 없으므로 전역)
   (global $acc (mut (ref null $rowvec)) (ref.null $rowvec))
   (global $accn (mut i32) (i32.const 0))
+  ;; 중첩 collect: 바깥 누적기 스택, 끝난 collect 의 결과 (gc_take 가 가져간다)
+  (global $stack (mut (ref null $saved)) (ref.null $saved))
+  (global $out (mut (ref null $rowvec)) (ref.null $rowvec))
 
   (elem declare func $collect_sink $host_sink)
 
@@ -214,20 +219,41 @@
     (global.set $accn (i32.add (global.get $accn) (i32.const 1)))
     (i32.const 0))
 
-  ;; 전 행 materialize → rc. 결과는 take() 로 수거.
+  ;; 바깥 collect 의 누적기를 되돌린다 (정상 끝·중단 공통)
+  (func $pop
+    (local $s (ref $saved))
+    (local.set $s (ref.as_non_null (global.get $stack)))
+    (global.set $acc (struct.get $saved $acc (local.get $s)))
+    (global.set $accn (struct.get $saved $n (local.get $s)))
+    (global.set $stack (struct.get $saved $prev (local.get $s))))
+
+  ;; 전 행 materialize → rc. 결과는 take() 로 수거. 재진입 가능 (§47): 바깥 collect 의 누적기를 스택에 두고 시작해
+  ;; 끝나면 되돌린다 (UDF 본문이 같은 커넥션으로 또 collect 해도 바깥 결과가 섞이거나 사라지지 않는다).
   (func (export "gc_collect") (param $st i32) (result i32)
+    (local $rc i32) (local $o (ref $rowvec))
+    (global.set $stack (struct.new $saved (global.get $acc) (global.get $accn) (global.get $stack)))
     (global.set $acc (array.new $rowvec (ref.null $row) (i32.const 16)))
     (global.set $accn (i32.const 0))
-    (call $drive (local.get $st) (ref.func $collect_sink) (ref.null extern)))
+    (local.set $rc (call $drive (local.get $st) (ref.func $collect_sink) (ref.null extern)))
+    ;; 정확한 길이로 잘라 $out 에 둔다
+    (local.set $o (array.new $rowvec (ref.null $row) (global.get $accn)))
+    (array.copy $rowvec $rowvec (local.get $o) (i32.const 0) (global.get $acc) (i32.const 0) (global.get $accn))
+    (global.set $out (local.get $o))
+    (call $pop)
+    (local.get $rc))
 
-  ;; collect() 결과를 정확한 길이로 잘라 넘기고 누적기를 비운다 (GC 루트 해제)
+  ;; 끝난 collect 의 결과를 넘기고 비운다 (GC 루트 해제)
   (func (export "gc_take") (result (ref $rowvec))
-    (local $out (ref $rowvec))
-    (local.set $out (array.new $rowvec (ref.null $row) (global.get $accn)))
-    (array.copy $rowvec $rowvec (local.get $out) (i32.const 0) (global.get $acc) (i32.const 0) (global.get $accn))
-    (global.set $acc (ref.null $rowvec))
-    (global.set $accn (i32.const 0))
-    (local.get $out))
+    (local $o (ref $rowvec))
+    (local.set $o (ref.as_non_null (global.get $out)))
+    (global.set $out (ref.null $rowvec))
+    (local.get $o))
+
+  ;; collect 가 예외(호스트 콜백·trap)로 빠져나갔을 때 — 그 collect 가 쌓은 단계를 걷어 바깥 누적기를 되돌린다
+  (func (export "gc_abort")
+    (if (ref.is_null (global.get $stack)) (then (return)))
+    (call $pop)
+    (global.set $out (ref.null $rowvec)))
 
   ;; 스트리밍: 같은 drive 루프에 호스트 import 를 함수 참조로 꽂는다. $ctx 는 행마다 싱크에 그대로 돌려준다.
   (func (export "gc_stream") (param $st i32) (param $ctx externref) (result i32)

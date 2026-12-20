@@ -37,7 +37,8 @@ class SqliteDataSource private constructor(
     @JvmOverloads
     constructor(hostDir: Path, fileName: String, options: SqliteOptions = SqliteOptions()) : this(
         openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.executor, options.yieldEveryOps,
-            options.attachDirs, options.linearMemory, options.memoryMode, options.locking == Locking.NATIVE),
+            options.attachDirs, options.linearMemory, options.memoryMode, options.locking == Locking.NATIVE,
+            SqliteExtension.mask(options.extensions)),
         options,
     )
 
@@ -203,6 +204,7 @@ class SqliteDataSource private constructor(
             linearMemory: LinearMemory? = null,
             memoryMode: MemoryMode = MemoryMode.default(),
             nativeLocking: Boolean = Locking.default() == Locking.NATIVE,
+            extensions: Int = SqliteExtension.DEFAULT_MASK,
         ): RuntimeHandle {
             val ownerLock = DbOwnerLock.acquire(hostDir, fileName, shared = nativeLocking)
             var tmpFs: java.nio.file.FileSystem? = null
@@ -217,7 +219,7 @@ class SqliteDataSource private constructor(
                 val mem = linearMemory ?: memoryMode.defaultLinearMemory()
                 // §27 커넥션별: 모든 런타임이 같은 SharedVfs(락·wal-index 원본·페이지 캐시·파일 소유자)를 쓴다
                 val shared = if (memoryMode.perConnection) SharedVfs() else null
-                fun newRt() = JvmVfsRuntime(preopens, fixedHeapMiB * 1024 * 1024, executor, yieldEveryOps, shared, mem, nativeLocking)
+                fun newRt() = JvmVfsRuntime(preopens, fixedHeapMiB * 1024 * 1024, executor, yieldEveryOps, shared, mem, nativeLocking, extensions)
                 val rt = newRt()
                 val mainFile = hostDir.resolve(fileName)
                 try {

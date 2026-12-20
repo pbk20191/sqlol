@@ -55,6 +55,58 @@ enum class Locking {
     }
 }
 
+/**
+ * 빌드에 정적 링크된 SQLite 확장 (BUILD.md §29, §47) — SQLite CLI(shell.c) 가 기본으로 넣는 ext/misc 와 uuid·csv.
+ * [SqliteOptions.extensions] 에 든 것만 커넥션을 열 때 등록한다. 비트 값은 `wasm-lib/ext/jvm_ext.c` 와 짝.
+ */
+enum class SqliteExtension(internal val bit: Int) {
+    /** `x REGEXP 'pat'`, `regexp(pat, x)`, `regexpi(pat, x)` — SQLite 에는 REGEXP 구현이 없어 이게 있어야 연산자가 동작한다. */
+    REGEXP(0x001),
+    /** `decimal_add/sub/mul/cmp/sum/exp/pow2`, `decimal(x)`, DECIMAL 콜레이션 — 임의 정밀도 10진 문자열 산술. */
+    DECIMAL(0x002),
+    /** `ieee754(x)`, `ieee754_mantissa/exponent`, `ieee754_to_blob/from_blob` — 부동소수 비트 분해. */
+    IEEE754(0x004),
+    /** `sha3(x [,bits])`, `sha3_query(sql)`, `sha3_agg(x)`. */
+    SHA3(0x008),
+    /** `sha1(x)`, `sha1_query(sql)`. */
+    SHA1(0x010),
+    /** UINT 콜레이션 — 문자열 속 숫자를 수 크기로 비교 ('a2' < 'a10'). */
+    UINT(0x020),
+    /** `base64(x)` — blob ↔ base64 텍스트. */
+    BASE64(0x040),
+    /** `base85(x)`, `is_base85(t)`. */
+    BASE85(0x080),
+    /** `generate_series(start, stop [,step])` 테이블 값 함수. */
+    SERIES(0x100),
+    /** `uuid()`, `uuid_str(x)`, `uuid_blob(x)` — 무작위 v4 UUID. */
+    UUID(0x200),
+    /**
+     * `CREATE VIRTUAL TABLE t USING csv(filename=.. | data=.., header=..)`. `filename=` 은 WASI 로 파일을 직접 연다 —
+     * 런타임에 열린 디렉터리(DB 디렉터리, [SqliteOptions.attachDirs]) 안의 파일을 SQL 이 읽을 수 있게 되므로 기본은 끔.
+     */
+    CSV(0x400),
+    /**
+     * sqlite-vec (asg017/sqlite-vec v0.1.9, §47) — `vec0` 가상 테이블(KNN `MATCH ... AND k = N`), `vec_distance_l2/cosine/hamming`,
+     * `vec_f32/int8/bit`, `vec_quantize_*`, `vec_each`. 1.0 전 판이고 `vec_npy_file()` 이 WASI 로 파일을 열 수 있어 기본은 끔.
+     * 거리 계산은 wasm 스칼라 코드다 (AVX/NEON 경로 없음 — wasm SIMD 는 endive 가 long 두 개로 흉내 내므로 이득이 없다, §47).
+     */
+    VEC(0x800),
+    ;
+
+    companion object {
+        /** 기본: [CSV]·[VEC] 를 뺀 전부 (파일을 열 수 있는 건 명시적으로 켠다). */
+        @JvmField
+        val DEFAULT: Set<SqliteExtension> = java.util.Collections.unmodifiableSet(java.util.EnumSet.complementOf(java.util.EnumSet.of(CSV, VEC)))
+
+        @JvmField
+        val NONE: Set<SqliteExtension> = java.util.Collections.unmodifiableSet(java.util.EnumSet.noneOf(SqliteExtension::class.java))
+
+        internal fun mask(set: Set<SqliteExtension>): Int = set.fold(0) { m, e -> m or e.bit }
+
+        internal val DEFAULT_MASK: Int = mask(DEFAULT)
+    }
+}
+
 enum class TempStore {
     /** `<hostDir>/.tmp` 디스크 디렉터리 (기존 동작). */
     DISK,
@@ -99,6 +151,8 @@ enum class TempStore {
  *   다른 DataSource 가 연 파일은 ATTACH 가 실패하고(SQLITE_BUSY), ATTACH 해 둔 동안엔 그 파일을 따로 열 수 없다.
  * @param memoryMode 커넥션과 linear memory 의 관계 — [MemoryMode].
  * @param locking 다른 프로세스와의 락·wal-index — [Locking].
+ * @param extensions 커넥션마다 등록할 정적 링크 확장 (§47). 기본 [SqliteExtension.DEFAULT] (CSV·VEC 제외 전부),
+ *   [SqliteExtension.NONE] 이면 순정 SQLite 와 같은 함수 목록.
  */
 data class SqliteOptions @JvmOverloads constructor(
     val tempStore: TempStore = TempStore.DISK,
@@ -111,6 +165,7 @@ data class SqliteOptions @JvmOverloads constructor(
     val linearMemory: LinearMemory? = null,
     val memoryMode: MemoryMode = MemoryMode.default(),
     val locking: Locking = Locking.default(),
+    val extensions: Set<SqliteExtension> = SqliteExtension.DEFAULT,
 ) {
     init {
         require(cacheSizeKiB == null || cacheSizeKiB > 0) { "cacheSizeKiB must be > 0" }

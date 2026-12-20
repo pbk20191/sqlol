@@ -44,7 +44,8 @@ internal class GcBridge(private val x: JvmVfsModule_ModuleExports) {
 
     /** stmt 를 끝까지 step 하며 GC 행으로 수집. @return rc (101=DONE) 와 행 (rc!=DONE 이면 부분 결과). */
     fun collect(st: Int): Pair<Int, List<Array<Any?>>> {
-        val rc = x.gcCollect(st)
+        // 중간에 예외로 빠지면 이 collect 가 쌓은 누적기 단계를 걷는다 — 중첩된 바깥 collect 가 자기 누적기로 계속하도록 (§47)
+        val rc = try { x.gcCollect(st) } catch (t: Throwable) { runCatching { x.gcAbort() }; throw t }
         val vec = x.gcTake() as WasmArray
         return rc to List(vec.length()) { decodeRow(vec.getRef(it)) }
     }
