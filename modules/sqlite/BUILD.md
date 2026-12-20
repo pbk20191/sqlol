@@ -1613,3 +1613,44 @@ CREATE) / eponymous 전용 `xCreate=0` / `create()` 를 덮은 모듈용 `xCreat
   endive 파서 호환을 위해 모든 `wasm-merge` 에 `--disable-compact-imports`. 재빌드 후 import 목록은 이전과 동일,
   export 차이는 wasi-libc 내부 심볼뿐 (`__wasi_init_tp` 제거 — @Disabled 스파이크만 이름으로 참조).
 - 기준선: :modules:sqlite 104 (SHARED·NO_THREADS 실패 0), :modules:sqlite-jdbc 471 실패 0.
+
+## §31. PagedMemory — 페이지 단위 linear memory 통합 (2026-12-20, 브랜치 `paged-memory`)
+
+§29 의 두 구현(`NioBufferMemory` 618줄, `SegmentMemory` 531줄)은 둘 다 "64KiB 페이지 배열" 이고 페이지 저장소만 달랐다.
+경계 검사·페이지 걸친 조립·grow·좁은 원자 CAS·wait/notify·데이터 세그먼트·C 문자열이 두 벌이었다 → 하나로.
+설계: `docs/superpowers/specs/2026-12-20-paged-memory-design.md`, 계획: `docs/superpowers/plans/2026-12-20-paged-memory.md`.
+
+**구조**
+| 클래스 | 소스셋 | 내용 |
+|---|---|---|
+| `PagedMemory` | compat (`--release 11`) | endive `Memory` 구현 하나. `Page[]` + 위 공통 로직 전부. `PagedMemory(limits, PageAllocator)` |
+| `Page` | compat | 64KiB 한 장의 추상 클래스 — 페이지 안 오프셋만 (경계 검사 없음): 일반 8/16/32/64 LE, 32/64 원자, 벌크, `copyTo`, `indexOfZero`(SWAR), C 문자열 훅 |
+| `BufferPage` | compat | `ByteBuffer` (direct/heap/mapped). 절대 인덱스, 절대 벌크는 `publicLookup` MethodHandle. `direct()`, `heap()`, `HEAP_ATOMICS` |
+| `ArrayPage` | compat | `byte[]` + `byteArrayViewVarHandle`. `allocator()`, `ATOMICS` (JDK 25 = false → 비공유 전용). `LinearMemory` 옵션엔 없음 |
+| `SegmentPage` | main (22+) | `MemorySegment` (힙 `long[]`/네이티브/mapped, 크기 65536·정렬 ≥8 검사). `heap()`. C 문자열 = 세그먼트 `getString/setString` |
+- `LinearMemory.DIRECT_BUFFER` = `PagedMemory + BufferPage.direct()`, `HEAP` = `PagedMemory + SegmentPage.heap()`. 바깥 API 그대로.
+- 닫힌 계층: `Page` 생성자가 package-private. `sealed` 는 안 쓴다 — Java sealed 는 `--release 11` 불가, Kotlin sealed 는 같은 컴파일 모듈 제약이
+  compat/main 분할과 충돌, JIT 는 sealed(`PermittedSubclasses`)를 devirtualization 에 쓰지 않는다(CHA + 타입 프로파일).
+- 공유 메모리 + 원자 불가 allocator → 생성 시 `UnsupportedOperationException`. 원자 불가 페이지는 원자 메서드 = 일반 접근(비공유 전용).
+- 페이지 혼합이 가능하다 (`replacePage` 는 지금은 패키지 내부·테스트 전용). `-shm` mmap 이나 커넥션 간 공유 페이지를 꽂는 기반 — 미구현.
+- 줄 수: 1149 → 1031 (Page 구현 셋이 메서드 목록을 각자 가져서 기대보다 덜 줄었다; 공통 로직은 한 곳).
+
+**검증**: `PagedMemoryTest` 11개 — 공유 가능한 allocator 마다(direct, SegmentPage, 이 JVM 에서 되면 heap/ArrayPage) 병렬 벌크 경합,
+좁은/넓은 원자 + 페이지 마지막 정렬 워드, trap·LE·grow, 겹치는 copy 양방향(경계 둘), grow 와 동시 접근, C 문자열(endive 기본과 동등),
+혼합 페이지(Segment/Buffer/Array/Segment) 경계 걸친 값·copy·fill·C 문자열, SegmentPage 크기·정렬 거부, 실제 DB 동시 쓰기.
+전체: sqlite 3모드 각 147 (기존 142 + PagedMemoryTest 11 − 옮겨 온 NioBufferMemoryTest 6) / jdbc 473, 실패 0.
+
+**성능 게이트** (`MemoryBackendBenchTest`, JDK 25, 셀마다 3회 중앙값, 기준선 = 변경 전 `7ba1933` 같은 머신 재측정)
+| 셀 | 기준선 ms | PagedMemory ms | 비율 |
+|---|---|---|---|
+| DIRECT C=8 | 6554 | 6655 | 1.015 |
+| HEAP C=8 | 6771 | 6508 | 0.961 |
+| DIRECT C=24 | 23549 | 23321 | 0.990 |
+| HEAP C=24 | 23927 | 24361 | 1.018 |
+| DIRECT C=64 | 61917 | 65287 | 1.054 |
+| HEAP C=64 | 65585 | 66646 | 1.016 |
+- 기하평균 1.009 (≤ 1.05), 최대 1.054 (≤ 1.10) → 통과.
+- 눈여겨볼 것: DIRECT C=64 GC 962~1197ms → 1342~1419ms (횟수 144~165 → 170~184). 후보: `BufferPage.fill` 이 0 아닌 값이면 페이지 조각마다
+  `byte[]` 를 새로 만든다 (예전엔 fill 호출당 1번). 마이크로 순차 int 는 HEAP 101~106 → 111~124ms (Page 가상 호출 한 단계), DIRECT 는 그대로.
+- JVM 에 살아 있는 Page 타입이 2개(BufferPage·SegmentPage)라 핫 경로는 bimorphic. 테스트처럼 3종을 한 JVM 에서 섞으면 megamorphic 이 되므로
+  벤치는 단독 실행 (`--tests MemoryBackendBenchTest`).
