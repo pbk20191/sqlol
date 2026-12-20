@@ -176,8 +176,7 @@ internal object HostFiles {
      * 다음 연결의 DMS 절단이 실패하고, POSIX 에서도 네이티브가 지운 `-shm`(옛 inode)을 계속 쥐게 된다.
      * 돌려주는 버퍼는 일반 `DirectByteBuffer` 라 DIRECT 메모리의 페이지와 같은 클래스 (C2 프로필이 갈라지지 않음, BUILD §32).
      */
-    fun mapBuffer(h: Handle, pos: Long, size: Long, arena: java.lang.foreign.Arena): ByteBuffer =
-        onMapper { h.en.ch.map(FileChannel.MapMode.READ_WRITE, pos, size, arena).asByteBuffer() }
+    fun mapBuffer(h: Handle, pos: Long, size: Long): ShmMapping = onMapper { ShmMapping.map(h.en.ch, pos, size) }
 
     // ---- DB 파일 락 (os_unix.c unixLock/posixUnlock 순서) ----
 
@@ -346,7 +345,7 @@ internal object HostFiles {
             if (e.dmsUsers == 0) {
                 val x = e.ch.tryLock(SHM_DMS, 1, false)
                 if (x != null) {
-                    try { e.io.withLock { e.raf.setLength(0) } } finally { rel(x) }
+                    try { e.io.withLock { resetShm(e) } } finally { rel(x) }
                 }
                 e.dms = e.ch.tryLock(SHM_DMS, 1, true) ?: return@guarded BUSY
             }
@@ -354,6 +353,28 @@ internal object HostFiles {
             OK
         }
     }
+
+    /**
+     * 유일한 사용자(DMS exclusive)가 된 `-shm` 을 처음 상태로 — os_unix/os_win 은 0 바이트로 자른다. 자르기가 실패하면
+     * (Windows 에서 이 프로세스의 매핑이 남은 경우: Java 21 + Unsafe 없음, §39) **내용을 0 으로 덮는다**: 헤더가 0 이면 SQLite 는
+     * 초기화 안 됨으로 보고 WAL 에서 복구하며 해시 블록도 쓰기 전에 0 으로 채운다 → 결과가 같다. 다른 프로세스는 붙어 있지 않다.
+     */
+    private fun resetShm(e: Entry) {
+        if (!forceZeroFillForTest) {
+            try { e.raf.setLength(0); return } catch (_: java.io.IOException) { }
+        }
+        val len = e.raf.length()
+        val zeros = ByteArray(64 * 1024)
+        var pos = 0L
+        while (pos < len) {
+            val n = minOf(zeros.size.toLong(), len - pos).toInt()
+            e.raf.seek(pos); e.raf.write(zeros, 0, n)
+            pos += n
+        }
+    }
+
+    /** 테스트 전용 — [resetShm] 의 0 채우기 대체 경로를 강제 (Java 21 + Unsafe 없는 Windows 의 경로를 JDK 25 에서 밟는다). */
+    @Volatile internal var forceZeroFillForTest = false
 
     fun dmsDetach(h: Handle) = state.withLock {
         val e = h.en

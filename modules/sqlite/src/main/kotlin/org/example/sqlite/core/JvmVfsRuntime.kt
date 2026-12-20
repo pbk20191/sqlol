@@ -119,7 +119,7 @@ class JvmVfsRuntime internal constructor(
     val mem: Memory = MemoryLimits(if (shared == null) INITIAL_PAGES else ISOLATED_INITIAL_PAGES, MAX_PAGES, true).let {
         when (linearMemory) {
             LinearMemory.DIRECT_BUFFER -> PagedMemory(it, BufferPage.direct())
-            LinearMemory.HEAP -> PagedMemory(it, SegmentPage.heap())
+            LinearMemory.HEAP -> PagedMemory(it, HeapPages.heap())   // §39: 21 = byte[], 22+ = long[] 세그먼트
         }
     }
 

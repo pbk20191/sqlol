@@ -22,8 +22,8 @@ internal class MappedShm(
     private val maxPages: Int,
     private val resolve: (String) -> Path?,
 ) {
-    /** [arena] = 그 쌍의 매핑 수명 — 페이지를 되돌린 뒤 닫아 즉시 푼다 ([HostFiles.mapBuffer]). */
-    private class Pair(val page: Int, val arena: java.lang.foreign.Arena)
+    /** [mapping] = 그 쌍의 매핑 — 페이지를 되돌린 뒤 바로 푼다 ([ShmMapping.release], §39: 22+ Arena / 21 invokeCleaner). */
+    private class Pair(val page: Int, val mapping: ShmMapping)
     private class State(val path: Path, val h: HostFiles.Handle) {
         val users = HashSet<Long>()
         val pairs = HashMap<Int, Pair>()
@@ -72,11 +72,11 @@ internal class MappedShm(
                 val off = pairNo.toLong() * Page.SIZE
                 // 메모리 백엔드와 무관하게 항상 BufferPage(DirectByteBuffer): HEAP(SegmentPage) 메모리에 매핑 세그먼트를 섞으면
                 // 세그먼트 접근 인라인 코드의 프로필이 갈라져 C2 가 재컴파일 한도를 소진 → grow 2.2배 (BUILD §32 성능)
-                val arena = java.lang.foreign.Arena.ofShared()
+                val mapping = try { HostFiles.mapBuffer(st.h, off, Page.SIZE.toLong()) } catch (t: Throwable) { free.addFirst(page); throw t }
                 try {
-                    mem.replacePage(page, BufferPage(HostFiles.mapBuffer(st.h, off, Page.SIZE.toLong(), arena)))
-                } catch (t: Throwable) { free.addFirst(page); runCatching { arena.close() }; throw t }
-                val p = Pair(page, arena)
+                    mem.replacePage(page, BufferPage(mapping.buffer()))
+                } catch (t: Throwable) { free.addFirst(page); runCatching { mapping.release() }; throw t }
+                val p = Pair(page, mapping)
                 st.pairs[pairNo] = p
                 p
             }
@@ -126,7 +126,7 @@ internal class MappedShm(
             runCatching { mem.replacePage(p.page, mem.allocator().allocate()) }
             // 바로 푼다 (GC 를 기다리면 Windows 에서 다음 DMS 절단이 실패). guest 는 이미 이 쌍을 안 쓴다 (마지막 사용자가 unmap) —
             // 그래도 늦게 닿으면 IllegalStateException(닫힌 세션)이지 잘못된 메모리 접근이 아니다.
-            runCatching { p.arena.close() }
+            runCatching { p.mapping.release() }
             free.addLast(p.page)
         }
         st.pairs.clear()

@@ -43,8 +43,18 @@ public final class SegmentPage extends Page {
     /** {@code seg} 를 페이지로 — 정확히 65536 바이트, 정렬 8 이상 (원자 연산). */
     SegmentPage(MemorySegment seg) {
         if (seg.byteSize() != SIZE) throw new IllegalArgumentException("page segment must be " + SIZE + " bytes: " + seg.byteSize());
-        if (seg.maxByteAlignment() < Long.BYTES) throw new IllegalArgumentException("page segment must be 8-byte aligned: " + seg.maxByteAlignment());
+        if (!aligned8(seg)) throw new IllegalArgumentException("page segment must be 8-byte aligned: " + seg);
         this.s = seg;
+    }
+
+    /**
+     * 8바이트 정렬 보장 (원자 연산) — JDK 23 의 {@code maxByteAlignment()} 대신 22 에서 되는 판정 (§39 versions/22):
+     * 네이티브(매핑 포함)는 주소, 힙은 {@code long[]}/{@code double[]} 바탕 + 오프셋 (byte[] 등은 배열 시작이 8 정렬 보장이 없다).
+     */
+    private static boolean aligned8(MemorySegment seg) {
+        Object base = seg.heapBase().orElse(null);
+        if (base != null && !(base instanceof long[]) && !(base instanceof double[])) return false;
+        return seg.address() % Long.BYTES == 0;
     }
 
     // ---- 일반 ----

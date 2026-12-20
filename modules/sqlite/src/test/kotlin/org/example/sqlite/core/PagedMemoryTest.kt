@@ -20,7 +20,7 @@ class PagedMemoryTest {
     /** 공유 메모리에 쓸 수 있는 allocator (이 JVM 에서 원자 연산이 되는 것). */
     private val sharedAllocs: List<PageAllocator> = buildList {
         add(BufferPage.direct())
-        add(SegmentPage.heap())
+        add(HeapPages.heap())   // §39: 21 = ArrayPage, 22+ = SegmentPage
         if (BufferPage.HEAP_ATOMICS) add(BufferPage.heap())
         if (ArrayPage.ATOMICS) add(ArrayPage.allocator())
     }
@@ -232,7 +232,7 @@ class PagedMemoryTest {
     }
 
     /** 페이지 0 = SegmentPage, 1 = BufferPage(direct), 2 = ArrayPage, 3 = SegmentPage — 경계마다 종류가 바뀐다. */
-    private fun mixed(): PagedMemory = PagedMemory(MemoryLimits(4, 64, false), SegmentPage.heap()).also {
+    private fun mixed(): PagedMemory = PagedMemory(MemoryLimits(4, 64, false), HeapPages.heap()).also {
         it.replacePage(1, BufferPage.direct().allocate())
         it.replacePage(2, ArrayPage.allocator().allocate())
     }
@@ -254,12 +254,13 @@ class PagedMemoryTest {
         m.writeCString(65536 - 20, s)
         assertEquals(s, m.readCString(65536 - 20))
         if (!ArrayPage.ATOMICS) assertFailsWith<IllegalArgumentException>("공유 메모리에 원자 불가 페이지") {
-            PagedMemory(lim(), SegmentPage.heap()).replacePage(1, ArrayPage.allocator().allocate())
+            PagedMemory(lim(), HeapPages.heap()).replacePage(1, ArrayPage.allocator().allocate())
         }
     }
 
     @Test
     fun `공유 메모리 - allocator 가 atomic 이라고 해도 원자 불가 페이지는 거부`() {
+        assumeJdk22()
         if (ArrayPage.ATOMICS) return
         var handOut = 0
         val lying = object : PageAllocator {
@@ -277,7 +278,7 @@ class PagedMemoryTest {
     @Test
     fun `fill 0 아닌 값 - 페이지마다 배열을 새로 만들지 않는다`() {
         val tmx = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
-        for (a in listOf(BufferPage.direct(), SegmentPage.heap())) {
+        for (a in listOf(BufferPage.direct(), HeapPages.heap())) {
             val m = PagedMemory(MemoryLimits(64, 64, true), a)
             m.fill(0x5A, 0, 64 * 65536)                                    // 워밍업
             val tid = Thread.currentThread().id
@@ -314,6 +315,7 @@ class PagedMemoryTest {
 
     @Test
     fun `SegmentPage - 크기·정렬 위반 거부`() {
+        assumeJdk22()
         assertFailsWith<IllegalArgumentException> { SegmentPage(java.lang.foreign.MemorySegment.ofArray(ByteArray(65536))) }
         assertFailsWith<IllegalArgumentException> { SegmentPage(java.lang.foreign.MemorySegment.ofArray(LongArray(10))) }
         SegmentPage(java.lang.foreign.MemorySegment.ofArray(LongArray(8192)))
@@ -343,4 +345,7 @@ class PagedMemoryTest {
             }
         }
     }
+
+    /** §39 SegmentPage(FFM) 는 jar 의 versions/22 에만 있다 — Java 21 실행(test21)에선 건너뜀. */
+    private fun assumeJdk22() = org.junit.jupiter.api.Assumptions.assumeTrue(Runtime.version().feature() >= 22, "Java 22+ 전용 (SegmentPage)")
 }

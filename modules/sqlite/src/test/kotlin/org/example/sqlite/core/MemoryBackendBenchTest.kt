@@ -95,7 +95,7 @@ class MemoryBackendBenchTest {
         assumeTrue(System.getProperty("sqlol.bench") == "true")
         val impls: List<Pair<String, () -> Memory>> = listOf(
             "DIRECT_BUFFER" to { PagedMemory(MemoryLimits(256, 8192, true), BufferPage.direct()) },
-            "HEAP" to { PagedMemory(MemoryLimits(256, 8192, true), SegmentPage.heap()) },
+            "HEAP" to { PagedMemory(MemoryLimits(256, 8192, true), HeapPages.heap()) },
         )
         repeat(2) { pass ->
             for ((name, mk) in impls) {

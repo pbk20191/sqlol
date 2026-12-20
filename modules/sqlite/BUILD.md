@@ -1925,3 +1925,25 @@ JDK 21 지원의 걸림돌, 암묵 컨텍스트). 필요한 정보가 이미 was
 - route B 진입/종료 = `wasi_thread_start` 가 `start_args.arg` 를 slot 0 디스패처의 첫 인자로 넘기므로, 부르기 직전 그 칸에 홀수 표식
   `ARG_START`/`ARG_EXIT` 을 쓴다 (정렬된 start_args 포인터와 겹치지 않음).
 - 나머지 = guest 발 진짜 spawn (fn ≠ 0). 코드에서 ThreadLocal·ScopedValue·전역 컨텍스트가 모두 사라졌다.
+
+## §39. 최저 Java 21 — Multi-Release JAR + 패키지 봉인 (2026-12-20)
+
+**결정**: 바이트코드·API 를 21 로 낮추고 (Kotlin `jvmTarget 21` + `-Xjdk-release=21`, Java `release 21`), 22+ 전용(FFM)은 jar 의
+`META-INF/versions/22` 에만 둔다. 실행 중 버전 검사·리플렉션 분기 없이 **같은 이름 클래스 두 벌**을 JVM 이 고른다.
+
+| 클래스 | Java 21 (기본본, `src/main/java`) | Java 22+ (`src/java22/java`) |
+|---|---|---|
+| `HeapPages.heap()` (LinearMemory.HEAP) | `ArrayPage` — `byte[]` 뷰 VarHandle 원자 연산이 21 까진 된다 | `SegmentPage` — 힙 `long[]` 세그먼트 |
+| `ShmMapping` (`-shm` 쌍 매핑) | `MappedByteBuffer` + `sun.misc.Unsafe.invokeCleaner` 로 즉시 해제 (21 엔 폐기 예정 표시 없음) | `Arena.ofShared()` → `close()` |
+
+- `invokeCleaner` 는 리플렉션으로 찾는다. 없으면 (jlink 런타임 등 `jdk.unsupported` 없음) GC 해제로 물러나고, DMS 초기화의
+  절단이 실패하면 (Windows: 매핑이 남은 파일은 못 자름) **내용을 0 으로 덮는다** (`HostFiles.resetShm`) — 헤더가 0 이면 SQLite 는
+  초기화 안 됨으로 보고 WAL 에서 복구, 해시 블록도 쓰기 전에 0 으로 채우므로 결과가 같다. 22+ 는 Unsafe 를 부르지 않는다 (26 에서 forRemoval).
+- `SegmentPage` 의 정렬 검사는 23 의 `maxByteAlignment()` 대신 22 에서 되는 판정 (힙 = `long[]`/`double[]` 바탕 + 주소 % 8).
+- **봉인**: manifest `Sealed: true` — 다른 jar 가 `org.example.sqlite.core` 에 클래스를 끼워 넣지 못한다 (internal 보호).
+  JPMS `module-info` 는 보류 (의존성의 자동 모듈 이름에 따라 사용자 빌드가 깨질 수 있음).
+- **검증**: `test21` 태스크 = corretto 21 런타임 + **jar** 를 클래스패스에 (MR 선택은 jar 에서만). 테스트 클래스가 같은 패키지라
+  봉인 jar 로는 로드가 거부되므로 (봉인이 동작한다는 증거) 봉인만 뺀 사본을 쓴다. 0 채우기 경로는 `HostFiles.forceZeroFillForTest` 로
+  25 에서도 밟는다.
+- 결과 (Windows 11): JDK 25 sqlite 196 / JDK 21 sqlite 196 (SegmentPage 직접 테스트 2 건만 건너뜀) / jdbc 473, 실패 0.
+- 덤: Windows 는 죽은 프로세스의 파일 락을 비동기로 푼다 — kill-9 재오픈 테스트가 잠깐 재시도한다 (간헐 실패였음).

@@ -28,7 +28,13 @@ repositories {
 
 kotlin {
     jvmToolchain(25)
+    // §39 최저 Java 21: 바이트코드 21 + JDK 21 API 만 (22+ 전용은 java22 소스셋 → Multi-Release JAR)
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+        freeCompilerArgs.add("-Xjdk-release=21")
+    }
 }
+tasks.named<JavaCompile>("compileJava") { options.release.set(21) }
 
 dependencies {
     // 라이브러리 공개 API에 endive 타입이 노출되지 않으므로 implementation 으로 충분
@@ -156,8 +162,33 @@ sourceSets {
         runtimeClasspath += compat.output
     }
 }
+// §39 Java 22+ 전용 (FFM: MemorySegment 힙 페이지, Arena 매핑) — jar 의 META-INF/versions/22. Java 21 은 main 의 같은 이름 기본본.
+val java22: SourceSet by sourceSets.creating {
+    java.srcDir("src/java22/java")
+    compileClasspath += compat.output
+}
+dependencies {
+    "java22CompileOnly"("org.jspecify:jspecify:1.0.0")
+    "java22Implementation"("run.endive:runtime:1.3.1")
+}
+tasks.named<JavaCompile>("compileJava22Java") { options.release.set(22) }
+sourceSets {
+    named("test") {
+        // JDK 25 테스트가 배포 jar 와 같은 판(22+)을 쓰게 — 같은 이름 클래스는 앞이 이긴다
+        compileClasspath = java22.output + compileClasspath
+        runtimeClasspath = java22.output + runtimeClasspath
+    }
+}
 tasks.named<Jar>("jar") {
     from(compat.output)
+    into("META-INF/versions/22") { from(java22.output) }
+    manifest {
+        attributes(
+            "Multi-Release" to "true",
+            // 다른 jar 가 이 패키지에 클래스를 끼워 넣지 못하게 (internal 클래스 보호)
+            "Sealed" to "true",
+        )
+    }
 }
 
 // compat 클래스를 JDK 11/17/21 에서 실제로 돌리는 하네스 (BUILD §31) — JUnit 테스트(JDK 25 바이트코드)가 못 밟는
@@ -213,7 +244,7 @@ tasks.named("clean") {
     }
 }
 
-tasks.test {
+tasks.withType<Test>().configureEach {
     useJUnitPlatform()
     // 수동 벤치 스위치 (예: StringCodecBenchTest) — `-Dsqlol.bench=true` 를 테스트 JVM 으로 전달
     System.getProperty("sqlol.bench")?.let { systemProperty("sqlol.bench", it) }
@@ -228,3 +259,27 @@ tasks.test {
     System.getProperty("sqlol.sqlite3")?.let { systemProperty("sqlol.sqlite3", it) }
     System.getProperty("sqlol.benchHeap")?.let { maxHeapSize = it }
 }
+
+// §39 Java 21 에서 전체 테스트 — **jar** 를 클래스패스에 (Multi-Release 선택은 jar 에서만 일어난다: 21 = 기본본).
+// 테스트 클래스는 바이트코드 21 (JDK 22+ API 를 쓰는 테스트는 버전 가정으로 건너뜀). `./gradlew :modules:sqlite:test21`
+// 같은 내용·같은 MR 구조, 봉인만 뺀 사본 — 테스트 클래스가 같은 패키지(org.example.sqlite.core)에 있어 봉인 jar 로는 로드가 거부된다
+// (그 거부 자체가 봉인이 동작한다는 증거).
+val jarForTest21 by tasks.registering(Jar::class) {
+    archiveClassifier.set("test21")
+    destinationDirectory.set(layout.buildDirectory.dir("test21-jar"))
+    from(zipTree(tasks.named<Jar>("jar").flatMap { it.archiveFile })) { exclude("META-INF/MANIFEST.MF") }
+    manifest { attributes("Multi-Release" to "true") }
+}
+val test21 by tasks.registering(Test::class) {
+    group = "verification"
+    description = "Java 21 런타임 + Multi-Release jar 로 전체 테스트"
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = files(jarForTest21) + sourceSets["test"].output + configurations["testRuntimeClasspath"]
+    shouldRunAfter(tasks.test)
+}
+tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileTestKotlin") {
+    compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+    compilerOptions.freeCompilerArgs.set(emptyList())   // 테스트는 JDK 25 API 참조 허용 (실행은 버전 가정)
+}
+tasks.named<JavaCompile>("compileTestJava") { options.release.set(21) }

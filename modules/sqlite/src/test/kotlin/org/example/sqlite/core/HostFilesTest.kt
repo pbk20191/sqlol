@@ -179,6 +179,34 @@ class HostFilesTest {
     }
 
     @Test
+    fun `-shm 매핑은 이 JVM 에서 즉시 풀린다 (§39 - 22+ Arena, 21 invokeCleaner) 그리고 풀린 뒤 자를 수 있다`() {
+        assertTrue(ShmMapping.immediateRelease(), "java ${Runtime.version()}")
+        val h = HostFiles.open(shm)
+        try {
+            assertEquals(0, HostFiles.dmsAttach(h))
+            HostFiles.extendShm(h, 32768)
+            val m = HostFiles.mapBuffer(h, 0, 32768)
+            m.buffer().putInt(200, 42)
+            assertTrue(m.release())
+            assertTrue(m.release())   // 멱등
+            java.io.RandomAccessFile(shm.toFile(), "rw").use { it.channel.truncate(0) }   // Windows: 매핑이 남았으면 실패
+            assertEquals(0L, Files.size(shm))
+        } finally { HostFiles.dmsDetach(h); HostFiles.close(h) }
+    }
+
+    @Test
+    fun `DMS 초기화 - 자르기 대신 0 채우기 대체 경로도 처음 상태가 된다 (§39)`() {
+        Files.write(shm, ByteArray(70000) { 7 })
+        HostFiles.forceZeroFillForTest = true
+        val h = HostFiles.open(shm)
+        try {
+            assertEquals(0, HostFiles.dmsAttach(h))
+            assertEquals(70000L, Files.size(shm))   // 자르지 않았다
+            assertTrue(readAround(shm, HostFiles.SHM_DMS).all { it == 0.toByte() })
+        } finally { HostFiles.forceZeroFillForTest = false; HostFiles.dmsDetach(h); HostFiles.close(h) }
+    }
+
+    @Test
     fun `인터럽트된 스레드의 I-O 가 공유 채널을 닫지 않는다`() {
         val h = HostFiles.open(db)
         try {

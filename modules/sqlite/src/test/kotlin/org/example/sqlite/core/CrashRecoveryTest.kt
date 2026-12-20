@@ -160,7 +160,17 @@ class CrashRecoveryTest {
 
         // 부모(이 JVM)가 재오픈: OS 가 자식의 파일락을 해제했어야(아니면 "다른 프로세스가 사용 중") +
         // 자식이 -wal 에 커밋한 프레임이 빈 wal-index 위로 복구돼야 한다.
-        SqliteWal.open(dir, "app.db", readers = 1).use { db ->
+        // Windows 는 죽은 프로세스의 락을 **비동기로** 푼다 (LockFileEx 문서: "시스템 자원에 따라 걸리는 시간이 다르다") → 잠깐 재시도.
+        val reopenDeadline = System.nanoTime() + 10_000_000_000L
+        var reopened: SqliteWal? = null
+        while (reopened == null) {
+            try { reopened = SqliteWal.open(dir, "app.db", readers = 1) }
+            catch (e: IllegalStateException) {
+                if (System.nanoTime() > reopenDeadline || e.message?.contains("다른 프로세스가 사용 중") != true) throw e
+                Thread.sleep(50)
+            }
+        }
+        reopened.use { db ->
             assertEquals("ok", db.queryText("PRAGMA integrity_check"))
             assertEquals(n.toLong(), db.queryLong("SELECT count(*) FROM t"))
         }
