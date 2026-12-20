@@ -22,9 +22,9 @@ class StarveProbeTest {
         return fs.dropWhile { it in futex }.take(4).joinToString(" < ")
     }
 
-    private fun run(mode: MemoryMode, readers: Int, seconds: Int) {
+    private fun run(mode: MemoryMode, readers: Int, seconds: Int, fixedHeapMiB: Int? = null) {
         val out = StringBuilder()
-        SqliteDataSource(Files.createTempDirectory("probe"), "m.db", SqliteOptions(memoryMode = mode)).use { ds ->
+        SqliteDataSource(Files.createTempDirectory("probe"), "m.db", SqliteOptions(memoryMode = mode, fixedHeapMiB = fixedHeapMiB)).use { ds ->
             ds.getConnection().use { c ->
                 c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, w INTEGER, k INTEGER, pad TEXT)")
                 c.execute("CREATE TABLE big(x, pad)")
@@ -32,7 +32,7 @@ class StarveProbeTest {
             }
             val wcon = ds.getConnection().also { it.execute("PRAGMA busy_timeout=5000") }
             val rcon = (1..readers).map { ds.getConnection() }
-            val stop = AtomicBoolean(false); val reads = AtomicLong(); val writes = AtomicLong(); val retries = AtomicLong(); val go = CountDownLatch(1)
+            val stop = AtomicBoolean(false); val reads = AtomicLong(); val writes = AtomicLong(); val retries = AtomicLong(); val rerrs = AtomicLong(); val rlast = java.util.concurrent.atomic.AtomicReference<String?>(); val wlast = java.util.concurrent.atomic.AtomicReference<String?>(); val go = CountDownLatch(1)
             val lat = java.util.concurrent.ConcurrentLinkedQueue<Long>()
             val writer = Thread({
                 go.await(); var k = 0
@@ -40,13 +40,13 @@ class StarveProbeTest {
                     val t0 = System.nanoTime()
                     while (true) {
                         try { wcon.execute("INSERT INTO t(w,k,pad) VALUES (?,?,printf('%.200c','x'))", 0, k++); break }
-                        catch (e: Exception) { retries.incrementAndGet(); runCatching { wcon.execute("ROLLBACK") }; Thread.yield() }
+                        catch (e: Exception) { retries.incrementAndGet(); wlast.set(e.message); runCatching { wcon.execute("ROLLBACK") }; Thread.yield() }
                     }
                     lat += (System.nanoTime() - t0) / 1000; writes.incrementAndGet()
                 }
             }, "probe-writer")
             val rts = rcon.mapIndexed { ri, c -> Thread({ go.await(); var i = 0L
-                while (!stop.get()) { c.queryLong("SELECT pad IS NULL FROM big WHERE rowid = ?", 1 + (i++ * 7919 + ri) % 200000); reads.incrementAndGet() } }, "probe-reader-$ri") }
+                while (!stop.get()) { try { c.queryLong("SELECT pad IS NULL FROM big WHERE rowid = ?", 1 + (i++ * 7919 + ri) % 200000); reads.incrementAndGet() } catch (e: Exception) { rerrs.incrementAndGet(); rlast.set(e.message) } } }, "probe-reader-$ri") }
             writer.start(); rts.forEach { it.start() }
             val wid = writer.id
             val rid = rts.firstOrNull()?.id ?: -1L
@@ -74,7 +74,7 @@ class StarveProbeTest {
             stop.set(true); writer.join(); rts.forEach { it.join() }
             val ls = lat.sorted()
             fun p(q: Double) = ls[((ls.size - 1) * q).toInt()]
-            out.append("[probe $mode r=$readers ${"%.1f".format(sec)}s] 쓰기 ${"%.0f".format(writes.get() / sec)}tx/s 읽기 ${"%.0f".format(reads.get() / sec)}q/s 재시도 ${retries.get()} ")
+            out.append("[probe $mode${fixedHeapMiB?.let { " fixed=${it}MiB" } ?: ""} r=$readers ${"%.1f".format(sec)}s] 쓰기 ${"%.0f".format(writes.get() / sec)}tx/s 읽기 ${"%.0f".format(reads.get() / sec)}q/s 재시도 ${retries.get()} 읽기오류 ${rerrs.get()} ${wlast.get()?.take(80) ?: ""} ${rlast.get()?.take(80) ?: ""} ")
             out.append("쓰기 지연 µs p50=${p(0.5)} p90=${p(0.9)} p99=${p(0.99)} max=${ls.last()} | 표본 $samples\n")
             out.append("  상태: " + state.entries.sortedByDescending { it.value }.joinToString { "${it.key}=${"%.1f".format(100.0 * it.value / samples)}%" } + "\n")
             out.append("  맨 위 프레임: " + top.entries.sortedByDescending { it.value }.take(12).joinToString { "${it.key}=${"%.1f".format(100.0 * it.value / samples)}%" } + "\n")
@@ -94,6 +94,8 @@ class StarveProbeTest {
         assumeTrue(System.getProperty("sqlol.bench") == "true")
         run(MemoryMode.SHARED, 8, 3)   // 워밍업
         run(MemoryMode.PER_CONNECTION, 8, 3)
-        for (m in listOf(MemoryMode.SHARED, MemoryMode.PER_CONNECTION)) for (r in listOf(0, 1, 4, 8)) if (m == MemoryMode.SHARED || r == 8) run(m, r, 8)
+        for (m in listOf(MemoryMode.SHARED, MemoryMode.PER_CONNECTION)) for (r in listOf(0, 1, 4, 8)) run(m, r, 8)
+        // 고정 C 힙 (§17) — soft limit 압박에서 캐시 재활용이 커넥션 안에서만 일어나도 버티는지
+        for (m in listOf(MemoryMode.SHARED, MemoryMode.PER_CONNECTION)) for (r in listOf(0, 8)) run(m, r, 8, fixedHeapMiB = 8)
     }
 }

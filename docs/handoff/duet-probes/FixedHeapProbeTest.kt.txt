@@ -1,0 +1,53 @@
+package org.example.sqlite.core
+
+import org.junit.jupiter.api.Assumptions.assumeTrue
+import java.nio.file.Files
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.test.Test
+
+/** 4차 자료 (커밋 안 함): FixedHeapTest 의 24 커넥션 부하를 풀 크기·cache_size·모드별로 — NOMEM 이 나는 경계. */
+class FixedHeapProbeTest {
+    private val mib = 1024L * 1024
+
+    private fun one(mode: MemoryMode, poolMiB: Int, conns: Int, cacheKiB: Int?): String {
+        val dir = Files.createTempDirectory("fhp")
+        return SqliteDataSource(dir, "h.db", SqliteOptions(memoryMode = mode, tempStore = TempStore.JVM_HEAP, fixedHeapMiB = poolMiB,
+            yieldEveryOps = 1000, cacheSizeKiB = cacheKiB)).use { ds ->
+            ds.getConnection().use { con ->
+                con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT, b BLOB)")
+                con.execute("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 8000) INSERT INTO t(k, b) SELECT hex(randomblob(16)), randomblob(4000) FROM c")
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            }
+            val start = ds.linearMemoryBytes()
+            val cs = List(conns) { ds.getConnection() }
+            val pool = Executors.newFixedThreadPool(conns, Thread.ofVirtual().factory())
+            var nomem = 0; var ok = 0; var first: String? = null
+            val t0 = System.nanoTime()
+            try {
+                repeat(2) {
+                    cs.map { c -> pool.submit(Callable {
+                        for (sql in listOf("SELECT sum(length(b)) FROM t", "SELECT k FROM (SELECT k, b FROM t ORDER BY k) LIMIT 1")) {
+                            try { c.queryText(sql); synchronized(this) { ok++ } }
+                            catch (e: Exception) { synchronized(this) { nomem++; if (first == null) first = "${sql.take(30)}: ${e.message?.take(60)}" } }
+                        }
+                    }) }.forEach { it.get(5, TimeUnit.MINUTES) }
+                }
+            } finally { pool.shutdownNow(); cs.forEach { it.close() } }
+            val ms = (System.nanoTime() - t0) / 1_000_000
+            "[fhp $mode pool=${poolMiB}MiB conns=$conns cache=${cacheKiB ?: "기본"}KiB] 성공 $ok 실패 $nomem ${ms}ms C힙최고 ${ds.cHeapHighwaterBytes() / mib}MiB 선형 +${(ds.linearMemoryBytes() - start) / mib}MiB ${first ?: ""}"
+        }
+    }
+
+    @Test
+    fun probe() {
+        assumeTrue(System.getProperty("sqlol.bench") == "true")
+        val lines = ArrayList<String>()
+        for (pool in listOf(8, 12, 16, 32)) lines += one(MemoryMode.SHARED, pool, 24, null)
+        for (c in listOf(8, 12)) lines += one(MemoryMode.SHARED, 8, c, null)
+        lines += one(MemoryMode.SHARED, 8, 24, 256)
+        lines += one(MemoryMode.PER_CONNECTION, 8, 24, null)
+        lines.forEach(::println)
+    }
+}

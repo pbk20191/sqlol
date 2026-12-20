@@ -141,7 +141,7 @@ WASI_SDK=/path/to/wasi-sdk-33+ ./wasm-lib/build.sh
 -DSQLITE_ENABLE_STAT4 -DSQLITE_ENABLE_UPDATE_DELETE_LIMIT
 -DSQLITE_ENABLE_API_ARMOR -DSQLITE_ENABLE_EXPLAIN_COMMENTS -DSQLITE_ENABLE_OFFSET_SQL_FUNC
 -DSQLITE_ENABLE_QPSG -DSQLITE_ENABLE_RBU -DSQLITE_ENABLE_SORTER_REFERENCES
--DSQLITE_ENABLE_NULL_TRIM -DSQLITE_ENABLE_PERCENTILE -DSQLITE_ENABLE_MEMORY_MANAGEMENT
+-DSQLITE_ENABLE_NULL_TRIM -DSQLITE_ENABLE_PERCENTILE
 -DSQLITE_ENABLE_COLUMN_USED_MASK -DSQLITE_ENABLE_CARRAY
 # JSON / sqlite3_deserialize 는 3.53 기본 내장
 ```
@@ -1052,9 +1052,10 @@ MemPage.aData). 페이지를 다른 슬롯으로 되살리면 PgHdr 를 무효�
 - 빌드: `-DSQLITE_ENABLE_MEMSYS5` (컴파일만, 기본 동작은 그대로 dlmalloc). `helpers.c` 의 `jvm_config_fixed_heap(nByte, mnReq)`
   가 dlmalloc 에서 풀을 한 번 잡고 `SQLITE_CONFIG_MEMSTATUS=1` + `SQLITE_CONFIG_HEAP` 를 건다 (sqlite3_config 는 가변 인자라 래퍼).
   `JvmVfsRuntime(preopens, fixedHeapBytes)` 가 `install_jvm_vfs`(= sqlite3_initialize) **전에** 호출하고, 직후 soft heap limit = 풀의 3/4.
-- 압박 시 동작: soft limit 에 닿으면 `mem0.nearlyFull` → pcache1 이 새 페이지 대신 LRU 재활용(미스는 JVM 힙 캐시 적중),
-  sorter 는 `sqlite3HeapNearlyFull()` 로 조기 PMA 스필(→ `TempStore.JVM_HEAP` 면 JVM 힙), `ENABLE_MEMORY_MANAGEMENT` 의
-  `sqlite3_release_memory`. 풀이 진짜로 차면 그 문장만 SQLITE_NOMEM.
+- 압박 시 동작: soft limit 에 닿으면 `mem0.nearlyFull` → pcache1 이 새 페이지 대신 **자기 캐시의** LRU 페이지를 재활용
+  (`pcache1UnderMemoryPressure()` → `pcache1FetchStage2`, 미스는 JVM 힙 캐시 적중), sorter 는 `sqlite3HeapNearlyFull()` 로 조기 PMA 스필
+  (→ `TempStore.JVM_HEAP` 면 JVM 힙). 풀이 진짜로 차면 그 문장만 SQLITE_NOMEM.
+  (§52 전까지는 `ENABLE_MEMORY_MANAGEMENT` 의 `sqlite3_release_memory` 가 **다른 커넥션의** 캐시 페이지까지 풀어 줬다 — 그 옵션은 뺐다.)
 - MEMSTATUS: 이 모드에서만 런타임에 켠다. memsys5 는 MEMSTATUS 가 켜져 있으면 mem0 뮤텍스만 쓰고 자기 뮤텍스를 안 잡으므로
   이중 잠금 없음 (§12 의 MEMSTATUS=0 기본값은 dlmalloc 모드에 그대로).
 - 진단: `SqliteDataSource.cHeapUsedBytes()` / `cHeapHighwaterBytes()` (고정 힙 모드에서만 집계).
@@ -2240,3 +2241,47 @@ JDBC `SQLException` errorCode 9). 뮤텍스·join 대기나 체크포인트처�
 테스트: `MixedRuntimeTest` (공유/커넥션별 × HEAP/DIRECT 네 설정의 쓰기·읽기 커넥션이 같은 파일에서 동시에 — 합계 불변·integrity_check,
 JVM·NATIVE 락 둘 다), 파일 단위 옵션 거절. jdbc `SqlolOptionsTest` 를 새 규칙으로 (메모리 모드·선형 메모리·확장이 다른 세 커넥션이
 같은 데이터를 보고, `jvmPageCache` 가 다르면 거절).
+
+## §52. `SQLITE_ENABLE_MEMORY_MANAGEMENT` 제거 — SHARED 쓰기 굶음 (2026-12-21, Duet `duet/linux-verify`)
+
+원인 (3차 G, 결과 문서): 이 옵션은 pcache1 을 통합 캐시(mode-2)로 고정한다 → SHARED 런타임(= SQLite 인스턴스 하나)의 모든 커넥션이
+페이지 캐시 그룹 하나와 LRU 뮤텍스 하나를 같이 쓰고, 읽기 8개가 점 조회마다 그 뮤텍스를 잡아 writer 가 굶었다 (writer 시간의 ~80% 가
+`pcache1Fetch`/`pcache1Unpin` 의 futex 대기). 옵션을 빼면 `SQLITE_THREADSAFE` 빌드는 커넥션마다 캐시를 따로 가진다 (`separateCache`).
+
+- `build.sh`·§2 플래그 목록에서 삭제, §17 "압박 시 동작" 고침. 코드 변경은 `JvmVfsRuntime` 주석 한 줄뿐.
+- 재빌드: 두 경로에서 같은 md5 `01137d99…`. wasm 1,896,268 → **1,894,840 B**, 코어 jar 1,788,587 → **1,787,958 B**. `disableInterruptPolling` 통과.
+
+**얻은 것** (`MemoryModeBenchTest` JVM 락 3회 중앙값, Linux 4 vCPU):
+
+| 셀 | 4w+4r tx/s 전 → 후 | 1w+8r tx/s 전 → 후 | 읽기 q/s (1w+8r) 전 → 후 |
+|---|---|---|---|
+| SHARED + DIRECT_BUFFER | 2,006 → **9,334** | 857 → **10,590** | 59,181 → 73,232 |
+| SHARED + HEAP | 1,458 → **11,775** | 764 → **10,625** | 60,211 → 70,105 |
+| PER_CONNECTION + HEAP | 7,731 → 7,197 | 7,478 → 7,422 | 66,307 → 68,959 |
+
+이 벤치에서는 SHARED 가 쓰기도 PER_CONNECTION 을 넘는다 — §44 의 기본값(PER_CONNECTION) 근거였던 "동시 쓰기 2.5~2.8배" 가
+이 옵션 탓이었을 수 있다 (Windows 에서 다시 잴 것).
+
+**잃은 것 — 고정 C 힙에서 NOMEM** (이게 가장 중요한 결과):
+- `sqlite3_release_memory()` 가 빠지면서, soft heap limit 에 닿았을 때 **다른 커넥션의** 캐시 페이지를 풀어 주는 길이 사라졌다.
+  각 커넥션은 자기 캐시 안에서만 재활용하므로, 커넥션 수 × 캐시가 풀을 다 차지하면 그 위의 할당(정렬 버퍼 등)이 NOMEM 이 된다.
+- `FixedHeapTest` "선형 메모리 - 커넥션 24개 기본 cache_size 동시 스캔·정렬…" (SHARED, 풀 8MiB, 24 커넥션) 이 **세 세트·JDK 21 모두 실패**:
+  `query rc=7 (out of memory): SELECT k FROM (SELECT k, b FROM t ORDER BY k) LIMIT 1`. 옛 wasm 에서는 통과.
+  같은 테스트의 나머지 둘(일관성·큰 할당)과 `JvmPageCacheTest`·`HeapTempStoreTest` 는 통과.
+- 경계 (같은 부하, 프로브 — 성공/실패 문장 수, 96 중):
+
+| 설정 | 옛 wasm | 새 wasm |
+|---|---|---|
+| SHARED 풀 8MiB, 24 커넥션 | 96/0 (C 힙 최고 6MiB) | 77/**19** (7MiB) |
+| SHARED 풀 12MiB, 24 커넥션 | 96/0 | 92/**4** |
+| SHARED 풀 16MiB, 24 커넥션 | 96/0 | 96/0 (15MiB) |
+| SHARED 풀 8MiB, 8·12 커넥션 | 통과 | 통과 |
+| SHARED 풀 8MiB, 24 커넥션, cache_size 256KiB | 96/0 | 76/**20** |
+| PER_CONNECTION 풀 8MiB, 24 커넥션 | 통과 | 통과 (커넥션마다 풀) |
+
+  실패는 전부 ORDER BY 문장. cache_size 를 줄여도 실패가 그대로라 페이지 캐시만의 문제는 아니다 — 정렬 버퍼 할당이 풀의 남은 자리를 못 얻는다 (추정).
+  옛 wasm 은 같은 부하에서 1.5~1.8배 느렸다 (release_memory 가 남의 캐시를 비우는 비용).
+- 판단할 것 (Windows 쪽, 손대지 않았음): ① 고정 힙을 쓸 때 풀 크기를 커넥션 수에 맞추라고 문서화하고 테스트 풀을 16MiB 로,
+  ② 고정 힙 모드에서만 비슷한 동작을 직접 (예: soft limit 에 닿으면 다른 커넥션에 `sqlite3_db_release_memory` — 이건 옵션 없이도 있다),
+  ③ 옵션을 되살리고 SHARED 굶음은 다른 길로 (커넥션마다 `SQLITE_CONFIG_PCACHE2` 등). 고정 힙 프로브(풀 8MiB, 1w+8r)에서는 NOMEM 없이
+  SHARED 쓰기가 258 → 1,787 tx/s 로 올랐다.
