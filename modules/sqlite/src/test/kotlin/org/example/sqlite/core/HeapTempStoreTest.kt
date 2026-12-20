@@ -17,6 +17,15 @@ class HeapTempStoreTest {
 
     private val rows = 250_000
 
+    @Test
+    fun `jimfs 가 클래스패스에 없으면 어떤 의존성을 넣어야 하는지 알려 준다`() {
+        // 부모 없는 로더 = 부트 클래스만 보임 → jimfs 없음 (jimfs·guava 는 선택 의존성)
+        val bare = java.net.URLClassLoader(arrayOf(), null)
+        val e = org.junit.jupiter.api.assertThrows<IllegalStateException> { SqliteDataSource.requireJimfs(bare) }
+        assertTrue(e.message!!.contains("com.google.jimfs:jimfs"), e.message)
+        SqliteDataSource.requireJimfs(javaClass.classLoader)   // 테스트 클래스패스엔 있다
+    }
+
     private fun runBigSort(ds: SqliteDataSource, pragma: String?): Pair<Long, Long> {
         ds.getConnection().use { con ->
             con.execute("CREATE TABLE IF NOT EXISTS big(id INTEGER PRIMARY KEY, k TEXT)")

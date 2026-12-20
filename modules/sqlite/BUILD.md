@@ -1800,3 +1800,10 @@ RESERVED 반영, `-shm` 디스크·헤더 3007000·마지막 연결 때 삭제, 
 
 검증 (Windows 11, JDK 25): sqlite 192 실패 0 (건너뜀 44 = 벤치 17 + @Disabled 스파이크 4 + Windows 의 nativeLocking 23 — sqlite3 CLI 상호운용 4 포함),
 jdbc 473 실패 0. **POSIX 재검증 필요** (endive 1.3.1 로 기본 3모드·opt-in 2모드, 성능 게이트).
+### §33 후속 — 정리 + 라이브러리 의존성 줄이기
+- `WasiOptions.inheritSystem()` (1.3.1 deprecated) → `inheritSystemStreams()` (같은 동작).
+- readlink 보강은 endive 1.3.1 이 못 하는 한 경우만: 링크 대상이 preopen 안의 **호스트 절대 경로**면 guest 절대 경로로. 상대 경로는 endive 그대로.
+- **jimfs(+guava ≈ 3.1MB) 를 선택 의존성으로** (`compileOnly`): `TempStore.JVM_HEAP` 에서만 쓴다. 없이 그 옵션을 켜면 열 때
+  `IllegalStateException("TempStore.JVM_HEAP 은 선택 의존성 com.google.jimfs:jimfs 가 필요합니다 …")` (클래스를 건드리기 전에 확인).
+  런타임 의존성: kotlin-stdlib + endive(runtime·wasm·wasi·log) 만. 라이브러리 + 의존성 약 8MB → 5MB.
+  남은 큰 덩어리 = AOT 머신 두 벌 (`JvmVfsModuleMachineFuncGroup_0` / `…St…`, 각 압축 ~0.95MB).

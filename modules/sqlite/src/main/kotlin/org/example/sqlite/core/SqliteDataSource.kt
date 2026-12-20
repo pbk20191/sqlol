@@ -241,8 +241,21 @@ class SqliteDataSource @JvmOverloads constructor(
             }
         }
 
+        /**
+         * jimfs(+guava ~3MB)는 [TempStore.JVM_HEAP] 에서만 쓰는 **선택 의존성** (compileOnly) — 없으면 쓸 의존성을 알려 준다.
+         * 클래스를 직접 건드리기 전에 확인해야 NoClassDefFoundError 대신 이 메시지가 나간다.
+         */
+        internal fun requireJimfs(loader: ClassLoader?) {
+            try { Class.forName("com.google.common.jimfs.Jimfs", false, loader) }
+            catch (e: ClassNotFoundException) {
+                throw IllegalStateException(
+                    "TempStore.JVM_HEAP 은 선택 의존성 com.google.jimfs:jimfs 가 필요합니다 (예: implementation(\"com.google.jimfs:jimfs:1.3.2\"))", e)
+            }
+        }
+
         /** JVM 힙 인메모리 "/tmp" — 블록 단위로 커지고, 파일이 지워지고 닫히면 블록이 GC 된다. */
         private fun heapTmpDir(): Path {
+            requireJimfs(SqliteDataSource::class.java.classLoader)
             val fs = com.google.common.jimfs.Jimfs.newFileSystem(
                 com.google.common.jimfs.Configuration.unix().toBuilder()
                     // endive WASI 의 path_filestat_get 이 "unix:*" 속성을 읽는다 (없으면 NPE → wasm 관통

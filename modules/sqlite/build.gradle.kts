@@ -39,7 +39,9 @@ dependencies {
     testImplementation("run.endive:compiler:1.3.1")
     // 임시 파일(sorter 스필·임시 테이블·VACUUM)을 JVM 힙에 두는 옵션 (TempStore.JVM_HEAP) —
     // WASI "/tmp" preopen 을 인메모리 NIO FileSystem 으로. 파일 내용 = 힙 블록, 삭제·close 시 GC 회수.
-    implementation("com.google.jimfs:jimfs:1.3.2")
+    // **선택 의존성**: jimfs 가 guava(~3MB)를 끌고 오므로 이 옵션을 쓰는 쪽만 넣는다 (없으면 열 때 명확한 오류).
+    compileOnly("com.google.jimfs:jimfs:1.3.2")
+    testImplementation("com.google.jimfs:jimfs:1.3.2")
 
     testImplementation(kotlin("test"))
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
