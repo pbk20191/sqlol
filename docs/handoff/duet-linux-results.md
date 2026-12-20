@@ -113,7 +113,48 @@ sqlite-vec 를 넣었던 빌드에서는 207 (VEC 테스트 1 포함) 모두 통
 
 ## 남은 것 / 판단이 필요한 것
 
-- jdbc `WorkerDB.version()` 이 아직 `"3.53.0"` 을 돌려준다 — jdbc 쪽 작업과 겹치지 않게 손대지 않았다. 3.55.0 으로 바꿀 것.
-- `SqliteExtension` 을 JDBC URL/Properties 로 고르게 하는 것은 Windows 쪽 jdbc 옵션 작업 몫 (지금은 코어 기본 = CSV·VEC 를 뺀 전부).
-- 커밋된 wasm 에 wasi-libc 의 `.debug_*` 섹션(~140 KB)이 그대로 들어 있다. AOT 는 쓰지 않으므로 jar 크기와는 무관하지만,
-  `wasm-tools strip` 을 build.sh 끝에 넣으면 저장소의 wasm 이 줄고 빌드 경로에 따른 바이트 차이도 없어진다 (안 함).
+- ~~jdbc `WorkerDB.version()` 이 `"3.53.0"`~~ → §48 에서 `"3.55.0"` 으로 바뀌었다.
+- `SqliteExtension` 을 JDBC URL/Properties 로 고르게 하는 것은 Windows 쪽 jdbc 옵션 작업 몫 (지금은 코어 기본 = CSV 를 뺀 전부) → §48 의 `sqlol.*` 옵션으로 처리됐다.
+- ~~커밋된 wasm 에 `.debug_*` 섹션(~140 KB)이 들어 있다~~ → 2차 D 에서 처리. 실제 크기는 ~350 KB 였다 (BUILD §50).
+
+---
+
+# 2차 (2026-12-20) — §48·§49 검증 + wasm strip
+
+기준: `duet/linux-verify` 45b4bc1 (`native-locking` 의 §48 회귀 수정·JDBC `sqlol.*` 옵션 + §49 인터럽트). 환경은 1차와 같다
+(Ubuntu 24.04.5 · 커널 6.18.44 · JDK 25.0.5.1 / 21.0.13.1 · sqlite3 3.45.1 · `LANG=C.UTF-8` · root).
+멈춤 감시: 테스트 JVM(`Gradle Test Executor`)이 15분을 넘기면 `jcmd Thread.print` + `Thread.dump_to_file` 을 5분마다 남기는 감시를 두고 돌렸다.
+
+## C. §48·§49 Linux 검증 (45b4bc1, 커밋된 wasm 그대로)
+
+| 세트 | sqlite (JDK 25) | sqlite (JDK 21) | jdbc (JDK 25) | jdbc (JDK 21) | Spring |
+|---|---|---|---|---|---|
+| 기본 | 219, skip 18, 실패 0 | 219, skip 20, 실패 0 | 484, skip 23, 실패 1 (root) | 484, skip 23, 실패 1 (root) | 3 통과 |
+| NATIVE | 219, skip 18, 실패 0 | — | 484, skip 23, 실패 1 (root) | — | — |
+| SHARED | 219, skip 18, 실패 0 | — | 484, skip 23, 실패 1 (root) | — | — |
+
+- Windows 수(sqlite 219 · jdbc 484 · Spring 3)와 같다. 실패는 1차와 같은 root 환경 1건뿐.
+- **멈춤 없음** — 세 세트 모두 감시가 한 번도 덤프를 뜨지 않았다 (기본 세트 gradle 전체 7분 44초).
+- 지정한 테스트 (세 세트 모두 통과): `BusyRetryTest` 2 · `MemoryWaitNotifyTest` 3 · `WalIndexReuseTest` 4 · `JvmPageCacheTest` 2 ·
+  `FixedHeapTest` 3 · `InterruptTest` 4 · `GuestThreadsTest` 4 · jdbc `FileUriTest` 2 · `SqlolOptionsTest` 5 · `InterruptJdbcTest` 2.
+- `JvmPageCacheTest`·`FixedHeapTest` 의 "일관성" 테스트는 세 세트 모두 통과. 테스트의 BUSY 재시도 루프는 횟수를 찍지 않아 Linux 에서 몇 번
+  다시 했는지는 셀 수 없었다. 코어의 재시도가 소진될 때 나는 `BUSY/PROTOCOL 지속` 예외는 한 번도 없었다. 걸린 시간: JvmPageCacheTest 5.6~10.7초, FixedHeapTest 12.3~18.9초.
+
+## D. wasm strip (BUILD §50)
+
+- `build.sh` 끝에 `wasm-tools strip` (기본: 사용자 정의 섹션 제거, `name` 유지). 1차에 "~140 KB" 라고 적은 디버그 섹션은 실제 ~350 KB 였다.
+- strip 만의 효과: 커밋본 wasm 과 그걸 strip 한 wasm 으로 만든 코어 jar 를 풀어 비교 — **차이 없음** (둘 다 1,801,579 B).
+- strip 뒤에도 빌드 디렉터리에 따라 바이트가 달랐다. 원인은 ext/misc 의 `assert` 가 켜져 있어 데이터 섹션에 `ext_misc.c` 의 절대 경로가 들어간 것.
+  `ext_misc.o` 를 `-DNDEBUG` 로 빌드해 없앴다. 서로 다른 두 경로에서 빌드한 결과의 md5 가 같다.
+- 크기: wasm 2,262,272 → **1,896,268 B** · 코어 jar 1,801,579 → **1,784,479 B** (−17 KB, assert 를 뺀 몫).
+- §49 `disableInterruptPolling`: 재생성한 머신 클래스에서도 통과 (`checkInterruption()V` 1개를 찾아 비움, `javap` 로 본문이 `return` 인 것 확인).
+
+### D 뒤 테스트 (재빌드 wasm)
+
+| 세트 | sqlite (JDK 25) | sqlite (JDK 21) | jdbc (JDK 25) | jdbc (JDK 21) | Spring |
+|---|---|---|---|---|---|
+| 기본 | 219, skip 18, 실패 0 | 219, skip 20, 실패 0 | 484, skip 23, 실패 1 (root) | 484, skip 23, 실패 1 (root) | 3 통과 |
+| NATIVE | 219, skip 18, 실패 0 | — | 484, skip 23, 실패 1 (root) | — | — |
+| SHARED | 219, skip 18, 실패 0 | — | 484, skip 23, 실패 1 (root) | — | — |
+
+C 와 같은 수, 멈춤 없음 (감시 덤프 0).

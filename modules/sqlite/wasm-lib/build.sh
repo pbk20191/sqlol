@@ -56,7 +56,8 @@ FEATURES=(
   -I"$AMALG"
 # 정적 링크 확장 (BUILD.md §29, §47): shell.c 의 ext/misc + uuid/csv → 한 번역 단위, 커넥션마다 jvm_register_extensions 로 켠다
 "$SCRIPT_DIR/ext/gen_ext_misc.sh" "$AMALG/shell.c" "$OUT/ext_misc.c"
-"$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$OUT/ext_misc.c" -o "$OUT/ext_misc.o" -I"$AMALG"
+# -DNDEBUG: ext/misc 의 assert 를 뺀다 (안 빼면 assert 실패 메시지용 __FILE__ = 빌드 머신의 절대 경로가 데이터 섹션에 들어가 재현성이 깨진다, §50)
+"$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -DNDEBUG -c "$OUT/ext_misc.c" -o "$OUT/ext_misc.o" -I"$AMALG"
 "$CLANG" --target=wasm32-wasip1-threads -pthread -mexec-model=reactor \
   -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/os_jvm.o" "$OUT/helpers.o" "$OUT/ext_misc.o" \
   -Wl,--shared-memory,--import-memory,--export-memory,--export-all,--allow-undefined,--growable-table,--initial-memory=4194304,--max-memory=2147483648
@@ -66,7 +67,10 @@ FEATURES=(
 # 브리지 import 에 연결해 한 모듈로 합친다 (브리지 함수가 각 pthread child 인스턴스 안에서 직접 돈다).
 "$WASM_TOOLS" parse "$SCRIPT_DIR/gc-bridge/sqlite_gc_bridge.wat" -o "$OUT/gc-bridge.wasm"
 "$WASM_MERGE" "$OUT/sqlite3-jvmvfs.wasm" sqlite "$OUT/gc-bridge.wasm" gc --all-features --disable-compact-imports \
-  -o "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm"
+  -o "$OUT/sqlite3-jvm-merged.wasm"
+# 사용자 정의 섹션 제거 (BUILD.md §50): wasi-libc 의 .debug_*(~140 KB, 빌드 경로 문자열이 들어 있어 머신마다 바이트가 달라진다)·
+# producers·target_features. `name` 섹션은 남긴다 (AOT 생성 코드의 함수 이름·스택 트레이스). AOT 는 사용자 정의 섹션을 쓰지 않는다.
+"$WASM_TOOLS" strip "$OUT/sqlite3-jvm-merged.wasm" -o "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm"
 "$WASM_TOOLS" validate --features all "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm"
 
 ls -la "$SCRIPT_DIR/../chicory-aot/sqlite3-jvm.wasm"   # §36: 스레드 없는 전문화 모듈(④) 제거

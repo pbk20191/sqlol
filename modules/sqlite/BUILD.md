@@ -2204,3 +2204,16 @@ JDBC `SQLException` errorCode 9). 뮤텍스·join 대기나 체크포인트처�
 `GuestThreadsTest` 의 NATIVE 매핑 인터럽트 테스트는 이제 "플래그가 남고 문장·close 가 정상으로 끝난다" 를 본다.
 
 검증 (Windows 11): sqlite 219 (JDK 25·21) / jdbc 484 (JDK 25·21) / Spring 3, NATIVE sqlite 219 / jdbc 484 — 실패 0.
+
+## §50. wasm strip + 경로와 무관한 재현 빌드 (2026-12-20, Duet `duet/linux-verify`)
+
+- `build.sh`: `wasm-merge` 결과를 `out/sqlite3-jvm-merged.wasm` 에 두고 `wasm-tools strip` 해서 `chicory-aot/sqlite3-jvm.wasm` 으로.
+  기본 strip 은 사용자 정의 섹션(wasi-libc 의 `.debug_*`, `producers`, `target_features`)을 지우고 `name` 은 남긴다 (지금 모듈엔 `name` 이 없다).
+  §47 결과 문서의 "~140 KB" 는 잘못 셌다 — `.debug_info`·`.debug_abbrev` 까지 합쳐 실제로는 **~350 KB** (2,262,272 → 1,911,884 B).
+- strip 만으로는 AOT 산출물이 **바이트 단위로 같다**: 커밋본 wasm 과 그걸 strip 한 wasm 으로 각각 `:modules:sqlite:jar` 를 만들어 풀어 비교
+  (`diff -r` 차이 없음, 1,801,579 B 둘 다). AOT 는 사용자 정의 섹션을 읽지 않는다.
+- strip 뒤에도 빌드 디렉터리에 따라 바이트가 달랐다 — 데이터 섹션에 `…/wasm-lib/out/ext_misc.c` 절대 경로가 있었다. ext/misc 소스의
+  `assert` 가 켜진 채라 실패 메시지용 `__FILE__` 이 들어간 것. `ext_misc.o` 를 `-DNDEBUG` 로 (sqlite3.c 는 원래 assert 가 꺼져 있다).
+  이제 서로 다른 경로 두 곳에서 빌드한 결과가 md5 까지 같다 (`23289910…`). 데이터 섹션에 `/home` 같은 경로 문자열 없음.
+- 크기: wasm 2,262,272 → **1,896,268 B**. 코어 jar 1,801,579 → **1,784,479 B** (−17 KB — assert 를 뺀 몫. strip 몫은 0).
+- §49 의 `disableInterruptPolling` 은 재생성한 머신 클래스에서도 `checkInterruption()V` 를 정확히 1개 찾아 비운다 (빌드 통과, `javap` 로 본문 `return` 확인).
