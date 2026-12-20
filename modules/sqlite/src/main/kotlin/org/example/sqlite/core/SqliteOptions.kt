@@ -2,10 +2,10 @@ package org.example.sqlite.core
 
 /** 임시 파일(sorter 스필, 임시 테이블/인덱스, VACUUM, statement 저널)을 어디에 둘지. */
 /**
- * linear memory 구현 (§25, §29). 둘 다 64KiB 페이지 배열이라 grow 는 기존 내용을 복사하지 않고, 원자 연산은 락 없는 VarHandle.
- * - [DIRECT_BUFFER] (공유 모드 기본): [NioBufferMemory] — 힙 밖 direct ByteBuffer 페이지, 절대 인덱스 벌크.
+ * linear memory 구현 (§25, §29, §31) — 둘 다 [PagedMemory] (64KiB [Page] 배열)라 grow 는 기존 내용을 복사하지 않고, 원자 연산은 락 없는 VarHandle.
+ * - [DIRECT_BUFFER] (공유 모드 기본): [BufferPage.direct] — 힙 밖 direct ByteBuffer 페이지, 절대 인덱스 벌크.
  *   `-XX:MaxDirectMemorySize`(기본 = 최대 힙) 안에 들어야 하고, 런타임을 닫은 뒤 GC 가 돌아야 반환된다.
- * - [HEAP] (커넥션별 모드 기본): [SegmentMemory] — JVM 힙 `long[]` 페이지를 MemorySegment 로 (8바이트 정렬이라 힙에서도 원자 연산 가능).
+ * - [HEAP] (커넥션별 모드 기본): [SegmentPage.heap] — JVM 힙 `long[]` 페이지를 MemorySegment 로 (8바이트 정렬이라 힙에서도 원자 연산 가능).
  *   런타임을 닫으면 GC 가 바로 가져가고, 메모리 압박이 힙에 보인다.
  * 쓰지 않는 것: endive `ByteArrayMemory`(JDK 22+ 원자 연산 = 주소별 모니터, 2.6~2.9배 느림), endive `ByteBufferMemory`
  * (벌크가 공유 position → 병렬 오염), §26 줄무늬 락 `HeapMemory`(공유 모드 경합, §29 에서 제거).

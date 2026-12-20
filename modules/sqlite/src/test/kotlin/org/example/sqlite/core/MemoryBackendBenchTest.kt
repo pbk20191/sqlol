@@ -11,7 +11,7 @@ import kotlin.concurrent.thread
 import kotlin.test.Test
 
 /**
- * §25/§29 linear memory 구현 비교 (DIRECT_BUFFER = NioBufferMemory, HEAP = SegmentMemory) — 극한 부하. `-Dsqlol.bench=true -Dsqlol.benchHeap=2g`.
+ * §25/§29 linear memory 구현 비교 (DIRECT_BUFFER = PagedMemory+BufferPage.direct, HEAP = PagedMemory+SegmentPage.heap) — 극한 부하. `-Dsqlol.bench=true -Dsqlol.benchHeap=2g`.
  * 지표: 시간, GC 누적 시간·횟수, 힙/힙 밖(direct) 사용량, linear memory 크기.
  */
 class MemoryBackendBenchTest {
@@ -94,8 +94,8 @@ class MemoryBackendBenchTest {
     fun `메모리 연산 마이크로`() {
         assumeTrue(System.getProperty("sqlol.bench") == "true")
         val impls: List<Pair<String, () -> Memory>> = listOf(
-            "DIRECT_BUFFER" to { NioBufferMemory(MemoryLimits(256, 8192, true)) },
-            "HEAP" to { SegmentMemory(MemoryLimits(256, 8192, true)) },
+            "DIRECT_BUFFER" to { PagedMemory(MemoryLimits(256, 8192, true), BufferPage.direct()) },
+            "HEAP" to { PagedMemory(MemoryLimits(256, 8192, true), SegmentPage.heap()) },
         )
         repeat(2) { pass ->
             for ((name, mk) in impls) {

@@ -112,12 +112,12 @@ class JvmVfsRuntime internal constructor(
     private fun conn(raw: Long): Long = connTag or (raw and 0xffffffffL)
 
     /**
-     * linear memory (§25, §29) — [LinearMemory] 참고. 둘 다 절대 인덱스 벌크 + 락 없는 VarHandle 원자 연산.
+     * linear memory (§25, §29, §31) — [LinearMemory] 참고. [PagedMemory] + 페이지 백엔드. 둘 다 절대 인덱스 벌크 + 락 없는 VarHandle 원자 연산.
      */
     val mem: Memory = MemoryLimits(if (shared == null) INITIAL_PAGES else ISOLATED_INITIAL_PAGES, MAX_PAGES, !singleThreaded).let {
         when (linearMemory) {
-            LinearMemory.DIRECT_BUFFER -> NioBufferMemory(it)
-            LinearMemory.HEAP -> SegmentMemory(it)
+            LinearMemory.DIRECT_BUFFER -> PagedMemory(it, BufferPage.direct())
+            LinearMemory.HEAP -> PagedMemory(it, SegmentPage.heap())
         }
     }
 

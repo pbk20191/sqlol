@@ -39,11 +39,11 @@ internal fun Memory.cstrlen(p: Int): Int {
 
 /**
  * NUL 종단 UTF-8 → String. `p == 0` 이면 null.
- * [SegmentMemory] 는 페이지 세그먼트의 `getString` 으로 특화된 `readCString` 이 있어 그쪽으로 (§29: 100바이트 ~2.5배).
+ * [PagedMemory] 는 페이지별 `readCString` (SegmentPage = 세그먼트 `getString`, §29: 100바이트 ~2.5배) 이 있어 그쪽으로.
  */
 internal fun Memory.cstr(p: Int): String? = when {
     p == 0 -> null
-    this is SegmentMemory -> readCString(p)
+    this is PagedMemory -> readCString(p)
     else -> utf8(p, cstrlen(p))
 }
 
