@@ -211,7 +211,7 @@ class SqliteDataSource @JvmOverloads constructor(
                     TempStore.JVM_HEAP -> heapTmpDir().also { tmpFs = it.fileSystem }
                 }
                 // ATTACH 허용 디렉터리 (§24): guest 경로 = 호스트 절대 경로 그대로 → `ATTACH '/abs/dir/x.db'` 가 그대로 통한다
-                val attach = attachDirs.associate { d -> d.toAbsolutePath().normalize().let { it.toString() to it } }
+                val attach = attachDirs.associate { d -> SqliteOptions.attachPath(d) to d.toAbsolutePath().normalize() }
                 val preopens = mapOf("/db" to hostDir, "/tmp" to tmp) + attach
                 val mem = linearMemory ?: memoryMode.defaultLinearMemory()
                 // §27 커넥션별: 모든 런타임이 같은 SharedVfs(락·wal-index 원본·페이지 캐시·파일 소유자)를 쓴다

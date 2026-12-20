@@ -65,7 +65,7 @@ enum class TempStore {
  * @param yieldEveryOps 0 보다 크면 SQLite VM 명령 이 개수마다, 호출 스레드가 가상 스레드일 때 `Thread.yield()` (§23).
  *   가상 스레드 여러 개가 쿼리를 쉬지 않고 돌릴 때 다른 가상 스레드가 캐리어를 못 얻어 굶는 것을 막는다. 0 = 끔.
  * @param attachDirs `ATTACH` 를 허용할 호스트 디렉터리 (§24). guest 경로가 호스트 절대 경로와 같아서
- *   `ATTACH '/abs/dir/other.db' AS o` 처럼 쓴다. 기본은 DB 파일이 있는 디렉터리(guest `/db`)만. 붙인 파일도 소유권을 거치므로
+ *   `ATTACH '/abs/dir/other.db' AS o` 처럼 쓴다 (Windows 는 `/C:/dir/other.db` — [attachPath] 로 만든다). 기본은 DB 파일이 있는 디렉터리(guest `/db`)만. 붙인 파일도 소유권을 거치므로
  *   다른 DataSource 가 연 파일은 ATTACH 가 실패하고(SQLITE_BUSY), ATTACH 해 둔 동안엔 그 파일을 따로 열 수 없다.
  * @param nativeLocking 네이티브 SQLite(unix VFS)와 같은 fcntl 바이트 락·같은 `-shm` 파일(mapped wal-index)로 다른 프로세스
  *   (네이티브 `sqlite3`·다른 JVM)와 같은 DB 를 동시에 쓴다 (§32). WAL 전용, JVM 페이지 캐시는 꺼진다. Windows·
@@ -89,6 +89,18 @@ data class SqliteOptions @JvmOverloads constructor(
         require(yieldEveryOps >= 0) { "yieldEveryOps must be >= 0" }
         require(!(nativeLocking && memoryMode == MemoryMode.PER_CONNECTION_NO_THREADS)) {
             "nativeLocking 은 PER_CONNECTION_NO_THREADS 와 같이 쓸 수 없다 (원자 연산 없는 모듈 — 다른 프로세스와 wal-index 를 나눌 수 없음)"
+        }
+    }
+
+    companion object {
+        /**
+         * [attachDirs] 안의 호스트 파일을 `ATTACH` 할 때 쓸 guest 경로. POSIX 는 호스트 절대 경로 그대로,
+         * Windows 는 `C:\dir\x.db` → `/C:/dir/x.db` (WASI 경로는 `/` 로 시작하고 `/` 로만 나뉜다).
+         */
+        @JvmStatic
+        fun attachPath(hostFile: java.nio.file.Path): String {
+            val a = hostFile.toAbsolutePath().normalize().toString()
+            return if (java.io.File.separatorChar == '\\') "/" + a.replace('\\', '/') else a
         }
     }
 }

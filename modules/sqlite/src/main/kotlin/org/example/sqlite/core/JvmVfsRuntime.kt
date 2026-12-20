@@ -749,11 +749,13 @@ class JvmVfsRuntime internal constructor(
         val path = dir.resolve(raw).normalize()
         if (!path.startsWith(dir)) return null
         val target = try { java.nio.file.Files.readSymbolicLink(path) } catch (_: Exception) { return null }
-        val out = if (!target.isAbsolute) target.toString() else {
+        // guest 구분자는 '/' 뿐 — Windows 호스트의 '\' 를 바꾼다 (안 바꾸면 `..\a.db` 가 이름 하나로 읽힌다)
+        fun guest(p: Path) = p.toString().replace(p.fileSystem.separator, "/")
+        val out = if (!target.isAbsolute) guest(target) else {
             val t = target.normalize()
             preopens.entries.firstOrNull { t.startsWith(it.value.toAbsolutePath().normalize()) }
-                ?.let { (g, h) -> g.trimEnd('/') + "/" + h.toAbsolutePath().normalize().relativize(t).toString() }
-                ?: t.toString()
+                ?.let { (g, h) -> g.trimEnd('/') + "/" + guest(h.toAbsolutePath().normalize().relativize(t)) }
+                ?: guest(t)
         }
         val bytes = out.toByteArray(Charsets.UTF_8)
         val used = minOf(bytes.size, a[4].toInt())

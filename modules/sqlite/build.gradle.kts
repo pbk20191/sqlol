@@ -10,7 +10,7 @@ buildscript {
     dependencies {
         // 이 스크립트가 직접 호출하는 Config/Generator 를 buildscript classpath 에만 올린다
         // (project classpath 에는 안 실림 — 아래 dependencies 블록과 무관, 공개 API 오염 없음).
-        classpath("run.endive:build-time-compiler:1.1.0")
+        classpath("run.endive:build-time-compiler:1.3.1")
     }
 }
 
@@ -33,13 +33,13 @@ kotlin {
 dependencies {
     // 라이브러리 공개 API에 endive 타입이 노출되지 않으므로 implementation 으로 충분
     // (2026-07 Chicory → endive: Bytecode Alliance 이관, com.dylibso.chicory → run.endive)
-    implementation("run.endive:runtime:1.1.0")
-    implementation("run.endive:wasi:1.1.0")
+    implementation("run.endive:runtime:1.3.1")
+    implementation("run.endive:wasi:1.3.1")
     // §28 런타임 로드 확장의 런타임 컴파일 (없으면 인터프리터) — 시제품이라 테스트에서만
-    testImplementation("run.endive:compiler:1.1.0")
+    testImplementation("run.endive:compiler:1.3.1")
     // 임시 파일(sorter 스필·임시 테이블·VACUUM)을 JVM 힙에 두는 옵션 (TempStore.JVM_HEAP) —
     // WASI "/tmp" preopen 을 인메모리 NIO FileSystem 으로. 파일 내용 = 힙 블록, 삭제·close 시 GC 회수.
-    implementation("com.google.jimfs:jimfs:1.3.0")
+    implementation("com.google.jimfs:jimfs:1.3.2")
 
     testImplementation(kotlin("test"))
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
@@ -140,7 +140,7 @@ val compat: SourceSet by sourceSets.creating {
     java.srcDir("src/compat/java")
 }
 dependencies {
-    "compatImplementation"("run.endive:runtime:1.1.0")
+    "compatImplementation"("run.endive:runtime:1.3.1")
     // Java 파일의 널 표시 (@NullMarked / @Nullable) — sqlite-jdbc 와 같은 JSpecify. 컴파일 전용 (런타임엔 없어도 됨)
     "compatCompileOnly"("org.jspecify:jspecify:1.0.0")
     compileOnly("org.jspecify:jspecify:1.0.0")
@@ -171,7 +171,7 @@ val compatHarness: SourceSet by sourceSets.creating {
     runtimeClasspath += compat.output
 }
 dependencies {
-    "compatHarnessImplementation"("run.endive:runtime:1.1.0")
+    "compatHarnessImplementation"("run.endive:runtime:1.3.1")
     "compatHarnessCompileOnly"("org.jspecify:jspecify:1.0.0")
 }
 tasks.named<JavaCompile>("compileCompatHarnessJava") {

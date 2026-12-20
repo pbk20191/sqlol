@@ -49,7 +49,7 @@ internal class DbOwnerLock private constructor(
             // 마지막 opt-in 프로세스면 지운다: shared 를 놓고 exclusive 가 되면 아무도 없다 → 지우고 놓는다.
             // 그 틈에 같은 inode 를 연 프로세스는 acquire 의 stat 재검증(경로가 사라짐/바뀜)으로 재시도한다.
             runCatching { lock.release() }
-            runCatching { channel.tryLock(0, Long.MAX_VALUE, false)?.let { x -> runCatching { Files.deleteIfExists(path) }; x.release() } }
+            runCatching { channel.tryLock(LOCK_POS, LOCK_LEN, false)?.let { x -> runCatching { Files.deleteIfExists(path) }; x.release() } }
         } else {
             // 락을 쥔 채로 삭제 → 해제 (역순이면 삭제 전에 새 소유자가 옛 inode 를 잠글 수 있다).
             // Windows 는 열린 파일 삭제가 거부될 수 있음 — 그 경우 사이드카 잔존 (무해, 다음 acquire 가 재사용).
@@ -62,6 +62,14 @@ internal class DbOwnerLock private constructor(
     }
 
     companion object {
+        /**
+         * 락 구간 = 토큰(0..8) **뒤**부터 끝까지. Windows 바이트 락은 강제(mandatory) 락이라 잠긴 구간은 같은 프로세스의
+         * 다른 핸들도 읽지 못한다 — 0 부터 잠그면 fileKey 가 없는 Windows 의 토큰 재검증 읽기가 늘 실패해 어떤 DB 도 열 수 없었다.
+         * POSIX(advisory)에선 의미 차이 없음: 이 구간끼리 겹치므로 배제 관계는 그대로.
+         */
+        private const val LOCK_POS = 16L
+        private const val LOCK_LEN = Long.MAX_VALUE - LOCK_POS
+
         /**
          * 이 JVM 이 쥔 사이드카의 정체성 — 경로(정규화)와 **fileKey(dev, ino)** 둘 다. 같은 JVM 의 두 번째 acquire 는 **채널을 열기 전에**
          * 거부한다: 열었다 닫으면(겹침 예외 후 close) POSIX 는 첫 소유자의 락까지 푼다. 경로만으론 별칭(심볼릭 링크, 대소문자 무시 APFS,
@@ -113,12 +121,12 @@ internal class DbOwnerLock private constructor(
                 try {
                     val k1 = fileKey(path)
                     val fl = try {
-                        var l = ch.tryLock(0, Long.MAX_VALUE, shared)
+                        var l = ch.tryLock(LOCK_POS, LOCK_LEN, shared)
                         // shared: 마지막 opt-in 프로세스가 지우려고 잠깐 exclusive 를 잡는 틈일 수 있다 — 잠시 기다린다
                         var tries = 0
                         while (l == null && shared && tries++ < 50) {
                             try { Thread.sleep(10) } catch (_: InterruptedException) { onInterrupt() }
-                            l = ch.tryLock(0, Long.MAX_VALUE, true)
+                            l = ch.tryLock(LOCK_POS, LOCK_LEN, true)
                         }
                         l
                     } catch (e: OverlappingFileLockException) {
@@ -129,7 +137,7 @@ internal class DbOwnerLock private constructor(
                         val msg = if (shared) {
                             "DB '$fileName' 는 다른 프로세스가 기본(단독 소유) 모드로 쓰는 중입니다 (nativeLocking 과 섞어 쓸 수 없음)"
                         } else {
-                            val byNative = runCatching { ch.tryLock(0, Long.MAX_VALUE, true)?.also { it.release() } != null }.getOrDefault(false)
+                            val byNative = runCatching { ch.tryLock(LOCK_POS, LOCK_LEN, true)?.also { it.release() } != null }.getOrDefault(false)
                             if (byNative) "DB '$fileName' 은 다른 프로세스가 사용 중입니다 (네이티브 락(nativeLocking) 모드 프로세스가 사용 중)"
                             else "DB '$fileName' 은 다른 프로세스가 사용 중입니다"
                         }

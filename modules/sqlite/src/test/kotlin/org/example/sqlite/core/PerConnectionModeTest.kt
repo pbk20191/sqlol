@@ -113,7 +113,7 @@ class PerConnectionModeTest {
     @Test
     fun `ATTACH - 여러 커넥션이 붙인 DB 에 동시 쓰기, 다시 열어 무결성`() {
         val dirA = Files.createTempDirectory("pca"); val dirB = Files.createTempDirectory("pcb")
-        val b = dirB.toAbsolutePath().resolve("b.db")
+        val b = SqliteOptions.attachPath(dirB.resolve("b.db"))
         SqliteDataSource(dirA, "a.db", opts.copy(attachDirs = listOf(dirB))).use { ds ->
             ds.getConnection().use { c ->
                 c.execute("ATTACH '$b' AS b"); c.execute("PRAGMA b.journal_mode=WAL")

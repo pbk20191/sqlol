@@ -38,7 +38,7 @@ class AttachSafetyTest {
         val dirA = Files.createTempDirectory("attA"); val dirB = Files.createTempDirectory("attB")
         SqliteDataSource(dirB, "b.db").use { it.getConnection().use { c -> c.execute("CREATE TABLE t(w, k)") } }
         val opts = SqliteOptions(attachDirs = listOf(dirB))
-        val bGuest = dirB.toAbsolutePath().normalize().resolve("b.db").toString()
+        val bGuest = SqliteOptions.attachPath(dirB.resolve("b.db"))
         SqliteDataSource(dirA, "a.db", opts).use { dsA ->
             val cons = (0 until 4).map { dsA.getConnection().also { c -> c.execute("ATTACH '$bGuest' AS b") } }
             // A 가 B 를 쥔 동안 B 를 다른 런타임으로 열면 실패

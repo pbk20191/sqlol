@@ -1777,3 +1777,26 @@ RESERVED 반영, `-shm` 디스크·헤더 3007000·마지막 연결 때 삭제, 
 
 **작은 경로 정리** (동작 무변화, 세 모드 통합은 보류): wasm 모듈과 AOT 머신 팩토리를 한 곳에서 짝으로 선택, `RuntimeHandle.memoryMode` 는
 되계산 대신 보관, 열 때 `journal_mode=WAL` 은 한 경로 (검사만 opt-in 조건).
+
+## §33. Windows 에서 파일 DB 가 안 열리던 것 + endive 1.3.1 (2026-12-20, 브랜치 `native-locking`)
+
+증상: Windows 에서 파일 DB 를 쓰는 테스트가 거의 전부 실패 (sqlite 191 중 129). WAL/`-shm` 이전에 **열기 자체**가 안 됐다. 원인 둘이 겹쳐 있었다.
+
+1. **`DbOwnerLock` 사이드카 재검증** — 사이드카 `<db>.jvmlock` 을 `0..MAX` 로 잠근 뒤, fileKey 가 없는 FS(Windows 는 `fileKey()` = null)
+   에서는 두 번째 fd 로 0 번 오프셋의 토큰을 읽어 정체성을 확인한다. Windows 바이트 락은 **강제(mandatory) 락**이라 잠긴 구간은
+   같은 프로세스의 다른 핸들도 못 읽는다 → 16회 재시도 후 "소유 락 획득 실패". → 락 구간을 `16..MAX` (토큰 뒤)로. POSIX 는 구간끼리
+   겹치므로 배제 관계 그대로.
+2. **endive 1.1.0 WASI 의 `unix:*` 속성** — `path_filestat_get`/`fd_filestat_get`/`fd_readdir` 가 `Files.readAttributes(p, "unix:*")` 만 써서
+   Windows 기본 FS 에선 ENOTSUP(58) → SQLite `unixFullPathname` 의 lstat 실패 → `sqlite3_open` rc=14. endive **1.3.1** 은 `unix` 뷰가
+   없으면 `BasicFileAttributes` 로 채운다 (바이트코드 확인) → runtime·wasi·compiler·build-time-compiler 전부 1.3.1, AOT 재생성.
+   1.3.1 은 `path_readlink` 도 링크 전체를 돌려준다 (§32 의 우회는 그대로 둠 — 호스트 절대 경로 → guest 경로 변환을 더 한다).
+
+같이 고친 Windows 경로 문제:
+- readlink 우회가 `..\a.db` 처럼 호스트 구분자를 돌려줬다 → guest 는 `/` 로만 나눈다.
+- `attachDirs` 의 guest 경로 = 호스트 절대 경로 전제가 `C:\…` 에선 성립 안 함 → `SqliteOptions.attachPath(hostFile)`: POSIX 는 그대로,
+  Windows 는 `/C:/dir/x.db`. preopen 키도 이 함수로.
+- JDBC backup/restore: `Path.of` 가 못 읽는 이름(`(C:\…`)이 `InvalidPathException` 으로 새던 것 → CANTOPEN (`SQLiteException`).
+- nativeLocking(§32, Windows 거부) 테스트는 `@DisabledOnOs(WINDOWS)` + Windows 거부 자체를 확인하는 테스트 추가.
+
+검증 (Windows 11, JDK 25): sqlite 192 실패 0 (건너뜀 44 = 벤치 17 + @Disabled 스파이크 4 + Windows 의 nativeLocking 23 — sqlite3 CLI 상호운용 4 포함),
+jdbc 473 실패 0. **POSIX 재검증 필요** (endive 1.3.1 로 기본 3모드·opt-in 2모드, 성능 게이트).

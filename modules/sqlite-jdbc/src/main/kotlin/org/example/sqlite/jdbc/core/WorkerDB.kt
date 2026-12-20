@@ -614,7 +614,9 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
     ): Int {
         val p = port()
         // sqlite3_open 시맨틱: 대상의 부모 디렉터리가 없으면 CANTOPEN (만들어 주지 않는다)
-        val destPath = Path.of(destFileName)
+        // 경로로 못 읽는 이름(Windows 의 `(C:\…` 등)도 sqlite3_open 과 같이 CANTOPEN
+        val destPath = hostPathOrNull(destFileName)
+            ?: throw newSQLException(Codes.SQLITE_CANTOPEN, "unable to open database file: " + destFileName)
         val destParent = destPath.toAbsolutePath().getParent()
         if (destParent == null || !Files.isDirectory(destParent)) {
             throw newSQLException(Codes.SQLITE_CANTOPEN, "unable to open database file: " + destFileName)
@@ -663,8 +665,8 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
     ): Int {
         val p = port()
         // 복원 소스가 없으면 CANTOPEN — 파일을 만들어선 안 된다 (sqlite3_open READONLY 시맨틱)
-        val srcPath = Path.of(sourceFileName)
-        if (!Files.isReadable(srcPath)) {
+        val srcPath = hostPathOrNull(sourceFileName)
+        if (srcPath == null || !Files.isReadable(srcPath)) {
             throw newSQLException(Codes.SQLITE_CANTOPEN, "unable to open database file: " + sourceFileName)
         }
         return call {
@@ -839,5 +841,9 @@ class WorkerDB(url: String, fileName: String, config: SQLiteConfig, private val 
         private const val DEFAULT_BACKUP_BUSY_SLEEP_TIME_MILLIS = 100
         private const val DEFAULT_BACKUP_NUM_BUSY_BEFORE_FAIL = 3
         private const val DEFAULT_PAGES_PER_BACKUP_STEP = 100
+
+        /** 호스트 경로로 못 읽는 이름이면 null — [java.nio.file.InvalidPathException] 이 JDBC 밖으로 새지 않게. */
+        private fun hostPathOrNull(name: String): Path? =
+            try { Path.of(name) } catch (_: java.nio.file.InvalidPathException) { null }
     }
 }

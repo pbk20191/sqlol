@@ -127,6 +127,7 @@ class HostFilesTest {
         assertFalse(HostFiles.isOpen(db))
     }
 
+    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS, disabledReason = "nativeLocking 은 Windows 미지원 (POSIX fcntl 락 전제, §32)")
     @Test
     fun `-shm 확장은 끝에 덧붙이기만 - 남이 쓰기 중이어도 읽기 쪽이 늘리고 기존 바이트는 그대로`() {
         // 네이티브는 32KiB region 단위로 키우고 우리는 64KiB 쌍으로 매핑한다 — 홀수 region 에서 읽기 쪽이 늘려야 한다 (리뷰 I1)
