@@ -20,6 +20,7 @@ class PagedMemoryTest {
     private val sharedAllocs: List<PageAllocator> = buildList {
         add(BufferPage.direct())
         if (BufferPage.HEAP_ATOMICS) add(BufferPage.heap())
+        if (ArrayPage.ATOMICS) add(ArrayPage.allocator())
     }
 
     /** 8 스레드가 **같은 페이지**의 서로 다른 구간에 벌크 쓰기·읽기를 반복 — 엇갈린 바이트 수. */
@@ -170,6 +171,19 @@ class PagedMemoryTest {
             narrowAtomics(shared)
         } else {
             assertFailsWith<UnsupportedOperationException> { PagedMemory(lim(), BufferPage.heap()) }
+        }
+    }
+
+    @Test
+    fun `ArrayPage - 원자 불가 JVM 은 공유 거부, 비공유는 일반 접근`() {
+        println("[ArrayPage] atomics=${ArrayPage.ATOMICS}")
+        nonSharedPlainAtomics(ArrayPage.allocator())
+        if (ArrayPage.ATOMICS) {
+            val shared = PagedMemory(lim(), ArrayPage.allocator())
+            assertEquals(0, bulkRace(shared))
+            narrowAtomics(shared)
+        } else {
+            assertFailsWith<UnsupportedOperationException> { PagedMemory(lim(), ArrayPage.allocator()) }
         }
     }
 
