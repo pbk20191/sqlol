@@ -201,14 +201,14 @@ class SqliteDataSource @JvmOverloads constructor(
             attachDirs: List<Path> = emptyList(),
             linearMemory: LinearMemory? = null,
             memoryMode: MemoryMode = MemoryMode.default(),
-            nativeLocking: Boolean = false,
+            nativeLocking: Boolean = java.lang.Boolean.getBoolean("sqlol.nativeLocking"),
         ): RuntimeHandle {
             if (nativeLocking) {
                 if (System.getProperty("os.name").orEmpty().startsWith("Windows"))
                     throw UnsupportedOperationException("nativeLocking 은 Windows 를 지원하지 않는다 (POSIX fcntl 락 전제)")
                 require(!memoryMode.singleThreaded) { "nativeLocking 은 PER_CONNECTION_NO_THREADS 와 같이 쓸 수 없다" }
             }
-            val ownerLock = DbOwnerLock.acquire(hostDir, fileName)
+            val ownerLock = DbOwnerLock.acquire(hostDir, fileName, shared = nativeLocking)
             var tmpFs: java.nio.file.FileSystem? = null
             try {
                 val tmp = when (tempStore) {
@@ -228,7 +228,13 @@ class SqliteDataSource @JvmOverloads constructor(
                     HostFileOwners.pin(mainFile, rt.fileOwner)   // 이 런타임(묶음)의 자기 파일 — 다른 런타임의 ATTACH 를 막는다
                     val guestPath = "/db/$fileName"
                     val init = rt.openDb(guestPath)
-                    rt.exec(init, "PRAGMA journal_mode=WAL")
+                    if (nativeLocking) {
+                        // §32 WAL 전용 — 다른 프로세스가 롤백 저널 모드로 쓰는 중이면 전환이 실패한다
+                        val mode = rt.scalarText(init, "PRAGMA journal_mode=WAL")
+                        check(mode.equals("wal", ignoreCase = true)) { "nativeLocking 은 WAL 전용: journal_mode=$mode" }
+                    } else {
+                        rt.exec(init, "PRAGMA journal_mode=WAL")
+                    }
                     rt.closeDb(init)
                     return RuntimeHandle(rt, guestPath, tmp, ownerLock, deleteTmpOnClose = false, tmpFs = tmpFs, mainFile = mainFile,
                         perConnection = if (shared != null) ::newRt else null)

@@ -42,13 +42,13 @@ internal object HostFileOwners {
     }
 
     /** @return SQLite rc — 0 허락, 14 (SQLITE_CANTOPEN) 다른 소유자. 호스트 함수 경로라 예외를 던지지 않는다. */
-    fun open(path: Path, owner: Any): Int = lock.withLock {
+    fun open(path: Path, owner: Any, sharedSidecar: Boolean = false): Int = lock.withLock {
         val k = key(path)
         val e = map[k]
         when {
             e == null -> {
                 val ownerLock = try {
-                    DbOwnerLock.acquire(k.parent, k.fileName.toString())
+                    DbOwnerLock.acquire(k.parent, k.fileName.toString(), sharedSidecar)
                 } catch (_: IllegalStateException) {
                     return 14                    // 같은 JVM 의 다른 런타임 또는 다른 프로세스
                 } catch (_: Exception) {

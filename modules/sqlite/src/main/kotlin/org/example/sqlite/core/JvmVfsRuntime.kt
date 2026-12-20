@@ -364,7 +364,7 @@ class JvmVfsRuntime internal constructor(
         val vfsImports = arrayOf(
             hf("name_id", 1) { i, a -> fileNames.intern(cstr(i, a[0])).toLong() },
             // §24 메인 DB 소유권 — 같은 파일을 두 런타임(묶음)이 열지 못하게 (ATTACH 포함)
-            hf("open_main", 1) { i, a -> hostPathOf(cstr(i, a[0]))?.let { HostFileOwners.open(it, fileOwner) }?.toLong() ?: 0L },
+            hf("open_main", 1) { i, a -> hostPathOf(cstr(i, a[0]))?.let { HostFileOwners.open(it, fileOwner, nativeLocking) }?.toLong() ?: 0L },
             hf("lock", 4) { _, a -> locks.lock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
             hf("unlock", 4) { _, a -> locks.unlock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
             hf("check_reserved", 3) { _, a -> checkReserved(a[0], key(a[1], a[2])).toLong() },
