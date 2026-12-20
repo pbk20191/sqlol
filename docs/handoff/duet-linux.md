@@ -110,3 +110,30 @@ A 와 같은 세 세트(기본·`-Dsqlol.locking=NATIVE`·`-Dsqlol.memoryMode=SH
 1차에서 본 SHARED 모드 1 writer + 8 readers 의 쓰기 ~700 tx/s 굶음 — 원인 후보를 좁힐 자료: writer 가 기다리는 곳
 (스레드 덤프 몇 장 — `PagedMemory.await`/`JvmVfsLocks`/`dbGate` 중 어디인지), PER_CONNECTION 같은 조건과의 비교.
 고치지는 말고 자료만 — Windows 쪽에서 본다.
+
+---
+
+# 4차 (2026-12-21) — SHARED 쓰기 굶음 고치기: `SQLITE_ENABLE_MEMORY_MANAGEMENT` 빼기
+
+3차 G 의 결론을 받아들인다 (Windows 쪽 판단). 이 옵션이 하는 일은 둘이다:
+1. pcache1 을 통합 캐시(mode-2)로 고정 → SHARED 런타임의 모든 커넥션이 LRU 뮤텍스 하나를 같이 씀 (굶음의 원인).
+2. `sqlite3_release_memory()` 를 켠다 → soft heap limit 을 넘을 때 malloc 알람이 **다른 커넥션의** 캐시 페이지까지 풀어 준다.
+
+우리가 기대는 건 §17 고정 C 힙(memsys5)의 soft limit 뿐인데, 그 핵심 동작은 옵션 없이도 남는다:
+`sqlite3_soft_heap_limit64` → `mem0.nearlyFull` → `pcache1UnderMemoryPressure()` 가 `sqlite3HeapNearlyFull()` 를 보고
+**자기 캐시의** LRU 페이지를 재활용한다 (`pcache1FetchStage2`). 잃는 건 2 (다른 커넥션 캐시를 비워 주기) 뿐이고, 커넥션별 캐시는
+`cache_size` 로 묶여 있으며 풀이 진짜로 차면 지금처럼 그 문장만 SQLITE_NOMEM. 네이티브 SQLite 기본 빌드도 이 옵션이 없다.
+Windows 에는 wasi-sdk 가 없어 재빌드를 Duet 이 맡는다.
+
+## H. 재빌드와 확인
+
+1. `build.sh` 의 `-DSQLITE_ENABLE_MEMORY_MANAGEMENT` 삭제, BUILD.md 144행 근처 플래그 목록과 1056행(§17 "압박 시 동작")의
+   "`ENABLE_MEMORY_MANAGEMENT` 의 `sqlite3_release_memory`" 를 위 설명대로 고친다. 새 절은 **§52** (Windows 쪽은 §53 부터 쓴다).
+2. 재빌드 → 재현 빌드 md5·wasm/jar 크기 기록, `disableInterruptPolling` 통과 확인.
+3. 세 세트 + JDK 21 전체. 특히 `FixedHeapTest`·`JvmPageCacheTest` (고정 힙 압박 — NOMEM 이 새로 나오면 그게 가장 중요한 결과),
+   `MemoryModeTest`, `MixedRuntimeTest`.
+4. 벤치: `StarveProbeTest` r=0/1/4/8 (SHARED·PER_CONNECTION) 과 `MemoryModeBenchTest` 3회 중앙값 — 3차 표와 나란히.
+   고정 힙 셀(`fixedHeapMiB`)이 있으면 그것도 (캐시 재활용이 커넥션 안에서만 일어나도 처리량이 버티는지).
+5. 결과 문서 "4차" 절, wasm·build.sh·BUILD.md 를 한 커밋으로 `duet/linux-verify` 에 푸시.
+
+남은 ~20% (`JvmVfsLocks.shmLock`·`JvmPageCache$CachedFile.write` 의 ReentrantLock, fsync) 는 Windows 쪽에서 본다 — 손대지 말 것.
