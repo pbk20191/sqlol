@@ -42,7 +42,7 @@ enum class TempStore {
     DISK,
 
     /**
-     * JVM 힙 인메모리 파일시스템 (선택 의존성 `com.google.jimfs:jimfs` 필요). 큰 ORDER BY/GROUP BY 가 스필할 때 공유 선형 메모리 대신 JVM 힙을 쓰고,
+     * JVM 힙 인메모리 파일시스템 (내장 [HeapFileSystem], 추가 의존성 없음 — §40). 큰 ORDER BY/GROUP BY 가 스필할 때 공유 선형 메모리 대신 JVM 힙을 쓰고,
      * 임시 파일이 닫히면 JVM GC 가 회수한다. 선형 메모리는 한 번 커지면 줄지 않으므로, 이 옵션과 작은
      * [SqliteOptions.cacheSizeKiB] 를 함께 쓰면 선형 메모리 상한을 예측 가능하게 묶을 수 있다.
      */

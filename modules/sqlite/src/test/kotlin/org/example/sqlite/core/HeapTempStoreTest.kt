@@ -18,12 +18,8 @@ class HeapTempStoreTest {
     private val rows = 250_000
 
     @Test
-    fun `jimfs 가 클래스패스에 없으면 어떤 의존성을 넣어야 하는지 알려 준다`() {
-        // 부모 없는 로더 = 부트 클래스만 보임 → jimfs 없음 (jimfs·guava 는 선택 의존성)
-        val bare = java.net.URLClassLoader(arrayOf(), null)
-        val e = org.junit.jupiter.api.assertThrows<IllegalStateException> { SqliteDataSource.requireJimfs(bare) }
-        assertTrue(e.message!!.contains("com.google.jimfs:jimfs"), e.message)
-        SqliteDataSource.requireJimfs(javaClass.classLoader)   // 테스트 클래스패스엔 있다
+    fun `jimfs 없이 동작한다 (§40 내장 HeapFileSystem)`() {
+        assertTrue(runCatching { Class.forName("com.google.common.jimfs.Jimfs") }.isFailure, "jimfs 가 클래스패스에 남아 있다")
     }
 
     private fun runBigSort(ds: SqliteDataSource, pragma: String?): Pair<Long, Long> {
@@ -96,5 +92,33 @@ class HeapTempStoreTest {
             threads.forEach { it.join() }
             ds.getConnection().use { assertEquals("ok", it.queryText("PRAGMA integrity_check")) }
         }
+    }
+
+    /** §40 SQLite 의 임시 파일 경로 전부 (정렬 보조 스레드의 PMA, 임시 테이블, 큰 인덱스 빌드, VACUUM) — 두 메모리 모드. */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = MemoryMode::class, names = ["SHARED", "PER_CONNECTION"])
+    fun `JVM 힙 임시 저장소 - 보조 스레드 정렬·임시 테이블·인덱스·VACUUM`(mode: MemoryMode) {
+        val pool = java.util.concurrent.Executors.newCachedThreadPool()
+        try {
+            SqliteDataSource(Files.createTempDirectory("tsall"), "d.db",
+                SqliteOptions(tempStore = TempStore.JVM_HEAP, cacheSizeKiB = 256, memoryMode = mode, guestThreads = pool)).use { ds ->
+                ds.getConnection().use { c ->
+                    c.execute("PRAGMA threads=4")
+                    c.execute("CREATE TABLE t(a INTEGER, b TEXT)")
+                    c.execute("WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x < 60000) " +
+                        "INSERT INTO t SELECT x, hex(randomblob(40)) FROM r")
+                    var prev = ""; var n = 0
+                    c.forEachRow("SELECT b FROM t ORDER BY b") { r -> val k = r.getText(0); check(k >= prev); prev = k; n++; true }
+                    assertEquals(60000, n)
+                    c.execute("CREATE TEMP TABLE tt AS SELECT a, b FROM t WHERE a % 3 = 0")
+                    assertEquals(20000L, c.queryLong("SELECT count(*) FROM tt"))
+                    c.execute("CREATE INDEX t_b ON t(b)")
+                    c.execute("DELETE FROM t WHERE a % 2 = 0")
+                    c.execute("VACUUM")
+                    assertEquals(30000L, c.queryLong("SELECT count(*) FROM t"))
+                    assertEquals("ok", c.queryText("PRAGMA integrity_check"))
+                }
+            }
+        } finally { pool.shutdownNow() }
     }
 }

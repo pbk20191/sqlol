@@ -1947,3 +1947,17 @@ JDK 21 지원의 걸림돌, 암묵 컨텍스트). 필요한 정보가 이미 was
   25 에서도 밟는다.
 - 결과 (Windows 11): JDK 25 sqlite 196 / JDK 21 sqlite 196 (SegmentPage 직접 테스트 2 건만 건너뜀) / jdbc 473, 실패 0.
 - 덤: Windows 는 죽은 프로세스의 파일 락을 비동기로 푼다 — kill-9 재오픈 테스트가 잠깐 재시도한다 (간헐 실패였음).
+
+## §40. jimfs(+guava ~3 MB) 대체 — 내장 HeapFileSystem (2026-12-20)
+
+`TempStore.JVM_HEAP` 의 WASI "/tmp" 는 jimfs(선택 의존성, guava 동반)였다. endive WASI(WasiPreview1)의 바이트코드에서 실제로 부르는
+NIO 호출·잡는 예외를 뽑아 **그 범위만** `HeapFs.kt` (~450줄, 의존성 없음) 로 구현했다.
+- 파일 = 64 KiB `byte[]` 블록 배열 (구멍 = null → 0 으로 읽힘, 절단 시 남는 블록 꼬리 0). 접근은 벌크 복사뿐이라 정렬·원자성 무관
+  (22+ 의 byte[] 원자 연산 제약과 무관). 동시성: 파일마다 모니터(가시성), 디렉터리 트리는 FS 모니터.
+- 속성 뷰는 `basic` 만 알린다 → endive 가 `unix:*` 대신 basic + `fileKey()`(inode Long) 경로를 탄다 — jimfs 때 `unix` 뷰를 켜야 했던
+  NPE(→ wasm 관통 → 뮤텍스 고아) 문제가 구조적으로 없다.
+- 오류는 endive 가 잡는 표준 예외만 (NoSuchFile·FileAlreadyExists·DirectoryNotEmpty·NotDirectory·NonReadable/NonWritable·UOE).
+  링크(심볼릭·하드)는 지원 안 함 — SQLite 임시 파일은 쓰지 않는다.
+- 사용자 영향: `TempStore.JVM_HEAP` 에 추가 의존성 불필요 (`requireJimfs` 오류 제거).
+- 검증: `HeapFsTest` 9 (블록 경계 무작위 대조, 구멍, 절단 후 확장, 열기 옵션, 지운 파일·DELETE_ON_CLOSE, 디렉터리, 속성, 경로),
+  E2E: `PRAGMA threads=4` 정렬 스필·임시 테이블·인덱스 빌드·VACUUM × SHARED/PER_CONNECTION. JDK 25/21 sqlite 208, jdbc 473, 실패 0.
