@@ -382,5 +382,6 @@ sqlite 의 실패 1 은 모두 `FixedHeapTest` "일관성 - 작은 고정 풀에
 - 고치지 않았다 (shm 락·§53 은 Windows 쪽). 테스트 기대를 바꿀지(예: RESTART 대신 PASSIVE, 또는 읽기 루프에 쉼), 라이브러리를 바꿀지는 그쪽 판단.
 
 ## I6. 남은 것
-- 채택하면: §17 의 풀 크기 규칙과 `SqliteOptions` KDoc 의 16MiB 예시를 되돌리고, `-Dsqlol.pcache=builtin` 스위치는 빼거나 옵션으로.
+- **채택됨 (사용자 선택, 3번)**: §17 풀 크기 규칙과 `SqliteOptions` KDoc 을 8MiB 기준으로 되돌리고 `-Dsqlol.pcache=builtin` 스위치를 뺐다.
+  다시 돌린 기본 세트: sqlite 221 (JDK 25·21), jdbc 484 (25·21), Spring 3 — 실패는 위와 같은 일관성 시간 초과·root 전용뿐.
 - 프로브 원문: `duet-probes/FixedHeapProbeTest.kt.txt` (5차판: 64KiB 셀, 회수 통계), `StarveProbeTest.kt.txt` (그대로).

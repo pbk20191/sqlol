@@ -1052,13 +1052,12 @@ MemPage.aData). 페이지를 다른 슬롯으로 되살리면 PgHdr 를 무효�
 - 빌드: `-DSQLITE_ENABLE_MEMSYS5` (컴파일만, 기본 동작은 그대로 dlmalloc). `helpers.c` 의 `jvm_config_fixed_heap(nByte, mnReq)`
   가 dlmalloc 에서 풀을 한 번 잡고 `SQLITE_CONFIG_MEMSTATUS=1` + `SQLITE_CONFIG_HEAP` 를 건다 (sqlite3_config 는 가변 인자라 래퍼).
   `JvmVfsRuntime(preopens, fixedHeapBytes)` 가 `install_jvm_vfs`(= sqlite3_initialize) **전에** 호출하고, 직후 soft heap limit = 풀의 3/4.
-- 압박 시 동작: soft limit 에 닿으면 `mem0.nearlyFull` → pcache1 이 새 페이지 대신 **자기 캐시의** LRU 페이지를 재활용
-  (`pcache1UnderMemoryPressure()` → `pcache1FetchStage2`, 미스는 JVM 힙 캐시 적중), sorter 는 `sqlite3HeapNearlyFull()` 로 조기 PMA 스필
-  (→ `TempStore.JVM_HEAP` 면 JVM 힙). 풀이 진짜로 차면 그 문장만 SQLITE_NOMEM.
-  (§52 전까지는 `ENABLE_MEMORY_MANAGEMENT` 의 `sqlite3_release_memory` 가 **다른 커넥션의** 캐시 페이지까지 풀어 줬다 — 그 옵션은 뺐다.)
-- **풀 크기 규칙 (§52 부터)**: 다른 커넥션이 잡은 캐시는 풀리지 않으므로, SHARED 에서 풀은 "동시 커넥션 수 × (캐시 + 작업 메모리)"
-  를 담아야 한다. 아래 측정의 24 커넥션·기본 cache_size 부하는 8MiB 에서 ORDER BY 가 NOMEM, **16MiB** 부터 통과 (테스트도 16MiB 로 — 이 풀은 초기 32MiB 에 안 들어가 시작이 48MiB, 그 뒤로는 그대로).
-  PER_CONNECTION 은 커넥션마다 풀이 따로라 커넥션 하나 몫만 보면 된다.
+- 압박 시 동작: soft limit 에 닿으면 `mem0.nearlyFull` → 페이지 캐시(§54)가 새 페이지 대신 **자기 캐시의** LRU 페이지를 재활용
+  (미스는 JVM 힙 캐시 적중), sorter 는 `sqlite3HeapNearlyFull()` 로 조기 PMA 스필 (→ `TempStore.JVM_HEAP` 면 JVM 힙).
+  그리고 할당기 래퍼가 **다른 커넥션의** 놀고 있는 캐시 페이지를 tryLock 으로 풀어 준다 (§54 — §52 에서 MM 을 빼며 잃었던 것을
+  통합 캐시 뮤텍스 없이 되살림). 풀이 진짜로 차면 그 문장만 SQLITE_NOMEM.
+- **풀 크기**: 다른 커넥션의 캐시가 풀리므로 SHARED 에서도 커넥션 수만큼 키울 필요는 없다 — 동시에 도는 작업 메모리(정렬 등)
+  만큼이면 된다. 아래 측정의 24 커넥션·기본 cache_size 부하는 **8MiB** 로 통과 (§52~§53 사이 잠시 16MiB 규칙이었다).
 - MEMSTATUS: 이 모드에서만 런타임에 켠다. memsys5 는 MEMSTATUS 가 켜져 있으면 mem0 뮤텍스만 쓰고 자기 뮤텍스를 안 잡으므로
   이중 잠금 없음 (§12 의 MEMSTATUS=0 기본값은 dlmalloc 모드에 그대로).
 - 진단: `SqliteDataSource.cHeapUsedBytes()` / `cHeapHighwaterBytes()` (고정 힙 모드에서만 집계).
@@ -2325,13 +2324,13 @@ writer 스택 표본 (3ms, 표본 추출 자체가 처리량을 깎으므로 비
   고정 힙 크기 규칙이 단순하다는 점(§17)이 남는다. SHARED 의 이점은 커넥션 20개에 힙 +6MiB (PER_CONNECTION +88MiB).
 - 고정 힙 `FixedHeapTest` 24 커넥션은 풀 16MiB 로 (§17 풀 크기 규칙). 전체: sqlite 221·jdbc 484·Spring 3, JDK 21, NATIVE 락 모두 실패 0.
 
-## §54. (실험) 커넥션별 잠금 페이지 캐시 + 고정 힙 캐시 간 회수 (2026-12-21, Duet `duet/pcache2-exp`)
+## §54. 커넥션별 페이지 캐시 + 고정 힙 캐시 간 회수 (2026-12-21, Duet — `duet/pcache2-exp` 실험 후 채택)
 
 §52 뒤 남은 문제: SHARED 고정 힙에서 24 커넥션이 8MiB 풀에 들어가지 못한다 (정렬이 NOMEM). §53/§17 의 답은 풀을 16MiB 로 키우는
-규칙(1번). 이 절은 3번 — 풀을 그대로 두고 **놀고 있는 다른 커넥션의 캐시 페이지를 풀어 주는 경로**를 되살리되, §52 의
-쓰기 굶음(통합 캐시 LRU 뮤텍스 하나)은 다시 만들지 않는 것 — 을 시험한 기록이다. 채택 여부는 1번과 비교해 정한다.
+규칙(1번). 이 절은 3번(사용자가 1번 대신 채택) — 풀을 그대로 두고 **놀고 있는 다른 커넥션의 캐시 페이지를 풀어 주는 경로**를 되살리되, §52 의
+쓰기 굶음(통합 캐시 LRU 뮤텍스 하나)은 다시 만들지 않는 것 — 을 시험한 기록이다. 채택하면서 §17 풀 크기 규칙과 `SqliteOptions` KDoc 을 8MiB 기준으로 되돌리고 실험 스위치를 뺐다.
 
-### 원인부터 (같은 빌드, `-Dsqlol.pcache=builtin` 으로 SQLite 기본 pcache1 과 A/B)
+### 원인부터 (같은 빌드, 실험 스위치 `-Dsqlol.pcache=builtin` 으로 SQLite 기본 pcache1 과 A/B)
 `FixedHeapProbeTest` (FixedHeapTest 와 같은 부하: 8000행×4000B, 24 커넥션이 전체 스캔 + ORDER BY 를 2회씩, 96 문장):
 
 | 풀 · cache_size | pcache1 (성공/96) | 이 절의 캐시 |
@@ -2369,7 +2368,7 @@ writer 스택 표본 (3ms, 표본 추출 자체가 처리량을 깎으므로 비
 - `SQLITE_ENABLE_MEMORY_MANAGEMENT` 는 되살리지 않았다: 맞춤 pcache 를 쓰면 `sqlite3_release_memory` →
   `sqlite3PcacheReleaseMemory` 는 pcache1 의 그룹만 훑으므로 아무것도 못 푼다 (MM 이 하던 일을 위 래퍼가 대신한다).
   MM 의 다른 효과(pcache1 을 통합 캐시로 고정)는 pcache1 을 안 쓰니 상관없다.
-- `-Dsqlol.pcache=builtin` → SQLite 기본 pcache1 (A/B 용, 실험 동안만). 진단 `JvmVfsRuntime.pcacheStat(0..3)`: 회수 페이지 수,
+- 실험 동안 쓴 `-Dsqlol.pcache=builtin`(pcache1 A/B) 스위치는 채택하며 뺐다 (C 의 `jvm_config_pcache(0)` 은 남김). 진단 `JvmVfsRuntime.pcacheStat(0..3)`: 회수 페이지 수,
   회수 호출 수, 회수 뒤 재할당 성공 수, 캐시 간 회수 켜짐. 8MiB 24 커넥션 한 번에 회수 ~700~930 페이지 / ~380~500 호출, 재할당 성공 0
   (전부 soft limit 근처의 선제 회수로 끝나고 memsys5 가 NULL 을 주는 데까지 안 간다).
 - wasm 1,894,840 → 1,900,830 B.

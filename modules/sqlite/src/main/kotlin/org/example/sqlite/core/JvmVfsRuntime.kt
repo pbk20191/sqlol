@@ -366,10 +366,8 @@ internal class JvmVfsRuntime(
                 val rc = exports.jvmConfigFixedHeap(fixedHeapBytes, FIXED_HEAP_MIN_ALLOC)
                 check(rc == 0) { "memsys5 고정 힙 설정 실패 rc=$rc (${fixedHeapBytes}B)" }
             }
-            // §54 (실험): 커넥션별 잠금 페이지 캐시. 고정 힙이면 캐시 간 tryLock 회수 + 할당기 래퍼까지.
-            // -Dsqlol.pcache=builtin 이면 SQLite 기본 pcache1 (A/B 비교용).
-            val pcacheMode = if (System.getProperty("sqlol.pcache") == "builtin") 0 else 1
-            check(exports.jvmConfigPcache(pcacheMode) == 0) { "페이지 캐시 설정 실패" }
+            // §54: 커넥션별 페이지 캐시. 고정 힙이면 캐시 간 tryLock 회수 + 할당기 래퍼까지.
+            check(exports.jvmConfigPcache(1) == 0) { "페이지 캐시 설정 실패" }
             // §37: 메인 DB/WAL I/O 는 모든 모드에서 호스트 채널 (C 이름은 §32 그대로 — 이 export 는 I/O 경로만 바꾼다, 락과 무관).
             // Windows 에서 WASI 파일 경로는 점 조회 16배 (§35).
             exports.jvmSetNativeLocking(1)

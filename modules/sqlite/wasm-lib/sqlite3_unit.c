@@ -10,5 +10,5 @@
 __attribute__((export_name("jvm_db_interrupt_offset")))
 int jvm_db_interrupt_offset(void) { return (int)offsetof(sqlite3, u1.isInterrupted); }
 
-/* 커넥션별 잠금 페이지 캐시 + 고정 힙 캐시 간 회수 (BUILD.md §54, 실험) */
+/* 커넥션별 잠금 페이지 캐시 + 고정 힙 캐시 간 회수 (BUILD.md §54) */
 #include "jvm_pcache.c"

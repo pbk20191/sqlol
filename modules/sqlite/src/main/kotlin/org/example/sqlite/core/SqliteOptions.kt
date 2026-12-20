@@ -122,10 +122,9 @@ enum class TempStore {
  *   [cacheSizeKiB] 를 작게 잡아도 미스가 파일 I/O 대신 JVM 힙 memcpy 로 채워진다.
  * @param fixedHeapMiB SQLite C 힙을 이 크기(MiB)의 고정 풀(memsys5)로 (BUILD.md §17). null = dlmalloc (기존).
  *   모든 커넥션의 SQLite 할당이 시작 때 한 번 잡은 풀 안에서 돌아 선형 메모리가 더 커지지 않는다.
- *   풀의 3/4 에서 soft heap limit 이 걸려 각 커넥션의 페이지 캐시가 더 늘지 않고 자기 LRU 페이지를 재활용하며, 그 미스는
- *   [jvmPageCache] 가 받는다. 다른 커넥션이 이미 잡은 캐시는 풀어 주지 않는다 (§52) — [MemoryMode.SHARED] 에서 풀은
- *   "동시 커넥션 수 × (캐시 + 정렬 같은 작업 메모리)" 를 담을 만큼 잡는다 (예: 기본 cache_size 로 24 커넥션 동시 정렬이면 16MiB).
- *   [MemoryMode.PER_CONNECTION] 은 커넥션마다 풀이 따로라 커넥션 하나 몫만 보면 된다.
+ *   풀의 3/4 에서 soft heap limit 이 걸려 페이지 캐시가 더 늘지 않고 LRU 페이지를 재활용하며, 그 미스는 [jvmPageCache] 가 받는다.
+ *   압박 시 다른 커넥션의 놀고 있는 캐시 페이지도 풀린다 (§54) — 풀은 커넥션 수가 아니라 동시에 도는 작업 메모리(정렬 등)
+ *   만큼 잡으면 된다 (예: 기본 cache_size 로 24 커넥션 동시 정렬도 8MiB). [MemoryMode.PER_CONNECTION] 은 커넥션마다 풀이 따로다.
  *   주의: 한 번에 풀의 절반 이상인 할당(예: 풀만 한 BLOB 하나)은 SQLITE_NOMEM 이 된다.
  * @param executor sqlol 이 호출 스레드 밖에서 돌리는 작업의 실행기 (§45) — bring your own thread. 쓰임은 둘뿐이다:
  *   1. SQLite 가 스스로 만드는 스레드 (`PRAGMA threads` 의 정렬 보조 스레드, guest `pthread_create`).

@@ -1,6 +1,6 @@
 /*
  * jvm_pcache.c — 커넥션(캐시)마다 따로 잠그는 페이지 캐시 + 고정 힙 압박 시 다른 캐시 페이지를 tryLock 으로 회수
- * (BUILD.md §54, 실험 브랜치 duet/pcache2-exp). sqlite3_unit.c 가 아말감 뒤에 #include 한다 — mem0,
+ * (BUILD.md §54). sqlite3_unit.c 가 아말감 뒤에 #include 한다 — mem0,
  * sqlite3HeapNearlyFull, sqlite3BeginBenignMalloc 같은 아말감 내부 심볼을 쓰기 때문.
  *
  * 왜: §52 에서 ENABLE_MEMORY_MANAGEMENT 를 빼자 SHARED 1w+8r 쓰기 굶음은 풀렸지만, pcache1 의 커넥션별 캐시는
