@@ -60,21 +60,6 @@ class StaticExtensionsTest {
     }
 
     @Test
-    fun `VEC 는 켰을 때만 - vec0 KNN 과 거리 함수`() {
-        withConn { c, _ -> assertFailsWith<IllegalStateException> { c.queryText("SELECT vec_version()") } }
-        withConn(SqliteExtension.DEFAULT + SqliteExtension.VEC) { c, _ ->
-            assertTrue(c.queryText("SELECT vec_version()").startsWith("v0."))
-            assertEquals(5.0, c.queryText("SELECT vec_distance_l2('[0,0]', '[3,4]')").toDouble(), 1e-6)
-            c.execute("CREATE VIRTUAL TABLE v USING vec0(emb float[4])")
-            for (i in 1..100) c.execute("INSERT INTO v(rowid, emb) VALUES (?, ?)", i.toLong(), "[$i, ${i * 2}, 0, 1]")
-            // [10,20,0,1] 에 가장 가까운 3개 = 10, 9|11
-            val near = c.queryText("SELECT group_concat(rowid) FROM (SELECT rowid FROM v WHERE emb MATCH '[10,20,0,1]' AND k = 3 ORDER BY distance)")
-            assertEquals(10L, near.split(",").first().toLong())
-            assertEquals(setOf(9L, 10L, 11L), near.split(",").map { it.toLong() }.toSet())
-        }
-    }
-
-    @Test
     fun `NONE 이면 순정 SQLite 와 같다`(): Unit = withConn(SqliteExtension.NONE) { c, _ ->
         assertFailsWith<IllegalStateException> { c.queryLong("SELECT 'a' REGEXP 'a'") }
         assertFailsWith<IllegalStateException> { c.queryLong("SELECT count(*) FROM generate_series(1, 3)") }

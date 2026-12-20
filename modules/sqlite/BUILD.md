@@ -2053,7 +2053,7 @@ NATIVE 락은 세 셀 모두 쓰기 4.3~5.9k tx/s·읽기 76~108k q/s — 프로
   `archive/wasmgc-bridge`·`archive/dummy_wip` 태그로 보관 후 삭제.
 - 검증 (Windows 11): sqlite 201 (JDK 25·21) / jdbc 473 (JDK 25·21) / Spring 3, `-Dsqlol.locking=NATIVE` sqlite 201 / jdbc 473.
 
-## §47. Linux 검증 + wasm 재빌드: SQLite 3.55.0 · wasi-sdk 35 · 정적 확장 · gc_collect 중첩 · sqlite-vec (2026-12-20, Duet `duet/linux-verify`)
+## §47. Linux 검증 + wasm 재빌드: SQLite 3.55.0 · wasi-sdk 35 · 정적 확장 · gc_collect 중첩 (2026-12-20, Duet `duet/linux-verify`)
 
 결과 요약은 `docs/handoff/duet-linux-results.md`. 여기는 코드·빌드에 남는 결정만.
 
@@ -2078,21 +2078,22 @@ NATIVE 락은 세 셀 모두 쓰기 4.3~5.9k tx/s·읽기 76~108k q/s — 프로
 **정적 링크 확장 (archive `bcba2d7` 의 의도 이식)**
 - `wasm-lib/ext/`: `gen_ext_misc.sh` (shell.c 의 ext/misc — regexp·decimal·ieee754·sha3·sha1·uint·base64·base85·series — 를 표식으로 잘라
   uuid.c·csv.c 와 한 번역 단위로), `jvm_ext.c` (`jvm_register_extensions(db, mask)`), uuid.c·csv.c 는 3.55.0 소스의 `ext/misc` 사본.
-- `SqliteExtension` (비트는 `jvm_ext.c` 와 짝) + `SqliteOptions.extensions` (기본 `DEFAULT` = CSV·VEC 를 뺀 전부, `NONE` = 순정).
+- `SqliteExtension` (비트는 `jvm_ext.c` 와 짝) + `SqliteOptions.extensions` (기본 `DEFAULT` = CSV 를 뺀 전부, `NONE` = 순정).
   `JvmVfsRuntime.extensions` (비트 마스크) → `SqliteWorker.openSession` 에서 `installExtensions` — SHARED 의 child 워커와
   PER_CONNECTION 의 main 직접 경로가 같은 곳을 지난다. `:memory:`·`IsolatedWalGroup`·`SqliteWal` 은 `DEFAULT`.
   JDBC 는 코어 기본값을 그대로 받는다 (URL/Properties 로 고르는 건 jdbc 쪽 작업 몫).
-- 옛 브랜치와 다른 점: 전문화 모듈(§36 에서 제거)에 링크하던 부분은 없음. `StaticExtensionsTest` 5개 (기본 전부·CSV·VEC·NONE·일부).
+- 옛 브랜치와 다른 점: 전문화 모듈(§36 에서 제거)에 링크하던 부분은 없음. `StaticExtensionsTest` 4개 (기본 전부·CSV·NONE·일부).
 
 **gc_collect 중첩 (archive `6a201bc` 의 브리지 부분)**
 - Windows 쪽이 jdbc 로 옮긴 "중첩 queryGc" 테스트가 wasm 재빌드가 필요했던 이유: 브리지의 `gc_collect` 누적기가 인스턴스 전역 하나라,
   UDF 안에서 같은 커넥션으로 `queryGc` 하면 바깥 누적기를 덮어써 trap. WAT 에 누적기 스택(`$saved`) + 결과 칸(`$out`) + `gc_abort`
   (예외로 빠질 때 한 단계 되돌림), `GcBridge.collect` 가 예외 시 `gcAbort()`. `GcCollectReentryTest` (코어, 2단계 중첩) 통과.
 
-**sqlite-vec (`SqliteExtension.VEC`, 기본 끔)**
-- §28 에서 런타임 로드는 비-PIC `libc.a` 때문에 막혔지만, 정적 링크는 그 문제가 없다. asg017/sqlite-vec **v0.1.9** 의 `sqlite-vec.c` 를
-  별도 번역 단위로 (`-DSQLITE_CORE -DSQLITE_VEC_STATIC -DNDEBUG`, 헤더는 템플릿에서 버전만 채움, `ext/vec/`). `vec0` KNN·거리 함수 동작 (테스트).
-- 기본 끔: 1.0 전 판이고 `vec_npy_file()` 이 WASI 로 파일을 열 수 있다 (CSV 와 같은 이유). 거리 계산은 스칼라 C (AVX/NEON 경로는 wasm 에서 꺼짐).
+**sqlite-vec — 넣었다가 뺌**
+- §28 에서 런타임 로드는 비-PIC `libc.a` 때문에 막혔지만, 정적 링크는 그 문제가 없다는 것은 확인했다: asg017/sqlite-vec v0.1.9 의 `sqlite-vec.c` 를
+  별도 번역 단위로 (`-DSQLITE_CORE -DSQLITE_VEC_STATIC -DNDEBUG`) 링크하면 `vec0` KNN·거리 함수가 동작했다 (opt-in `SqliteExtension.VEC` 시제품).
+- 사용자 결정으로 빼서 커밋하지 않았다 (wasm −115 KB). 다시 넣는다면 같은 방식으로 정적 링크하고, 1.0 전 판이며 `vec_npy_file()` 이
+  WASI 로 파일을 열 수 있으므로 CSV 처럼 기본은 끈다.
 
 **Wasm SIMD (v128) 검토** — 켜지 않음
 - endive 1.3.1 은 SIMD 명령을 지원하지만 구현은 `V128Words` — v128 을 `long` 두 개로 들고 레인 연산을 SWAR/스칼라로 푼다.
@@ -2100,9 +2101,10 @@ NATIVE 락은 세 셀 모두 쓰기 4.3~5.9k tx/s·읽기 76~108k q/s — 프로
 - `-msimd128` 로 빌드하면 clang 이 구조체 0 채우기·복사를 `v128.store`/`v128.const` 로 바꾸는 게 대부분 (v128.store 1,423 · shuffle 251 · lane 수백).
   AOT 는 SIMD 모듈도 인터프리터 폴백 없이 생성된다. `MemoryModeBenchTest` (JVM 락, 3회씩 번갈아) 에서 이득은 없고 PER_CONNECTION 점 조회
   중앙값이 13.9 → 17.4µs, 4w+4r 쓰기 7,962 → 6,636 tx/s 로 오히려 느린 쪽 (회차 편차 안쪽이지만 방향은 일관). wasm 은 +23KB.
-  Vector API 가 정식이 되고 endive 가 그걸로 v128 을 내리기 전까지는 켜지 않는다 (그때 다시 잴 것: 정렬 비교·memcpy·sqlite-vec 거리 계산).
+  Vector API 가 정식이 되고 endive 가 그걸로 v128 을 내리기 전까지는 켜지 않는다 (그때 다시 잴 것: 정렬 비교·memcpy).
 - 남은 건너뜀(jdbc 23) 중 수학 관련은 전부 xerial 의 `JDBC_EXTENSIONS` (extension-functions.c: `square`·`cot`·`reverse` 등, `log`=ln)
   를 요구 — `SQLITE_ENABLE_MATH_FUNCTIONS` 는 이미 켜져 있다. 비표준 함수이고 `log` 의미가 SQLite 와 반대라 넣지 않는다.
 
-**크기**: 코어 jar 1,696,561 → 1,864,101 B (+164 KiB, +9.9%). wasm 2,037,279 → 2,377,774 B (코드 섹션 1,639,572 → 1,837,077).
-단계별 wasm(디버그 섹션 포함): 3.53.1 재빌드 2,036,831 → +ext/misc·uuid·csv 2,173,838 → 3.55.0·wasi-sdk 35 2,262,156 → +gc 중첩 2,262,272 → +sqlite-vec 2,377,774.
+**크기**: 코어 jar 1,696,561 → 1,796,688 B (+98 KiB, +5.9%). wasm 2,037,279 → 2,262,272 B (코드 섹션 1,639,572 → 1,763,055).
+단계별 wasm(디버그 섹션 포함): 3.53.1 재빌드 2,036,831 → +ext/misc·uuid·csv 2,173,838 → 3.55.0·wasi-sdk 35 2,262,156 → +gc 중첩 2,262,272
+(sqlite-vec 시제품을 넣으면 2,377,774).

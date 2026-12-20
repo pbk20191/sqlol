@@ -85,18 +85,12 @@ enum class SqliteExtension(internal val bit: Int) {
      * 런타임에 열린 디렉터리(DB 디렉터리, [SqliteOptions.attachDirs]) 안의 파일을 SQL 이 읽을 수 있게 되므로 기본은 끔.
      */
     CSV(0x400),
-    /**
-     * sqlite-vec (asg017/sqlite-vec v0.1.9, §47) — `vec0` 가상 테이블(KNN `MATCH ... AND k = N`), `vec_distance_l2/cosine/hamming`,
-     * `vec_f32/int8/bit`, `vec_quantize_*`, `vec_each`. 1.0 전 판이고 `vec_npy_file()` 이 WASI 로 파일을 열 수 있어 기본은 끔.
-     * 거리 계산은 wasm 스칼라 코드다 (AVX/NEON 경로 없음 — wasm SIMD 는 endive 가 long 두 개로 흉내 내므로 이득이 없다, §47).
-     */
-    VEC(0x800),
     ;
 
     companion object {
-        /** 기본: [CSV]·[VEC] 를 뺀 전부 (파일을 열 수 있는 건 명시적으로 켠다). */
+        /** 기본: [CSV] 를 뺀 전부 (파일을 여는 건 명시적으로 켠다). */
         @JvmField
-        val DEFAULT: Set<SqliteExtension> = java.util.Collections.unmodifiableSet(java.util.EnumSet.complementOf(java.util.EnumSet.of(CSV, VEC)))
+        val DEFAULT: Set<SqliteExtension> = java.util.Collections.unmodifiableSet(java.util.EnumSet.complementOf(java.util.EnumSet.of(CSV)))
 
         @JvmField
         val NONE: Set<SqliteExtension> = java.util.Collections.unmodifiableSet(java.util.EnumSet.noneOf(SqliteExtension::class.java))
@@ -151,7 +145,7 @@ enum class TempStore {
  *   다른 DataSource 가 연 파일은 ATTACH 가 실패하고(SQLITE_BUSY), ATTACH 해 둔 동안엔 그 파일을 따로 열 수 없다.
  * @param memoryMode 커넥션과 linear memory 의 관계 — [MemoryMode].
  * @param locking 다른 프로세스와의 락·wal-index — [Locking].
- * @param extensions 커넥션마다 등록할 정적 링크 확장 (§47). 기본 [SqliteExtension.DEFAULT] (CSV·VEC 제외 전부),
+ * @param extensions 커넥션마다 등록할 정적 링크 확장 (§47). 기본 [SqliteExtension.DEFAULT] (CSV 제외 전부),
  *   [SqliteExtension.NONE] 이면 순정 SQLite 와 같은 함수 목록.
  */
 data class SqliteOptions @JvmOverloads constructor(

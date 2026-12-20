@@ -57,11 +57,8 @@ FEATURES=(
 # 정적 링크 확장 (BUILD.md §29, §47): shell.c 의 ext/misc + uuid/csv → 한 번역 단위, 커넥션마다 jvm_register_extensions 로 켠다
 "$SCRIPT_DIR/ext/gen_ext_misc.sh" "$AMALG/shell.c" "$OUT/ext_misc.c"
 "$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -c "$OUT/ext_misc.c" -o "$OUT/ext_misc.o" -I"$AMALG"
-# sqlite-vec (asg017/sqlite-vec v0.1.9, ext/vec) — 정적 링크라 비-PIC libc 문제(§28)가 없다. 벡터 SIMD(AVX/NEON) 경로는 wasm 에선 꺼진다.
-"$CLANG" --target=wasm32-wasip1-threads -pthread -O2 -DNDEBUG -DSQLITE_CORE -DSQLITE_VEC_STATIC -c "$SCRIPT_DIR/ext/vec/sqlite-vec.c" \
-  -o "$OUT/sqlite-vec.o" -I"$SCRIPT_DIR/ext/vec" -I"$AMALG"
 "$CLANG" --target=wasm32-wasip1-threads -pthread -mexec-model=reactor \
-  -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/os_jvm.o" "$OUT/helpers.o" "$OUT/ext_misc.o" "$OUT/sqlite-vec.o" \
+  -o "$OUT/sqlite3-jvmvfs.wasm" "$OUT/sqlite3-ts.o" "$OUT/os_jvm.o" "$OUT/helpers.o" "$OUT/ext_misc.o" \
   -Wl,--shared-memory,--import-memory,--export-memory,--export-all,--allow-undefined,--growable-table,--initial-memory=4194304,--max-memory=2147483648
 
 # ── ③ WasmGC 브리지(WAT) 를 합성 → 단일 모듈 ───────────────────────────────

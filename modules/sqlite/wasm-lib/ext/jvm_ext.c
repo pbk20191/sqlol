@@ -13,10 +13,6 @@
 #define JVM_EXT_SERIES   0x100
 #define JVM_EXT_UUID     0x200
 #define JVM_EXT_CSV      0x400
-#define JVM_EXT_VEC      0x800
-
-/* sqlite-vec (ext/vec, 별도 번역 단위 — §47) */
-int sqlite3_vec_init(sqlite3 *db, char **pzErrMsg, const sqlite3_api_routines *pApi);
 
 int jvm_register_extensions(sqlite3 *db, int mask){
   int rc = SQLITE_OK;
@@ -32,7 +28,6 @@ int jvm_register_extensions(sqlite3 *db, int mask){
   JVM_EXT(JVM_EXT_SERIES,  sqlite3_series_init);
   JVM_EXT(JVM_EXT_UUID,    sqlite3_uuid_init);
   JVM_EXT(JVM_EXT_CSV,     sqlite3_csv_init);
-  JVM_EXT(JVM_EXT_VEC,     sqlite3_vec_init);
 #undef JVM_EXT
   return rc;
 }

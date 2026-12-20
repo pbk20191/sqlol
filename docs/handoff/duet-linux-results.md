@@ -7,6 +7,7 @@
 2. SQLite 3.53.1 → 3.55.0 아말감
 3. wasm 재빌드 (wasi-sdk 35): 정적 링크 확장·sqlite-vec·gc_collect 중첩
 4. 이 문서 + BUILD §47
+5. sqlite-vec 제거 (사용자 결정) + wasm 재빌드 — 아래 수치는 이 최종 상태 기준
 
 `native-locking` 은 233ea2c 에서 움직이지 않았다 (2026-12-20 12:25 UTC 확인). Windows 쪽 jdbc 작업이 올라오면 그 위로 rebase 필요 —
 겹칠 곳: `SqliteOptions.kt` (extensions 필드 추가), `SqliteDataSource.openRuntimeHandle` (인자 하나 추가), 그리고 jdbc 쪽에 옮겨 둔
@@ -76,19 +77,20 @@
 | 정적 링크 확장 | 이식 완료: regexp·decimal·ieee754·sha3·sha1·uint·base64·base85·series·uuid (기본 켬), csv (기본 끔). `SqliteOptions.extensions` |
 | 수학 함수 | `SQLITE_ENABLE_MATH_FUNCTIONS` 는 이미 켜져 있었다. jdbc 의 수학 관련 건너뜀(`square`·`cot`·`coth`·`atn2`·`logAsLn`)과 `extFunctions`(`reverse`)·`DBMetaDataTest.version` 은 전부 xerial 의 `JDBC_EXTENSIONS`(extension-functions.c) 를 요구 — 비표준이고 `log` 뜻이 SQLite 와 달라 넣지 않음 |
 | 중첩 queryGc | WasmGC 브리지에 누적기 스택 + `gc_abort` (archive 6a201bc). 코어 `GcCollectReentryTest` 통과 |
-| Wasm 벡터 확장 | sqlite-vec v0.1.9 정적 링크 (`SqliteExtension.VEC`, 기본 끔, vec0 KNN 테스트 통과). Wasm SIMD128 은 켜지 않음 (아래) |
-| jar 크기 | 코어 1,696,561 → **1,864,101 B** (+164 KiB, +9.9%). jdbc jar 그대로 (394,216 B) |
+| Wasm 벡터 확장 | sqlite-vec v0.1.9 는 정적 링크로 동작을 확인했지만 사용자 결정으로 뺐다 (wasm −115 KB). Wasm SIMD128 은 켜지 않음 (아래) |
+| jar 크기 | 코어 1,696,561 → **1,796,688 B** (+98 KiB, +5.9%). sqlite-vec 를 넣었을 땐 1,864,101 B. jdbc jar 그대로 (394,216 B) |
 
 ### 재빌드 뒤 테스트 (A 와 같은 세 세트)
 
 | 세트 | sqlite (JDK 25) | sqlite (JDK 21) | jdbc (JDK 25) | jdbc (JDK 21) | Spring |
 |---|---|---|---|---|---|
-| 기본 | 207, skip 18, 실패 0 * | 207, skip 20, 실패 0 * | 473, skip 23, 실패 1 (root) | 473, skip 23, 실패 1 (root) | 3 통과 |
-| NATIVE | 207, skip 18, 실패 0 | — | 473, skip 23, 실패 1 (root) | — | — |
-| SHARED | 207, skip 18, 실패 0 | — | 473, skip 23, 실패 1 (root) | — | — |
+| 기본 | 206, skip 18, 실패 0 | 206, skip 20, 실패 0 | 473, skip 23, 실패 1 (root) | 473, skip 23, 실패 1 (root) | 3 통과 |
+| NATIVE | 206, skip 18, 실패 0 | — | 473, skip 23, 실패 1 (root) | — | — |
+| SHARED | 206, skip 18, 실패 0 | — | 473, skip 23, 실패 1 (root) | — | — |
 
-\* 첫 실행에서 `SqliteBuildFeaturesTest` 의 버전 기대값(3.53.1)만 실패 → 3.55.0 으로 고친 뒤 그 테스트를 JDK 25·21 로 다시 돌려 통과.
-sqlite 201 → 207 = `StaticExtensionsTest` 5 + `GcCollectReentryTest` 1. `NativeLocking*` 27개는 sqlite3 3.55.0 CLI 로도 다시 돌려 통과.
+sqlite 201 → 206 = `StaticExtensionsTest` 4 + `GcCollectReentryTest` 1 (sqlite-vec 를 뺀 최종 wasm 으로 세 세트 다시 돌린 수).
+sqlite-vec 를 넣었던 빌드에서는 207 (VEC 테스트 1 포함) 모두 통과했다. 그 빌드 첫 실행에서 `SqliteBuildFeaturesTest` 의 버전 기대값(3.53.1)만
+실패해 3.55.0 으로 고쳤다. `NativeLocking*` 27개는 sqlite3 3.55.0 CLI 로도 다시 돌려 통과.
 
 ### Wasm SIMD128 검토
 
@@ -107,12 +109,11 @@ sqlite 201 → 207 = `StaticExtensionsTest` 5 + `GcCollectReentryTest` 1. `Nativ
 | SHARED + DIRECT_BUFFER | SIMD128 | 14.9 | 967 | 1,838 | 54,288 | 614 | 57,374 |
 
   이득 없음 — 기본 셀(PER_CONNECTION)은 점 조회·쓰기 모두 느린 쪽. 켜지 않았다. JDK Vector API 가 정식이 되고 endive 가 v128 을 그걸로 내리면 다시 잴 것.
-- 이 표의 "스칼라" 행은 재빌드한 3.55.0 wasm 의 수치이기도 하다 — A 표(3.53.1)와 회차 편차 안쪽에서 같다 (회귀 없음).
+- 이 표의 "스칼라" 행은 재빌드한 3.55.0 wasm (sqlite-vec 를 넣었던 때, 벤치 경로에선 안 쓰임) 의 수치이기도 하다 — A 표(3.53.1)와 회차 편차 안쪽에서 같다 (회귀 없음).
 
 ## 남은 것 / 판단이 필요한 것
 
 - jdbc `WorkerDB.version()` 이 아직 `"3.53.0"` 을 돌려준다 — jdbc 쪽 작업과 겹치지 않게 손대지 않았다. 3.55.0 으로 바꿀 것.
 - `SqliteExtension` 을 JDBC URL/Properties 로 고르게 하는 것은 Windows 쪽 jdbc 옵션 작업 몫 (지금은 코어 기본 = CSV·VEC 를 뺀 전부).
-- sqlite-vec 를 넣을지 최종 판단: 지금은 opt-in. 빼려면 `build.sh` 의 sqlite-vec 두 줄, `jvm_ext.c` 의 VEC 줄, `SqliteExtension.VEC` 를 지우면 된다 (wasm −115 KB).
 - 커밋된 wasm 에 wasi-libc 의 `.debug_*` 섹션(~140 KB)이 그대로 들어 있다. AOT 는 쓰지 않으므로 jar 크기와는 무관하지만,
   `wasm-tools strip` 을 build.sh 끝에 넣으면 저장소의 wasm 이 줄고 빌드 경로에 따른 바이트 차이도 없어진다 (안 함).
