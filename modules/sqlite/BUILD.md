@@ -2041,3 +2041,14 @@ NATIVE 락은 세 셀 모두 쓰기 4.3~5.9k tx/s·읽기 76~108k q/s — 프로
   줄 섬), 쓰는 동안 그 스레드를 인터럽트하지 말 것 (`shutdownNow()` 금지), 거절 시 정렬은 보조 스레드 없이·매핑은 SQLITE_IOERR_SHMMAP.
 - 테스트 `GuestThreadsTest`: NATIVE 매핑이 넘긴 실행기로 가고, 매핑 도중 호출 스레드를 인터럽트해도 먼저 열린 커넥션이 같은
   `-shm` 으로 계속 쓴다 (공유 채널 생존), 인터럽트는 플래그 또는 WasmInterruptedException 으로 보인다.
+
+## §46. jdbc 도 Java 21 + 저장소 정리 (2026-12-20)
+
+- `:modules:sqlite-jdbc` 가 툴체인 25 의 기본(바이트코드 69)으로 빌드돼, 코어는 21 에서 도는데 드라이버는 21 에서 로드조차 안 됐다.
+  코어와 같이 `jvmTarget 21` + `-Xjdk-release=21`(API 도 21 로 제한), Java `release 21`, 테스트 바이트코드 21.
+  `test21` 태스크 추가 — 코어는 jar 로 들어와 Multi-Release 기본본(21)이 선택된다 (jdbc 는 봉인 대상 아님).
+- 루트 Spring 앱: Loom/IOCP/CFRunLoop 실험 코드(약 2,000줄)와 rsocket·native-access 설정 제거 → sqlol JDBC 위 WebFlux+JPA 예제만 남김.
+- 원격 브랜치: HEAD 에 포함된 `jvm-virtual-tables`·`nullability-annotations`·`per-conn-memory` 삭제.
+  HEAD 에 없는 커밋이 있던 `wasmgc-bridge`(정적 링크 확장 `bcba2d7`, 리뷰 수정 `6a201bc`)·`dummy_wip`(§14 대안선 33커밋)는
+  `archive/wasmgc-bridge`·`archive/dummy_wip` 태그로 보관 후 삭제.
+- 검증 (Windows 11): sqlite 201 (JDK 25·21) / jdbc 473 (JDK 25·21) / Spring 3, `-Dsqlol.locking=NATIVE` sqlite 201 / jdbc 473.

@@ -16,6 +16,20 @@ java {
     }
 }
 
+// §46 코어(:modules:sqlite, §39)와 같이 Java 21 에서 돈다 — 툴체인은 25, 바이트코드·API 는 21
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+        freeCompilerArgs.add("-Xjdk-release=21")
+    }
+}
+tasks.named<JavaCompile>("compileJava") { options.release.set(21) }
+tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileTestKotlin") {
+    compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+    compilerOptions.freeCompilerArgs.set(emptyList())
+}
+tasks.named<JavaCompile>("compileTestJava") { options.release.set(21) }
+
 dependencies {
     // sqlite4j(Apache-2.0) 벤더링 + WorkerDB — 실제 엔진은 :modules:sqlite 의 워커 아키텍처
     // api: JDBC 사용자가 코어 타입(가상 테이블 VirtualTableModule 등, BUILD §30)을 직접 구현한다
@@ -31,7 +45,7 @@ dependencies {
     testImplementation(kotlin("test"))
 }
 
-tasks.test {
+tasks.withType<Test>().configureEach {
     useJUnitPlatform()
     // 코퍼스의 32-동시-DB 테스트 = 런타임 32개 (공유 linear memory 초기 32MB × 32) — 기본 힙으론 OOM
     maxHeapSize = "4g"
@@ -39,4 +53,14 @@ tasks.test {
     System.getProperty("sqlol.memoryMode")?.let { systemProperty("sqlol.memoryMode", it) }
     // §32 테스트 전체를 네이티브 호환 락으로: -Dsqlol.locking=NATIVE
     System.getProperty("sqlol.locking")?.let { systemProperty("sqlol.locking", it) }
+}
+
+// Java 21 런타임에서 전체 테스트 — 코어는 jar 로 들어와 Multi-Release 기본본(21)이 선택된다. `./gradlew :modules:sqlite-jdbc:test21`
+val test21 by tasks.registering(Test::class) {
+    group = "verification"
+    description = "Java 21 런타임으로 전체 테스트"
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    shouldRunAfter(tasks.test)
 }

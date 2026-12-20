@@ -10,7 +10,6 @@ class SqlolApplicationTests {
 
     @Test
     fun contextLoads() {
-        LoomSupport.isSupported
     }
 
     companion object {
