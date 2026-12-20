@@ -233,3 +233,63 @@ C 와 같은 수, 멈춤 없음 (감시 덤프 0).
   §17 고정 C 힙(memsys5)의 soft heap limit 이 페이지 캐시를 줄이는 동작이 그 함수·통합 캐시에 기대는지 확인이 필요하다
   (`sqlite3_soft_heap_limit64` 자체는 이 옵션 없이도 동작한다). 다른 길은 옵션은 두고 SHARED 에서만 `SQLITE_CONFIG_PCACHE2` 로 갈라 쓰기 등.
 - 1·3차 벤치의 SHARED 1w+8r (620~860 tx/s) 와 이 프로브 수치가 다른 건 writer 부하 모양 차이 (벤치는 INSERT 1,000건을 끝까지, 프로브는 8초간 쉬지 않고).
+
+---
+
+# 4차 (2026-12-21) — `SQLITE_ENABLE_MEMORY_MANAGEMENT` 빼고 재빌드
+
+기준: `duet/linux-verify` d8f14e3 (fast-forward). 이 커밋: build.sh·BUILD.md(§2 목록·§17·**§52**)·wasm·이 절, `JvmVfsRuntime` 주석 한 줄.
+결정과 표는 BUILD §52 에 두고, 여기는 검증 기록.
+
+## H2. 재빌드
+- 서로 다른 두 경로에서 빌드한 md5 가 같다: `01137d9936cec56b85dc1594200ba1a7` (3차 G 실험 빌드와도 같은 바이트).
+- wasm 1,896,268 → 1,894,840 B · 코어 jar 1,788,587 → 1,787,958 B (같은 커밋에서 옛·새 wasm 으로 각각 빌드).
+- `disableInterruptPolling` 통과 (생성 클래스의 `checkInterruption()` 본문이 `return`).
+
+## H3. 세 세트 + JDK 21
+
+| 세트 | sqlite (JDK 25) | sqlite (JDK 21) | jdbc (JDK 25) | jdbc (JDK 21) | Spring |
+|---|---|---|---|---|---|
+| 기본 | 221, skip 18, **실패 1** | 221, skip 20, **실패 1** | 484, skip 23, 실패 1 (root) | 484, skip 23, 실패 1 (root) | 3 통과 |
+| NATIVE | 221, skip 18, **실패 1** | — | 484, skip 23, 실패 1 (root) | — | — |
+| SHARED | 221, skip 18, **실패 1** | — | 484, skip 23, 실패 1 (root) | — | — |
+
+- **새 실패 (모든 세트·두 JDK)**: `FixedHeapTest` "선형 메모리 - 커넥션 24개 기본 cache_size 동시 스캔·정렬, 고정 풀은 시작 뒤로 커지지 않는다" —
+  `query rc=7 (out of memory): SELECT k FROM (SELECT k, b FROM t ORDER BY k) LIMIT 1`. 3차(옛 wasm)에서는 통과했다.
+  원인과 경계(풀 16MiB 부터 통과 등)는 BUILD §52. **이 브랜치는 지금 이 테스트 하나가 실패한 상태다** — 고칠 방향은 Windows 쪽 판단.
+- 나머지 지정 테스트는 통과: `FixedHeapTest` 의 일관성·큰 할당 2개, `JvmPageCacheTest` 2, `HeapTempStoreTest` 5, `MixedRuntimeTest` 2.
+  (`MemoryModeTest` 라는 이름의 테스트는 없다 — 비슷한 이름은 `MemoryModeBenchTest` 뿐이라 H4 에서 돌렸다.)
+- 멈춤 없음 (15분 감시, 덤프 0).
+
+## H4. 벤치 — 3차와 나란히
+
+`MemoryModeBenchTest` (JVM 락, 3회 중앙값):
+
+| 셀 | 점 조회 µs 3차 → 4차 | 정렬 20만 ms | 4w+4r tx/s | 4w+4r q/s | 1w+8r tx/s | 1w+8r q/s |
+|---|---|---|---|---|---|---|
+| SHARED + DIRECT_BUFFER | 12.4 → 11.7 | 963 → 948 | 2,006 → **9,334** | 60,195 → 77,200 | 857 → **10,590** | 59,181 → 73,232 |
+| SHARED + HEAP | 13.5 → 13.0 | 1059 → 1040 | 1,458 → **11,775** | 59,678 → 68,644 | 764 → **10,625** | 60,211 → 70,105 |
+| PER_CONNECTION + HEAP | 17.6 → 14.6 | 1057 → 1032 | 7,731 → 7,197 | 67,530 → 68,203 | 7,478 → 7,422 | 66,307 → 68,959 |
+
+`StarveProbeTest` (writer 1 + reader N, 8초, 옛·새 wasm 을 같은 때 번갈아 — 3차 표 수치도 함께):
+
+| 설정 | 3차 (옛) | 4차 옛 wasm | 4차 새 wasm |
+|---|---|---|---|
+| SHARED r=0 | 6,398 | 9,589 | 7,063 |
+| SHARED r=1 | 3,752 | 5,269 | 4,832 |
+| SHARED r=4 | 520 | 450 | **1,444** |
+| SHARED r=8 | 271 | 230 | **1,303** |
+| PER_CONNECTION r=0 | 6,467 | 7,368 | 7,336 |
+| PER_CONNECTION r=1 | 5,280 | 6,341 | 5,918 |
+| PER_CONNECTION r=4 | 1,422 | 2,573 | 2,574 |
+| PER_CONNECTION r=8 | 1,455 | 2,469 | 1,641 |
+| SHARED 고정 힙 8MiB r=0 | — | 8,247 | 7,848 |
+| SHARED 고정 힙 8MiB r=8 | — | 258 | **1,787** |
+| PER_CONNECTION 고정 힙 8MiB r=0 | — | 8,058 | 7,965 |
+| PER_CONNECTION 고정 힙 8MiB r=8 | — | 2,599 | 2,679 |
+
+- 새 wasm 에서 SHARED writer 의 pcache1 원자 대기가 사라졌다 (고정 힙 r=8 에서 `sqlite3Malloc < sqlite3WalCheckpoint` 0.3% 만).
+- 고정 힙 프로브는 NOMEM 없이 끝났다 (writer 재시도 0, 읽기 오류 0) — 커넥션 9개·풀 8MiB 는 견딘다. NOMEM 은 24 커넥션 정렬 부하에서만.
+- 회차 편차가 크다 (같은 셀 r=0 이 3차 6,398 / 4차 옛 9,589). 비교는 같은 줄의 옛·새 쌍으로.
+
+프로브 원문: `docs/handoff/duet-probes/StarveProbeTest.kt.txt` (4차판: 고정 힙 셀·오류 집계 추가), `FixedHeapProbeTest.kt.txt` (풀 크기 경계).

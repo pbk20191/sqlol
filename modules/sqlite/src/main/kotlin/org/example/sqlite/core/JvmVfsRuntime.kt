@@ -371,7 +371,7 @@ internal class JvmVfsRuntime(
             exports.jvmSetNativeLocking(1)
             check(exports.installJvmVfs() == 0) { "install_jvm_vfs 실패" }
             if (fixedHeapBytes > 0) {
-                // 풀의 3/4 에서 soft limit: 넘으면 pcache1 이 새 페이지 대신 LRU 재활용 + sqlite3_release_memory.
+                // 풀의 3/4 에서 soft limit: 넘으면 pcache1 이 새 페이지 대신 자기 캐시의 LRU 재활용 (§52: release_memory 없음).
                 // (풀 자체가 hard 상한 — memsys5 가 NULL 을 주면 SQLITE_NOMEM.)
                 exports.sqlite3SoftHeapLimit64(fixedHeapBytes.toLong() * 3 / 4)
             }
