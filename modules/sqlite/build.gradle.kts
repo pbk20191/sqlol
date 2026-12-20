@@ -134,7 +134,7 @@ sourceSets {
     }
 }
 
-// 최저 JVM 을 낮춘 ByteBuffer linear memory (NioBufferMemory, Pages.DIRECT/HEAP) — 모듈 나머지(JDK 25)와 따로
+// 최저 JVM 을 낮춘 linear memory (PagedMemory, Page, BufferPage, ArrayPage — SegmentPage 만 main) — 모듈 나머지(JDK 25)와 따로
 // --release 11 (= endive 최저) 로 컴파일. JDK 13/16+ 절대 벌크 API 는 MethodHandle 로 런타임에 찾는다.
 val compat: SourceSet by sourceSets.creating {
     java.srcDir("src/compat/java")
