@@ -57,8 +57,11 @@ class JvmPageCache(
             gen
         }
 
-        fun fill(mem: Memory, buf: Int, n: Int, off: Long, token: Long) {
-            val bytes = mem.readBytes(buf, n)               // 락 밖에서 복사
+        fun fill(mem: Memory, buf: Int, n: Int, off: Long, token: Long) = fillOwned(mem.readBytes(buf, n), off, token)   // 락 밖에서 복사
+
+        /** [bytes] 를 그대로 보관한다 (호출측이 더 쓰지 않는 새 배열). */
+        fun fillOwned(bytes: ByteArray, off: Long, token: Long) {
+            val n = bytes.size
             lock.withLock {
                 if (token != gen) return                     // 읽는 사이 쓰기가 끼었다
                 if (map.put(off, Entry(n, SoftReference(bytes))) == null) size.incrementAndGet()
@@ -125,7 +128,49 @@ class JvmPageCache(
         files[id]?.fill(mem, buf, n, off, token)
     }
 
+    /** 호스트 I/O 경로(§37): 방금 파일에서 읽은 새 배열을 복사 없이 넣는다. */
+    internal fun fillOwned(id: Int, bytes: ByteArray, off: Long, token: Long) {
+        if (!enabled || bytes.size > MAX_LEN) return
+        files[id]?.fillOwned(bytes, off, token)
+    }
+
     internal fun write(id: Int, off: Long, n: Int) { files[id]?.write(off, n) }
+
+    /** DB 별 마지막으로 본 wal-index (salt, nBackfill, mxFrame) — [observeWalIndex]. 비교·무효화·갱신은 그 배열의 모니터 아래. */
+    private val walSeen = ConcurrentHashMap<String, LongArray>()
+
+    /**
+     * §37 다른 프로세스와 같이 쓸 때(nativeLocking)의 일관성 — 이 JVM 밖의 쓰기는 [write] 로 오지 않으므로 wal-index 로 판정한다.
+     * read 슬롯을 잡은 직후 매핑된 헤더로 부른다.
+     * - 메인 DB 는 체크포인트(백필)로만 바뀐다. 백필은 모든 reader 의 read mark 이하 프레임만 쓰고, 그 reader 들은 그 페이지를 WAL 에서
+     *   읽는다 → (salt, nBackfill) 이 그대로면 캐시한 DB 페이지가 유효. 바뀌면 DB 캐시 전부 무효화.
+     * - WAL 은 salt 가 같은 동안 **커밋된**(≤ mxFrame) 프레임이 다시 쓰이지 않는다. 그 위(롤백된 꼬리, 우리 writer 가 다시 읽은 것)는
+     *   나중에 다른 내용으로 덮일 수 있다 → mxFrame 이 늘면 마지막으로 본 mxFrame 뒤를 무효화. salt 가 바뀌면 WAL 캐시 전부.
+     * 처음 보는 DB 는 둘 다 비운다 (그 전 내용을 모름). [observeUnknown] = 헤더를 못 읽었을 때 / 복구.
+     */
+    internal fun observeWalIndex(db: String, salt: Long, nBackfill: Int, mxFrame: Int, szPage: Int) {
+        if (!enabled) return
+        val seen = walSeen.computeIfAbsent(db) { longArrayOf(Long.MIN_VALUE, -1, -1) }
+        synchronized(seen) {
+            val first = seen[1] < 0
+            if (first || seen[0] != salt) { drop(db); drop("$db-wal") }
+            else {
+                if (seen[1] != nBackfill.toLong()) drop(db)
+                if (seen[2] != mxFrame.toLong()) {
+                    val frame = (if (szPage == 1) 65536 else szPage).toLong() + WAL_FRAME_HDR
+                    byName["$db-wal"]?.let { files[it]?.truncate(WAL_HDR + seen[2] * frame) }   // 그 뒤 = 커밋 안 됐던 구간
+                }
+            }
+            seen[0] = salt; seen[1] = nBackfill.toLong(); seen[2] = mxFrame.toLong()
+        }
+    }
+
+    /** 헤더를 믿을 수 없을 때 (복구 락, 헤더 읽기 실패) — DB·WAL 캐시를 비우고 다음 관찰을 "처음" 으로. */
+    internal fun observeUnknown(db: String) {
+        if (!enabled) return
+        val seen = walSeen.computeIfAbsent(db) { longArrayOf(Long.MIN_VALUE, -1, -1) }
+        synchronized(seen) { drop(db); drop("$db-wal"); seen[1] = -1 }
+    }
     internal fun truncate(id: Int, size: Long) { files[id]?.truncate(size) }
     internal fun drop(name: String) { byName[name]?.let { files[it]?.clear() } }
 
@@ -147,6 +192,8 @@ class JvmPageCache(
     companion object {
         /** 캐시할 최대 읽기 길이 (SQLite 최대 페이지 64KiB + WAL 프레임). 더 큰 읽기는 통과. */
         const val MAX_LEN = 65536 + 24
+        private const val WAL_HDR = 32L
+        private const val WAL_FRAME_HDR = 24L
         /** 4KiB 페이지 기준 약 1GiB — 실제 상한은 SoftReference 가 정한다. */
         const val DEFAULT_MAX_ENTRIES = 262_144
     }

@@ -1886,3 +1886,32 @@ NT 는 SHARED 범위 전체를 `LockFileEx` shared). Java `FileChannel.lock` 이
 - `MemoryMode.PER_CONNECTION_NO_THREADS` = `@Deprecated`, `PER_CONNECTION` 과 같다 (시스템 속성·코드 값 호환). nativeLocking 과의 거부도 없앰.
 - `generateWasmAot` 가 출력 폴더를 비우고 생성한다 — 지운 모듈의 클래스가 남아 jar 에 실려 있었다.
 - 라이브러리 jar **2.9MB → 1.65MB**. 테스트 (Windows): SHARED/PER_CONNECTION × JVM/nativeLocking 네 조합 모두 sqlite 193 / jdbc 473, 실패 0.
+
+## §37. 통합 ② — 메인 DB/WAL 은 항상 호스트 I/O + 페이지 캐시를 그 위에 (nativeLocking 포함) (2026-12-20)
+
+§35 ②. C 변경 없음 (`jvm_set_native_locking(1)` 은 I/O 경로만 바꾼다 — 이제 모든 모드에서 부른다, 락은 Kotlin 쪽 `outer` 로 따로).
+- **페이지 캐시를 Kotlin `f_open/f_read/f_write/f_truncate` 로**: 키 = guest 경로 (C `jDelete` 의 `pc_drop` 과 같음). 읽기는 캐시 먼저, 미스는
+  읽은 새 배열을 복사 없이 보관 (`fillOwned`), 쓰기·절단 **후** 겹치는 구간 무효화(실패해도).
+- **읽기 fd 줄무늬** (`HostFiles.Entry.readers`, 코어 수 2~8): `raf` 하나의 seek+read 직렬화 제거. 쓰기는 그대로 `raf`. 읽기 fd 도
+  락이 없을 때만 닫는다 (POSIX close 함정).
+- **nativeLocking 에서도 캐시 켬 — wal-index 로 다른 프로세스의 쓰기 판정** (`JvmPageCache.observeWalIndex`, read 슬롯 shared 를 잡은 직후
+  매핑된 헤더 두 벌이 같을 때의 salt·mxFrame·szPage + `nBackfill`):
+  - 메인 DB 는 백필로만 바뀌고, 백필은 모든 reader 의 read mark 이하 프레임만 쓴다 → 그 페이지들은 reader 가 WAL 에서 읽는다.
+    (salt, nBackfill) 이 바뀌면 DB 캐시 전부 무효화.
+  - WAL 은 salt 가 같은 동안 커밋된(≤ mxFrame) 프레임이 다시 쓰이지 않는다. 그 위(롤백된 꼬리 — 넘친 캐시로 쓰였다가 롤백, 우리 writer 가
+    다시 읽어 캐시에 넣었을 수 있음)는 나중에 덮일 수 있다 → mxFrame 이 바뀌면 마지막으로 본 mxFrame 뒤를 무효화. salt 가 바뀌면 WAL 전부.
+  - 처음 보는 DB / 헤더가 찢어져 읽기 실패 / 여러 슬롯 exclusive(= `walIndexRecover`) → 둘 다 비움. 비교·무효화·갱신은 DB 별 모니터 하나 아래
+    (먼저 관찰한 쪽이 비우기를 끝내기 전에 다른 쪽이 읽기를 시작하지 않게).
+  - 검증: `NativeLockingInteropTest` "JVM 페이지 캐시 - sqlite3 의 쓰기·체크포인트·롤백된 꼬리 뒤에도 최신을 읽는다" (9회전: sqlite3 의
+    UPDATE+TRUNCATE / 넘친 롤백+UPDATE / UPDATE+PASSIVE, 우리 쪽 넘친 롤백 뒤 sqlite3 UPDATE, 매번 sqlite3 와 같은 결과 + integrity ok + 적중>0).
+    **두 규칙 각각을 끄면 이 테스트가 실패함을 확인** (헤더 관찰 전체 끔 / mxFrame 꼬리 무효화만 끔).
+- 측정 (`MemoryModeBenchTest`, HEAP, 2회):
+  | | 점 조회 | 4w+4r 쓰기 / 읽기 | 1w+8r 쓰기 / 읽기 |
+  |---|---|---|---|
+  | SHARED, JVM 락 | **13µs** (§35: 270~390) | 4.6~5.4k / 76~124k | 2.6~6.1k / 84~114k |
+  | PER_CONNECTION, JVM 락 | **13µs** | 6.0~6.2k / 100~124k | 3.9~5.4k / 184~204k |
+  | SHARED, native | **17~19µs** (§35: 22~26) | 2.4~3.9k / 62~93k | 3.9~4.1k / 63~66k |
+  | PER_CONNECTION, native | **18µs** (§35: 44~46) | 5.8~8.1k / 101~104k | 5.4~5.7k / 123k |
+  - 커넥션별의 nativeLocking 점 조회 2배 느림(§35 발견 5)은 캐시가 꺼져 있던 탓이었다 → 사라짐.
+  - 커넥션별이 읽기에서 꾸준히 높다 (1w+8r 1.5~2.4배). 쓰기는 여전히 잡음 범위.
+- 테스트 (Windows): 네 조합 모두 sqlite 194 / jdbc 473, 실패 0.

@@ -35,6 +35,8 @@ internal object HostFiles {
     const val SHM_BASE = 120L
     const val SHM_DMS = 128L
     const val SHM_NLOCK = 8
+    /** 파일당 읽기 fd 수 (§37). 코어 수 이상은 이득이 없다. */
+    private val READ_STRIPES = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
 
     private const val OK = 0
     private const val BUSY = 5
@@ -56,6 +58,12 @@ internal object HostFiles {
         var dmsUsers = 0
         /** [extendShm] 의 O_APPEND fd (지연 생성). */
         var append: FileOutputStream? = null
+        /**
+         * 읽기 전용 fd 줄무늬 (§37) — [raf] 하나를 seek+read 로 직렬화하면 동시 읽기가 막힌다. 줄마다 자기 fd·자기 위치.
+         * 닫기는 [raf] 와 같이 **락이 없을 때만** ([maybeClose]) — POSIX 는 아무 fd 나 닫으면 그 파일의 락이 전부 풀린다.
+         */
+        val readers = arrayOfNulls<RandomAccessFile>(READ_STRIPES)
+        val readLocks = Array(READ_STRIPES) { ReentrantLock() }
 
         fun holdsLocks(): Boolean = dbLevel != 0 || dms != null || slot.any { it != null }
     }
@@ -93,6 +101,7 @@ internal object HostFiles {
         entries.remove(e.path, e)
         runCatching { e.raf.close() }
         runCatching { e.append?.close() }
+        e.readers.forEach { r -> runCatching { r?.close() } }
     }
 
     fun isOpen(path: Path): Boolean = state.withLock { entries.containsKey(key(path)) }
@@ -105,16 +114,31 @@ internal object HostFiles {
         val e = h.en
         val a = dst.array(); val off = dst.arrayOffset() + dst.position(); val len = dst.remaining()
         var n = 0
-        e.io.withLock {
-            e.raf.seek(pos)
+        // 비어 있는 줄을 먼저 찾고, 다 차 있으면 스레드별 줄에서 기다린다
+        val start = (Thread.currentThread().threadId() % READ_STRIPES).toInt()
+        var i = start
+        var lk = e.readLocks[i]
+        if (!lk.tryLock()) {
+            var got = false
+            for (k in 1 until READ_STRIPES) { i = (start + k) % READ_STRIPES; lk = e.readLocks[i]; if (lk.tryLock()) { got = true; break } }
+            if (!got) { i = start; lk = e.readLocks[i]; lk.lock() }
+        }
+        try {
+            val f = e.readers[i] ?: reader(e, i)
+            f.seek(pos)
             while (n < len) {
-                val r = e.raf.read(a, off + n, len - n)
+                val r = f.read(a, off + n, len - n)
                 if (r < 0) break
                 n += r
             }
-        }
+        } finally { lk.unlock() }
         dst.position(dst.position() + n)
         return n
+    }
+
+    /** 줄 [i] 의 읽기 fd 를 연다 (그 줄의 락 아래). 엔트리가 닫히는 중이면 [state] 와 순서가 엇갈리지 않게 state 아래에서. */
+    private fun reader(e: Entry, i: Int): RandomAccessFile = state.withLock {
+        e.readers[i] ?: RandomAccessFile(e.path.toFile(), "r").also { e.readers[i] = it }
     }
 
     /** src(힙 버퍼)를 전부 쓴다. */

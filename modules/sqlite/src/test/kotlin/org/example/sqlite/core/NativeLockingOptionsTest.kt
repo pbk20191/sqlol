@@ -10,10 +10,10 @@ import kotlin.test.assertTrue
 /** §32 네이티브 호환 락 opt-in — 옵션·거부 조건. */
 class NativeLockingOptionsTest {
     @Test
-    fun `켜면 JVM 페이지 캐시 꺼짐`() {
+    fun `켜도 JVM 페이지 캐시는 켜진다 (§37 wal-index 일관성)`() {
         val dir = Files.createTempDirectory("nl-opt")
         SqliteDataSource(dir, "a.db", SqliteOptions(nativeLocking = true, memoryMode = MemoryMode.SHARED)).use {
-            assertFalse(it.rt.pageCache.enabled)
+            assertTrue(it.rt.pageCache.enabled)
             assertTrue(it.rt.nativeLocking)
         }
     }

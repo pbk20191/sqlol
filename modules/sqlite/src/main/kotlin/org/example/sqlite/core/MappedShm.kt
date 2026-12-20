@@ -94,6 +94,29 @@ internal class MappedShm(
         if (deleteFlag) runCatching { Files.deleteIfExists(st.path) }
     }
 
+    /** wal-index 헤더의 캐시 일관성용 값 (§37, [JvmPageCache.observeWalIndex]). */
+    class WalIndexHeader(val salt: Long, val nBackfill: Int, val mxFrame: Int, val szPage: Int)
+
+    /**
+     * region 0 의 `WalIndexHdr` 두 벌(0..48, 48..96)이 같을 때만 (writer 는 [1] 을 먼저 쓰고 barrier 후 [0] — 같으면 찢어지지 않은 값),
+     * 그리고 `WalCkptInfo.nBackfill`(96). 아직 매핑 안 됐거나 계속 다르면 null (호출측이 캐시를 비운다).
+     * 오프셋: mxFrame 16, szPage(u16) 14, aSalt 32..40.
+     */
+    fun walIndexHeader(name: String): WalIndexHeader? {
+        val base = lock.withLock { states[name]?.pairs?.get(0)?.page } ?: return null
+        val a = base * Page.SIZE
+        repeat(4) {
+            val h0 = mem.readBytes(a, 48); val h1 = mem.readBytes(a + 48, 48)
+            val nBackfill = mem.readInt(a + 96)
+            if (h0.contentEquals(h1)) {
+                val bb = java.nio.ByteBuffer.wrap(h0).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                return WalIndexHeader(bb.getLong(32), nBackfill, bb.getInt(16), bb.getShort(14).toInt() and 0xffff)
+            }
+            Thread.onSpinWait()
+        }
+        return null
+    }
+
     /** 런타임을 닫을 때 — 남은 매핑 전부. */
     fun closeAll() = lock.withLock { states.entries.toList().forEach { (n, st) -> tearDown(n, st) } }
 

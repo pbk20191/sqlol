@@ -58,13 +58,13 @@ class NativeLockingIoTest {
     }
 
     @Test
-    fun `기본 모드는 HostFiles 를 안 쓴다`() {
+    fun `기본 모드도 메인 DB·WAL 은 HostFiles (§37) - 락은 JVM 안만`() {
         val dir: Path = Files.createTempDirectory("nl-io-def")
         SqliteDataSource(dir, "a.db", opts(false)).use { ds ->
             fill(ds)
             ds.getConnection().use {
-                assertFalse(HostFiles.isOpen(dir.resolve("a.db")))
-                assertFalse(HostFiles.isOpen(dir.resolve("a.db-wal")))
+                assertTrue(HostFiles.isOpen(dir.resolve("a.db")))
+                assertFalse(Files.exists(dir.resolve("a.db-shm")))   // wal-index 는 JVM 안 (파일 없음)
             }
         }
     }

@@ -123,47 +123,57 @@ class JvmVfsRuntime internal constructor(
         }
     }
 
-    /** §32 nativeLocking 의 호스트 파일 핸들 (os_jvm.c `vfs.f_*`) — 핸들 번호 → [HostFiles.Handle]. */
-    private val hostHandles = ConcurrentHashMap<Int, HostFiles.Handle>()
+    /** 호스트 파일 (os_jvm.c `vfs.f_*`) — 핸들 번호 → 채널 + 페이지 캐시 id (0 = 캐시 안 함). §32, §37. */
+    private class HostFile(val h: HostFiles.Handle, val pc: Int)
+    private val hostHandles = ConcurrentHashMap<Int, HostFile>()
     private val nextHostHandle = AtomicInteger(1)
 
     /**
-     * §32 `vfs.f_*` — 메인 DB/WAL I/O 를 [HostFiles] 채널로. 예외는 wasm 으로 던지지 않고 SQLite rc 로 바꾼다.
-     * linear memory ↔ 채널은 힙 배열 복사 (시제품).
+     * `vfs.f_*` — 메인 DB/WAL I/O 를 [HostFiles] 채널로 (§32; §37 부터 모든 모드). 예외는 wasm 으로 던지지 않고 SQLite rc 로 바꾼다.
+     * JVM 페이지 캐시(§16)도 여기서: 읽기는 캐시 먼저, 쓰기·절단 **후** 겹치는 구간 무효화 (키 = guest 경로, C 의 `pc_drop` 과 같음).
+     * 다른 프로세스의 쓰기는 wal-index 로 판정한다 ([observeWalIndex]).
      */
     private fun hostFileImports(): Array<HostFunction> {
         val I32 = ValType.I32; val I64 = ValType.I64
-        fun h(a: Long): HostFiles.Handle? = hostHandles[a.toInt()]
+        fun hf(a: Long): HostFile? = hostHandles[a.toInt()]
+        fun h(a: Long): HostFiles.Handle? = hf(a)?.h
         return arrayOf(
             HostFunction("vfs", "f_open", listOf(I32, I32), listOf(I32)) { _, a ->
                 val r = try {
-                    val path = hostPathOf(mem.cstr(a[0].toInt()).orEmpty())
+                    val guest = mem.cstr(a[0].toInt()).orEmpty()
+                    val path = hostPathOf(guest)
                     if (path == null) -SQLITE_CANTOPEN
                     // CREATE 없이 연 없는 파일은 만들지 않는다 (os_unix 와 같음 — 예: sqlite3_open_v2(READWRITE))
                     else if (a[1].toInt() and SQLITE_OPEN_CREATE == 0 && !java.nio.file.Files.exists(path)) -SQLITE_CANTOPEN
                     else {
                         val id = nextHostHandle.getAndIncrement()
-                        hostHandles[id] = HostFiles.open(path)
+                        hostHandles[id] = HostFile(HostFiles.open(path), pageCache.open(guest))
                         id
                     }
                 } catch (e: Exception) { -SQLITE_CANTOPEN }
                 longArrayOf(r.toLong())
             },
             HostFunction("vfs", "f_read", listOf(I32, I32, I32, I64), listOf(I32)) { _, a ->
-                val hd = h(a[0]); val buf = a[1].toInt(); val n = a[2].toInt()
-                val rc = if (hd == null) SQLITE_IOERR_READ else try {
-                    val arr = ByteArray(n)
-                    val got = HostFiles.read(hd, java.nio.ByteBuffer.wrap(arr), a[3])
-                    mem.write(buf, arr, 0, n)   // 짧은 읽기면 나머지는 0 (os_unix 와 같음)
-                    if (got < n) SQLITE_IOERR_SHORT_READ else 0
+                val f = hf(a[0]); val buf = a[1].toInt(); val n = a[2].toInt(); val off = a[3]
+                val rc = if (f == null) SQLITE_IOERR_READ else try {
+                    val tok = if (f.pc != 0) pageCache.read(f.pc, mem, buf, n, off) else 0L
+                    if (tok < 0) 0   // JVM 힙 캐시 적중
+                    else {
+                        val arr = ByteArray(n)
+                        val got = HostFiles.read(f.h, java.nio.ByteBuffer.wrap(arr), off)
+                        mem.write(buf, arr, 0, n)   // 짧은 읽기면 나머지는 0 (os_unix 와 같음)
+                        if (got < n) SQLITE_IOERR_SHORT_READ
+                        else { if (f.pc != 0) pageCache.fillOwned(f.pc, arr, off, tok); 0 }   // SHORT_READ 는 캐시 안 함
+                    }
                 } catch (e: Exception) { SQLITE_IOERR_READ }
                 longArrayOf(rc.toLong())
             },
             HostFunction("vfs", "f_write", listOf(I32, I32, I32, I64), listOf(I32)) { _, a ->
-                val hd = h(a[0])
-                val rc = if (hd == null) SQLITE_IOERR_WRITE else try {
-                    HostFiles.write(hd, java.nio.ByteBuffer.wrap(mem.readBytes(a[1].toInt(), a[2].toInt())), a[3]); 0
+                val f = hf(a[0])
+                val rc = if (f == null) SQLITE_IOERR_WRITE else try {
+                    HostFiles.write(f.h, java.nio.ByteBuffer.wrap(mem.readBytes(a[1].toInt(), a[2].toInt())), a[3]); 0
                 } catch (e: Exception) { SQLITE_IOERR_WRITE }
+                finally { if (f != null && f.pc != 0) pageCache.write(f.pc, a[3], a[2].toInt()) }   // 실패해도 무효화 (부분 쓰기)
                 longArrayOf(rc.toLong())
             },
             HostFunction("vfs", "f_sync", listOf(I32, I32), listOf(I32)) { _, a ->
@@ -178,12 +188,13 @@ class JvmVfsRuntime internal constructor(
                 longArrayOf(if (hd == null) -SQLITE_IOERR_FSTAT.toLong() else try { HostFiles.size(hd) } catch (e: Exception) { -SQLITE_IOERR_FSTAT.toLong() })
             },
             HostFunction("vfs", "f_truncate", listOf(I32, I64), listOf(I32)) { _, a ->
-                val hd = h(a[0])
-                val rc = if (hd == null) SQLITE_IOERR_TRUNCATE else try { HostFiles.truncate(hd, a[1]); 0 } catch (e: Exception) { SQLITE_IOERR_TRUNCATE }
+                val f = hf(a[0])
+                val rc = if (f == null) SQLITE_IOERR_TRUNCATE else try { HostFiles.truncate(f.h, a[1]); 0 } catch (e: Exception) { SQLITE_IOERR_TRUNCATE }
+                finally { if (f != null && f.pc != 0) pageCache.truncate(f.pc, a[1]) }
                 longArrayOf(rc.toLong())
             },
             HostFunction("vfs", "f_close", listOf(I32), emptyList<ValType>()) { _, a ->
-                hostHandles.remove(a[0].toInt())?.let { runCatching { HostFiles.close(it) } }
+                hostHandles.remove(a[0].toInt())?.let { runCatching { HostFiles.close(it.h) } }
                 null
             },
         )
@@ -191,6 +202,19 @@ class JvmVfsRuntime internal constructor(
 
     /** `vfs.check_reserved` — 이 JVM 의 다른 커넥션 또는 (nativeLocking) 다른 프로세스가 RESERVED 이상이면 1. */
     internal fun checkReserved(rawConn: Long, name: String): Int = locks.checkReserved(conn(rawConn), name)
+
+    /**
+     * §37 nativeLocking 의 페이지 캐시 일관성 — shm 락을 잡은 직후 ([JvmPageCache.observeWalIndex]).
+     * read 슬롯(3..7) shared = 읽기 트랜잭션 시작 → 매핑된 헤더 관찰. 여러 슬롯 exclusive = 복구(walIndexRecover) → 전부 비움.
+     */
+    private fun observeWalIndex(m: MappedShm, db: String, ofst: Int, n: Int, flags: Int) {
+        if (!pageCache.enabled) return
+        if (flags and JvmVfsLocks.SHM_EXCLUSIVE != 0) { if (n > 1) pageCache.observeUnknown(db); return }
+        if (ofst < WAL_READ_LOCK0) return
+        val h = m.walIndexHeader(db)
+        if (h == null) pageCache.observeUnknown(db)
+        else pageCache.observeWalIndex(db, h.salt, h.nBackfill, h.mxFrame, h.szPage)
+    }
 
     /** VFS 파일명 intern 표 (os_jvm.c `vfs.name_id`) — 락/shm 호출은 이름 대신 id 로 들어온다. */
     private val fileNames = FileNameTable()
@@ -308,7 +332,9 @@ class JvmVfsRuntime internal constructor(
             val rc = exports.jvmConfigFixedHeap(fixedHeapBytes, FIXED_HEAP_MIN_ALLOC)
             check(rc == 0) { "memsys5 고정 힙 설정 실패 rc=$rc (${fixedHeapBytes}B)" }
         }
-        if (nativeLocking) exports.jvmSetNativeLocking(1)
+        // §37: 메인 DB/WAL I/O 는 모든 모드에서 호스트 채널 (C 이름은 §32 그대로 — 이 export 는 I/O 경로만 바꾼다, 락과 무관).
+        // Windows 에서 WASI 파일 경로는 점 조회 16배 (§35).
+        exports.jvmSetNativeLocking(1)
         check(exports.installJvmVfs() == 0) { "install_jvm_vfs 실패" }
         if (fixedHeapBytes > 0) {
             // 풀의 3/4 에서 soft limit: 넘으면 pcache1 이 새 페이지 대신 LRU 재활용 + sqlite3_release_memory.
@@ -386,7 +412,10 @@ class JvmVfsRuntime internal constructor(
                 val n = key(a[1], a[2]); val flags = a[5].toInt()
                 val r = replica
                 if (r == null) {
-                    locks.shmLock(conn(a[0]), n, a[3].toInt(), a[4].toInt(), flags).toLong()
+                    val rc = locks.shmLock(conn(a[0]), n, a[3].toInt(), a[4].toInt(), flags)
+                    val m = mappedShm
+                    if (m != null && rc == JvmVfsLocks.OK && flags and JvmVfsLocks.SHM_LOCK != 0) observeWalIndex(m, n, a[3].toInt(), a[4].toInt(), flags)
+                    rc.toLong()
                 } else if (flags and JvmVfsLocks.SHM_UNLOCK != 0) {
                     r.sync(n)   // 풀기 직전: 락 아래에서 쓴 것을 원본에
                     r.noteLock(n, a[3].toInt(), a[4].toInt(), exclusive = false, unlock = true)
@@ -770,7 +799,7 @@ class JvmVfsRuntime internal constructor(
             // §32 닫히지 않은 호스트 파일·매핑(비정상 종료 경로) — 참조를 돌려줘야 채널·락이 남지 않는다
             locks.releaseOwner(connTag)
             mappedShm?.closeAll()
-            hostHandles.values.forEach { runCatching { HostFiles.close(it) } }
+            hostHandles.values.forEach { runCatching { HostFiles.close(it.h) } }
             hostHandles.clear()
         } finally {
             try { spawnHandle.shutdown() } finally { onClose?.invoke(); onClose = null }
@@ -783,6 +812,8 @@ class JvmVfsRuntime internal constructor(
         private const val ISOLATED_INITIAL_PAGES = 64
         /** 커넥션별 메모리 모드의 wal-index 사본 arena — region 32KiB × 16 (WAL 프레임 약 6만 개분). */
         private const val ISOLATED_ARENA_BYTES = 512 * 1024
+        /** wal.c `WAL_READ_LOCK(0)` — shm 락 슬롯 3..7 = read mark 슬롯. */
+        private const val WAL_READ_LOCK0 = 3
         /** 양보 전용 progress handler 의 user_data — [JvmCallbacks] 키(1부터)와 겹치지 않는다. */
         internal const val YIELD_ONLY_KEY = -1
         private const val MAX_PAGES = 32768

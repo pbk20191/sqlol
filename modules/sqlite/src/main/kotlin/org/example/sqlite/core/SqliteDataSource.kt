@@ -40,7 +40,7 @@ class SqliteDataSource @JvmOverloads constructor(
     private val closed = AtomicBoolean(false)
 
     init {
-        rt.pageCache.enabled = options.jvmPageCache && !options.nativeLocking
+        rt.pageCache.enabled = options.jvmPageCache   // §37: nativeLocking 도 wal-index 로 일관성 판정
     }
 
     /** 커넥션 생성 — 워커를 그때그때 spawn (open+WAL+warmup 완료 후 반환). */

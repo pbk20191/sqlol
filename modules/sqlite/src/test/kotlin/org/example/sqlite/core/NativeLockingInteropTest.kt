@@ -99,6 +99,45 @@ class NativeLockingInteropTest {
     }
 
     @Test
+    fun `JVM 페이지 캐시 - sqlite3 의 쓰기·체크포인트·롤백된 꼬리 뒤에도 최신을 읽는다`() {
+        // §37: nativeLocking 에서도 캐시를 켠다 — 다른 프로세스의 쓰기는 wal-index (salt, nBackfill, mxFrame) 로 판정
+        assumeTrue(sqlite3 != null, "sqlite3 없음")
+        val dir = Files.createTempDirectory("nl-pc")
+        val db = dir.resolve("a.db")
+        val gen = "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<300)"
+        SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+            assertTrue(ds.pageCache.enabled)
+            ds.getConnection().use { c ->
+                c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER, pad BLOB)")
+                c.execute("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<2000) INSERT INTO t(x, pad) SELECT i, randomblob(500) FROM r")
+                val q = "SELECT count(*) || ':' || sum(x) FROM t"
+                fun check(step: String) = assertEquals(sh(db, ".timeout 5000", q), c.queryText(q), step)
+                for (r in 1..9) {
+                    check("r$r 전")   // 캐시를 채운다
+                    when (r % 3) {
+                        0 -> sh(db, ".timeout 5000", "UPDATE t SET x = x + 1 WHERE id % 7 = ${r % 7}; PRAGMA wal_checkpoint(TRUNCATE);")
+                        // 캐시가 넘쳐 커밋 안 된 프레임이 WAL 에 쓰였다가 롤백 → 같은 오프셋을 다음 커밋이 덮는다
+                        1 -> sh(db, ".timeout 5000", "PRAGMA cache_size=2; BEGIN; $gen INSERT INTO t(x, pad) SELECT 1000000, randomblob(2000) FROM r; ROLLBACK; UPDATE t SET x = x - 1 WHERE id % 5 = ${r % 5};")
+                        else -> sh(db, ".timeout 5000", "UPDATE t SET x = x * 2 WHERE id % 11 = ${r % 11}; PRAGMA wal_checkpoint(PASSIVE);")
+                    }
+                    check("r$r sqlite3 뒤")
+                    // 우리 쪽도 롤백된 꼬리를 남긴다 (그 프레임을 다시 읽어 캐시에 넣는다) → sqlite3 가 같은 오프셋을 덮는다
+                    c.execute("PRAGMA cache_size=2")
+                    c.execute("BEGIN")
+                    c.execute("$gen INSERT INTO t(x, pad) SELECT -1, randomblob(2000) FROM r")
+                    assertEquals(300L, c.queryLong("SELECT count(*) FROM t WHERE x = -1"))   // 넘친 프레임을 다시 읽는다
+                    c.execute("ROLLBACK")
+                    c.execute("PRAGMA cache_size=-2000")
+                    sh(db, ".timeout 5000", "UPDATE t SET x = x + 2 WHERE id % 13 = ${r % 13};")
+                    check("r$r 우리 롤백 + sqlite3 뒤")
+                }
+                assertEquals("ok", c.queryText("PRAGMA integrity_check"))
+                assertTrue(ds.pageCache.hits.get() > 0, "캐시를 실제로 썼다: hits=${ds.pageCache.hits.get()}")
+            }
+        }
+    }
+
+    @Test
     fun `sqlite3 와 번갈아 쓰기`() {
         assumeTrue(sqlite3 != null, "sqlite3 없음")
         val dir = Files.createTempDirectory("nl-cli")
