@@ -138,7 +138,10 @@ class JvmVfsRuntime internal constructor(
             HostFunction("vfs", "f_open", listOf(I32, I32), listOf(I32)) { _, a ->
                 val r = try {
                     val path = hostPathOf(mem.cstr(a[0].toInt()).orEmpty())
-                    if (path == null) -SQLITE_CANTOPEN else {
+                    if (path == null) -SQLITE_CANTOPEN
+                    // CREATE 없이 연 없는 파일은 만들지 않는다 (os_unix 와 같음 — 예: sqlite3_open_v2(READWRITE))
+                    else if (a[1].toInt() and SQLITE_OPEN_CREATE == 0 && !java.nio.file.Files.exists(path)) -SQLITE_CANTOPEN
+                    else {
                         val id = nextHostHandle.getAndIncrement()
                         hostHandles[id] = HostFiles.open(path)
                         id
@@ -311,12 +314,10 @@ class JvmVfsRuntime internal constructor(
             exports.sqlite3SoftHeapLimit64(fixedHeapBytes.toLong() * 3 / 4)
         }
         if (nativeLocking) {
-            // §32: region 쌍마다 64KiB 페이지 하나를 파일 매핑으로 바꾼다 → 64KiB 정렬, 모든 모드에서 8MiB (256 region)
-            val bytes = arenaBytesForTest ?: ARENA_BYTES
-            val raw = exports.malloc(bytes + Page.SIZE)
-            check(raw != 0) { "shm arena malloc 실패 (${bytes}B)" }
-            val base = (raw + Page.SIZE - 1) and (Page.SIZE - 1).inv()
-            mappedShm = MappedShm(mem as PagedMemory, base / Page.SIZE, bytes / Page.SIZE, ::hostPathOf)
+            // §32: region 쌍마다 64KiB 페이지 하나를 파일 매핑으로 바꾼다 — 페이지는 쌍이 처음 필요할 때 malloc (상한 8MiB = 128쌍)
+            val m = mem
+            require(m is PagedMemory) { "nativeLocking 은 PagedMemory 가 필요합니다 (페이지 교체로 -shm 을 매핑): ${m::class.java.name}" }
+            mappedShm = MappedShm(m, (arenaBytesForTest ?: ARENA_BYTES) / Page.SIZE, ::hostPathOf)
         } else {
             val arenaBytes = if (shared == null) ARENA_BYTES else ISOLATED_ARENA_BYTES
             arena.base = exports.malloc(arenaBytes)
@@ -368,11 +369,13 @@ class JvmVfsRuntime internal constructor(
             hf("lock", 4) { _, a -> locks.lock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
             hf("unlock", 4) { _, a -> locks.unlock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
             hf("check_reserved", 3) { _, a -> checkReserved(a[0], key(a[1], a[2])).toLong() },
-            hf("shm_map", 6) { _, a ->
+            hf("shm_map", 6) { i, a ->
                 val n = key(a[1], a[2])
                 val m = mappedShm
                 when {
-                    m != null -> m.map(conn(a[0]), n, a[3].toInt(), a[4].toInt(), a[5].toInt())
+                    m != null -> m.map(conn(a[0]), n, a[3].toInt(), a[4].toInt(), a[5].toInt()) { bytes ->
+                        i.exports().function("malloc").apply(bytes.toLong())[0].toInt()   // 호출한 인스턴스 (스레드마다 스택이 따로)
+                    }
                     else -> replica?.map(n, a[3].toInt(), a[4].toInt(), a[5].toInt())
                         ?: arena.map(n, a[3].toInt(), a[4].toInt(), a[5].toInt())
                 }.toLong()
@@ -731,6 +734,7 @@ class JvmVfsRuntime internal constructor(
         try {
             wasiLock.write { wasi.close() }
             // §32 닫히지 않은 호스트 파일·매핑(비정상 종료 경로) — 참조를 돌려줘야 채널·락이 남지 않는다
+            locks.releaseOwner(connTag)
             mappedShm?.closeAll()
             hostHandles.values.forEach { runCatching { HostFiles.close(it) } }
             hostHandles.clear()
@@ -755,6 +759,7 @@ class JvmVfsRuntime internal constructor(
         private const val FIXED_HEAP_MIN_ALLOC = 64
         // §32 호스트 파일 I/O 결과 코드 (sqlite3.h)
         private const val SQLITE_CANTOPEN = 14
+        private const val SQLITE_OPEN_CREATE = 0x4
         private const val SQLITE_IOERR_READ = 266
         private const val SQLITE_IOERR_SHORT_READ = 522
         private const val SQLITE_IOERR_WRITE = 778

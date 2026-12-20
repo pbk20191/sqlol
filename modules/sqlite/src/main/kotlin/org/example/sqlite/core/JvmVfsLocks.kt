@@ -71,7 +71,11 @@ internal class JvmVfsLocks  {
                 val newMax = maxOf(target, st.levels.values.maxOrNull() ?: NONE)
                 if (newMax > o.level(name)) {
                     val rc = o.lockTo(name, newMax)
-                    if (rc != OK) return rc
+                    if (rc != OK) {
+                        // os_unix: EXCLUSIVE 실패는 PENDING 을 쥔 채 BUSY — 그 PENDING 이 안쪽의 새 SHARED 도 막게 기록 (풀기는 unlock 이)
+                        if (target == EXCLUSIVE && o.level(name) >= PENDING) st.levels[conn] = PENDING
+                        return rc
+                    }
                 }
             }
             st.levels[conn] = target
@@ -157,6 +161,28 @@ internal class JvmVfsLocks  {
         val had = st.shared[s].remove(conn) or (st.excl[s] == conn)
         if (st.excl[s] == conn) st.excl[s] = -1L
         if (had) outer?.shmUnlock(name, s)
+    }
+
+    /**
+     * 런타임 하나가 닫힐 때 (커넥션을 닫지 않은 비정상 경로 포함) — conn 상위 32비트가 [tag] 인 커넥션의 파일·shm 락을 전부,
+     * 프로세스 수준(바깥 단)까지 푼다. 안 풀면 이 JVM 이 살아 있는 동안 다른 프로세스가 영영 BUSY.
+     */
+    fun releaseOwner(tag: Long) {
+        fun mine(c: Long) = (c ushr 32) == (tag ushr 32)
+        for ((name, st) in files) st.lock.withLock {
+            val gone = st.levels.keys.filter(::mine)
+            if (gone.isEmpty()) return@withLock
+            gone.forEach { st.levels.remove(it) }
+            val o = outer ?: return@withLock
+            val newMax = st.levels.values.maxOrNull() ?: NONE
+            if (newMax <= SHARED && o.level(name) > newMax) o.unlockTo(name, newMax)
+        }
+        for ((name, st) in shms) st.lock.withLock {
+            for (s in 0 until SHM_NLOCK) {
+                val owners = st.shared[s].filter(::mine) + listOf(st.excl[s]).filter { it != -1L && mine(it) }
+                owners.forEach { release(st, name, s, it) }
+            }
+        }
     }
 
     fun dumpShm(name: String): String {

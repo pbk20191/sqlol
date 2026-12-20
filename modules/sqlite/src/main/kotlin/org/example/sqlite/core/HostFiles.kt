@@ -1,9 +1,8 @@
 package org.example.sqlite.core
 
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
-import java.lang.foreign.Arena
-import java.lang.foreign.MemorySegment
 import java.nio.MappedByteBuffer
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
@@ -56,6 +55,8 @@ internal object HostFiles {
         val slotExcl = BooleanArray(SHM_NLOCK)
         var dms: FileLock? = null
         var dmsUsers = 0
+        /** [extendShm] 의 O_APPEND fd (지연 생성). */
+        var append: FileOutputStream? = null
 
         fun holdsLocks(): Boolean = dbLevel != 0 || dms != null || slot.any { it != null }
     }
@@ -92,6 +93,7 @@ internal object HostFiles {
         if (e.refs > 0 || e.holdsLocks()) return
         entries.remove(e.path, e)
         runCatching { e.raf.close() }
+        runCatching { e.append?.close() }
     }
 
     fun isOpen(path: Path): Boolean = state.withLock { entries.containsKey(key(path)) }
@@ -149,9 +151,6 @@ internal object HostFiles {
     fun mapBuffer(h: Handle, pos: Long, size: Long): MappedByteBuffer =
         onMapper { h.en.ch.map(FileChannel.MapMode.READ_WRITE, pos, size) }
 
-    fun mapSegment(h: Handle, pos: Long, size: Long, arena: Arena): MemorySegment =
-        onMapper { h.en.ch.map(FileChannel.MapMode.READ_WRITE, pos, size, arena) }
-
     // ---- DB 파일 락 (os_unix.c unixLock/posixUnlock 순서) ----
 
     fun dbLevel(h: Handle): Int = state.withLock { h.en.dbLevel }
@@ -160,7 +159,8 @@ internal object HostFiles {
         f()
     } catch (e: IOException) {
         IOERR_LOCK
-    } catch (e: OverlappingFileLockException) {
+    } catch (e: RuntimeException) {
+        // 겹침(OverlappingFileLockException), 읽기 전용 채널의 exclusive(NonWritableChannelException) 등 — 호스트 함수 경로라 rc 로
         IOERR_LOCK
     }
 
@@ -243,23 +243,23 @@ internal object HostFiles {
     }
 
     /**
-     * `-shm` 을 [need] 바이트까지 0 으로 늘린다 — **WAL 쓰기 락(슬롯 0)을 쥔 쪽만**. 확인-후-쓰기라, 쓰기 락 없이 늘리면 그 사이 남(네이티브
-     * writer)이 늘리고 써 넣은 해시 슬롯을 0 으로 덮을 수 있다. [haveWriter] (= xShmMap 의 bExtend) 이거나 이 프로세스가 슬롯 0 을
-     * exclusive 로 쥐었으면 바로, 아니면 슬롯 0 을 잠깐 잡아 본다 — 남이 쥐었으면 BUSY (그쪽이 끝나면 다시).
+     * `-shm` 을 [need] 바이트 이상으로 늘린다 — **O_APPEND 로 끝에 0 을 덧붙이기만** 한다. 덧붙이기는 커널이 그 순간의 EOF 에 원자적으로
+     * 쓰므로 남(네이티브 writer)이 그 사이 늘리고 써 넣은 바이트를 절대 덮지 않는다 (확인-후-pwrite 는 덮을 수 있었다). 그래서 WAL
+     * 쓰기 락 없이 읽기 쪽도 늘릴 수 있다 — 네이티브는 32KiB region 단위로 키우고 우리는 64KiB 쌍으로 매핑하므로 필요하다.
+     * 경합으로 조금 더 커질 수는 있다 (무해 — wal.c 는 새 region 의 해시 테이블을 쓰기 전에 0 으로 채운다).
      */
-    fun extendShm(h: Handle, need: Long, haveWriter: Boolean): Int = state.withLock {
+    fun extendShm(h: Handle, need: Long): Int = state.withLock {
         guarded {
             val e = h.en
-            if (size(h) >= need) return@guarded OK
-            if (haveWriter || e.slotExcl[0]) {
-                write(h, ByteBuffer.wrap(ByteArray(1)), need - 1)
-                return@guarded OK
+            var size = size(h)
+            if (size < need) {
+                // 추가 fd: 닫으면 POSIX 가 이 프로세스의 락을 푼다 — raf 와 같이 maybeClose (락이 없을 때) 에서만 닫는다
+                val app = e.append ?: FileOutputStream(e.path.toFile(), true).also { e.append = it }
+                while (size < need) {
+                    app.write(ByteArray((need - size).toInt()))
+                    size = size(h)
+                }
             }
-            if (e.slotShared[0] > 0) return@guarded BUSY
-            val x = e.ch.tryLock(SHM_BASE, 1, false) ?: return@guarded BUSY
-            try {
-                if (size(h) < need) write(h, ByteBuffer.wrap(ByteArray(1)), need - 1)
-            } finally { rel(x) }
             OK
         }
     }

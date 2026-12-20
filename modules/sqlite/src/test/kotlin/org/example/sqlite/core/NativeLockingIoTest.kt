@@ -87,6 +87,57 @@ class NativeLockingIoTest {
     }
 
     @Test
+    fun `EXCLUSIVE 실패로 남은 PENDING 이 같은 JVM 의 새 SHARED 도 막는다`() {
+        val dir: Path = Files.createTempDirectory("nl-pending")
+        SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+            fill(ds)
+            val c = Probe(dir.resolve("a.db"))
+            assertEquals("ok", c.cmd("shared"))                        // 다른 프로세스의 읽기
+            val l = ds.rt.locks
+            assertEquals(0, l.lock(1L, "/db/a.db", 1)); assertEquals(0, l.lock(1L, "/db/a.db", 2))
+            assertEquals(5, l.lock(1L, "/db/a.db", 4))                 // os_unix: PENDING 을 쥔 채 BUSY
+            assertEquals(5, l.lock(2L, "/db/a.db", 1))                 // 그 PENDING 이 새 SHARED 를 막는다 (writer 기아 방지)
+            assertEquals("busy", Probe(dir.resolve("a.db")).cmd("shared"))   // 다른 프로세스에게도
+            assertEquals(0, l.unlock(1L, "/db/a.db", 1))
+            assertEquals(0, l.lock(2L, "/db/a.db", 1))
+            l.unlock(2L, "/db/a.db", 0); l.unlock(1L, "/db/a.db", 0)
+        }
+    }
+
+    @Test
+    fun `트랜잭션 중 런타임이 닫혀도 프로세스 수준 락이 남지 않는다`() {
+        val dir: Path = Files.createTempDirectory("nl-abort")
+        val ds = SqliteDataSource(dir, "a.db", opts(true))
+        try {
+            fill(ds)
+            val c = ds.getConnection()
+            c.execute("BEGIN IMMEDIATE")                                    // WAL 쓰기 락 = -shm 슬롯 0
+            val p = Probe(dir.resolve("a.db"))
+            assertEquals("busy", p.cmd("shm 0 x"))
+            ds.rt.close()                                                   // 비정상 종료 경로 (커넥션을 닫지 않음)
+            assertEquals("ok", p.cmd("shm 0 x"))
+            assertEquals("ok", p.cmd("shmun 0"))
+        } finally { runCatching { ds.close() } }
+    }
+
+    @Test
+    fun `CREATE 없이 연 없는 파일은 만들지 않고 실패`() {
+        val dir: Path = Files.createTempDirectory("nl-nocreate")
+        SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+            val rt = ds.rt
+            val z = rt.malloc(64); val pp = rt.malloc(4)
+            try {
+                val name = "/db/missing.db".toByteArray() + 0
+                rt.mem.write(z, name, 0, name.size)
+                val rc = rt.exports.sqlite3OpenV2(z, pp, 0x2 /* READWRITE, CREATE 없음 */, 0)
+                rt.exports.sqlite3CloseV2(rt.mem.readInt(pp))
+                assertEquals(14, rc)                                   // SQLITE_CANTOPEN (os_unix 와 같음)
+            } finally { rt.free(z); rt.free(pp) }
+        }
+        assertFalse(Files.exists(dir.resolve("missing.db")))
+    }
+
+    @Test
     fun `다른 프로세스가 WAL 쓰기 락을 쥐면 쓰기 BUSY`() {
         val dir: Path = Files.createTempDirectory("nl-wlock")
         SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
@@ -150,6 +201,22 @@ class NativeLockingIoTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun `커넥션별 모드에서 shm arena 를 미리 8MiB 잡지 않는다`() {
+        fun maxPages(native: Boolean): Int {
+            val dir: Path = Files.createTempDirectory("nl-lazy")
+            return SqliteDataSource(dir, "a.db", opts(native, MemoryMode.PER_CONNECTION)).use { ds ->
+                ds.getConnection().use { c ->
+                    c.execute("CREATE TABLE t(x)"); c.execute("INSERT INTO t VALUES (1)")
+                    ds.runtimes().maxOf { it.mem.pages() }
+                }
+            }
+        }
+        val base = maxPages(false)
+        val native = maxPages(true)
+        assertTrue(native <= base + 4, "native ${native}p vs 기본 ${base}p (64KiB 페이지)")   // region 한 쌍 정도만
     }
 
     @Test

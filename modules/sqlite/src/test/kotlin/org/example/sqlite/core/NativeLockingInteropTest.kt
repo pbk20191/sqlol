@@ -125,6 +125,27 @@ class NativeLockingInteropTest {
     }
 
     @Test
+    fun `sqlite3 가 쓰기 중이어도 읽기는 막히지 않는다 (-shm 이 32KiB region 하나뿐)`() {
+        assumeTrue(sqlite3 != null, "sqlite3 없음")
+        val dir = Files.createTempDirectory("nl-oddshm")
+        val db = dir.resolve("a.db")
+        createTable(dir)
+        val cli = ProcessBuilder(sqlite3.toString(), db.toString()).redirectErrorStream(true).start().also { procs += it }
+        val w = cli.outputStream.bufferedWriter()
+        w.write(".timeout 5000\nBEGIN IMMEDIATE;\nINSERT INTO t(who, v) VALUES ('cli', randomblob(300));\nSELECT 'held';\n"); w.flush()
+        assertEquals("held", cli.inputStream.bufferedReader().readLine())
+        assertEquals(32768L, Files.size(dir.resolve("a.db-shm")))      // 네이티브는 region(32KiB) 단위
+        val t0 = System.nanoTime()
+        SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+            ds.getConnection().use { assertEquals(0L, it.queryLong("SELECT count(*) FROM t")) }
+        }
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        assertTrue(ms < 3000, "읽기가 ${ms}ms 막혔다")
+        w.write("COMMIT;\n.quit\n"); w.flush()
+        assertTrue(cli.waitFor(30, TimeUnit.SECONDS))
+    }
+
+    @Test
     fun `두 JVM 동시 쓰기`() {
         val dir = Files.createTempDirectory("nl-2jvm")
         createTable(dir)

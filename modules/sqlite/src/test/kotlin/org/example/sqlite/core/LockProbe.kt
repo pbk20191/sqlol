@@ -6,7 +6,7 @@ import java.nio.file.StandardOpenOption
 
 /**
  * §32 프로세스 간 락 테스트용 자식 JVM — `LockProbeKt <db> <shm>`. stdin 한 줄 = 명령, stdout 한 줄 = 결과 (`ok`/`busy`/`rc N`).
- * 명령: shared|reserved|pending|exclusive|unlock N|rawx START LEN|shm S x|shm S s|shmun S|dms|close
+ * 명령: shared|reserved|pending|exclusive|unlock N|rawx START LEN|holdx START LEN MS|shm S x|shm S s|shmun S|dms|close
  * `rawx` 는 자기 채널을 따로 열었다 닫는다 — POSIX close 가 이 프로세스의 락을 전부 풀므로 HostFiles 락을 쥐지 않은 자식에서만.
  */
 fun main(args: Array<String>) {

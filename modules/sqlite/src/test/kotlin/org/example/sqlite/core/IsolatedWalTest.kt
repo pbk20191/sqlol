@@ -149,4 +149,13 @@ class IsolatedWalTest {
         }
         SqliteDataSource(dir, "b.db").use { ds -> ds.getConnection().use { assertEquals(1L, it.queryLong("SELECT count(*) FROM t")) } }
     }
+
+    @Test
+    fun `생성 실패해도 소유 락이 남지 않는다`() {
+        val dir = Files.createTempDirectory("isowal-fail")
+        val tmp = Files.createFile(dir.resolve(".tmp"))                 // 디렉터리여야 할 자리에 파일 → createDirectories 실패
+        assertTrue(runCatching { IsolatedWalGroup(dir, "a.db") }.isFailure)
+        Files.delete(tmp)
+        IsolatedWalGroup(dir, "a.db").use { g -> g.connect().use { assertEquals("wal", it.queryText("PRAGMA journal_mode")) } }
+    }
 }

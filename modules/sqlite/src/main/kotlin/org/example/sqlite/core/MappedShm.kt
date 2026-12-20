@@ -1,6 +1,5 @@
 package org.example.sqlite.core
 
-import java.lang.foreign.Arena
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.locks.ReentrantLock
@@ -10,7 +9,7 @@ import kotlin.concurrent.withLock
  * §32 mapped `-shm` — 한 런타임(linear memory)의 wal-index 를 네이티브 SQLite 와 같은 `<db>-shm` 파일로.
  *
  * region 쌍(`iRegion/2`)마다 arena 의 64KiB 정렬 페이지 하나를 배정하고, 그 페이지를 파일의 `[pair*64KiB, +64KiB)` 를 매핑한
- * 페이지([BufferPage]/[SegmentPage])로 교체한다. guest 에게 주소를 주기 **전** 에 교체하므로 경합이 없다.
+ * [BufferPage] 로 교체한다 (메모리 백엔드와 무관). guest 에게 주소를 주기 **전** 에 교체하므로 경합이 없다.
  * `-shm` 은 64KiB 단위로 키운다 (파일이 비었거나 없고 `bExtend == 0` 이면 0 — os_unix.c 와 같음).
  *
  * 사용자 = 이 런타임에서 그 파일을 매핑한 커넥션들. 처음 사용자가 [HostFiles.dmsAttach] (첫 프로세스면 절단), 마지막 사용자가
@@ -19,12 +18,11 @@ import kotlin.concurrent.withLock
  */
 internal class MappedShm(
     private val mem: PagedMemory,
-    /** arena 첫 페이지 번호 (64KiB 단위) 와 페이지 수. */
-    private val firstPage: Int,
-    pageCount: Int,
+    /** 이 런타임이 region 쌍에 쓸 수 있는 64KiB 페이지 상한 (넘으면 SHMMAP). */
+    private val maxPages: Int,
     private val resolve: (String) -> Path?,
 ) {
-    private class Pair(val page: Int, val arena: Arena?)
+    private class Pair(val page: Int)
     private class State(val path: Path, val h: HostFiles.Handle) {
         val users = HashSet<Long>()
         val pairs = HashMap<Int, Pair>()
@@ -32,11 +30,15 @@ internal class MappedShm(
 
     private val lock = ReentrantLock()
     private val states = HashMap<String, State>()
-    private val free = ArrayDeque<Int>().apply { for (i in 0 until pageCount) addLast(firstPage + i) }
-    private val direct = mem.allocator() === BufferPage.direct()
+    /** 풀린 페이지 (재사용). 페이지는 malloc 으로 받은 뒤 런타임이 끝날 때까지 돌려주지 않는다. */
+    private val free = ArrayDeque<Int>()
+    private var allocated = 0
 
-    /** 포인터, 0 (없음), 또는 -rc. 예외를 던지지 않는다 (호스트 함수). */
-    fun map(conn: Long, name: String, iRegion: Int, szRegion: Int, bExtend: Int): Int = lock.withLock {
+    /**
+     * 포인터, 0 (없음), 또는 -rc. 예외를 던지지 않는다 (호스트 함수).
+     * @param malloc 새 페이지가 필요할 때만 — 호출한 인스턴스의 guest malloc (바이트 → 포인터, 실패 0). 2페이지를 받아 64KiB 정렬된 1페이지를 쓴다.
+     */
+    fun map(conn: Long, name: String, iRegion: Int, szRegion: Int, bExtend: Int, malloc: (Int) -> Int): Int = lock.withLock {
         try {
             if (szRegion != REGION) return@withLock -SQLITE_IOERR_SHMMAP
             val st = states[name] ?: run {
@@ -54,22 +56,25 @@ internal class MappedShm(
                 val size = HostFiles.size(st.h)
                 if (size < need) {
                     if (size == 0L && bExtend == 0) return@withLock 0
-                    // 늘리기는 WAL 쓰기 락을 쥔 쪽만 (아니면 BUSY → 호출측 재시도) — HostFiles.extendShm
-                    val rc = HostFiles.extendShm(st.h, need, haveWriter = bExtend != 0)
+                    // 끝에 덧붙이기만 하므로 읽기 쪽도 늘린다 (네이티브의 32KiB region 하나만 있을 때) — HostFiles.extendShm
+                    val rc = HostFiles.extendShm(st.h, need)
                     if (rc != 0) return@withLock -rc
                 }
-                val page = free.removeFirstOrNull() ?: return@withLock -SQLITE_IOERR_SHMMAP
+                val page = free.removeFirstOrNull() ?: run {
+                    // 지연 할당: 커넥션별 모드에서 런타임마다 8MiB 를 미리 잡지 않게 (보통 한 쌍 = 프레임 ~8천 개면 충분)
+                    if (allocated >= maxPages) return@withLock -SQLITE_IOERR_SHMMAP
+                    val raw = malloc(2 * Page.SIZE)
+                    if (raw == 0) return@withLock -SQLITE_IOERR_SHMMAP
+                    allocated++
+                    (raw + Page.SIZE - 1) / Page.SIZE
+                }
                 val off = pairNo.toLong() * Page.SIZE
-                val p = try {
-                    if (direct) Pair(page, null).also { mem.replacePage(page, BufferPage(HostFiles.mapBuffer(st.h, off, Page.SIZE.toLong()))) }
-                    else {
-                        val a = Arena.ofShared()
-                        try {
-                            mem.replacePage(page, SegmentPage(HostFiles.mapSegment(st.h, off, Page.SIZE.toLong(), a)))
-                        } catch (t: Throwable) { a.close(); throw t }
-                        Pair(page, a)
-                    }
+                // 메모리 백엔드와 무관하게 항상 BufferPage(MappedByteBuffer): HEAP(SegmentPage) 메모리에 매핑 세그먼트를 섞으면
+                // 세그먼트 접근 인라인 코드의 프로필이 갈라져 C2 가 재컴파일 한도를 소진 → grow 2.2배 (BUILD §32 성능)
+                try {
+                    mem.replacePage(page, BufferPage(HostFiles.mapBuffer(st.h, off, Page.SIZE.toLong())))
                 } catch (t: Throwable) { free.addFirst(page); throw t }
+                val p = Pair(page)
                 st.pairs[pairNo] = p
                 p
             }
@@ -93,8 +98,7 @@ internal class MappedShm(
     private fun tearDown(name: String, st: State) {
         states.remove(name)
         for (p in st.pairs.values) {
-            runCatching { mem.replacePage(p.page, mem.allocator().allocate()) }
-            runCatching { p.arena?.close() }   // ByteBuffer 매핑은 GC 가 푼다
+            runCatching { mem.replacePage(p.page, mem.allocator().allocate()) }   // 매핑은 GC 가 푼다
             free.addLast(p.page)
         }
         st.pairs.clear()

@@ -1679,7 +1679,7 @@ CREATE) / eponymous 전용 `xCreate=0` / `create()` 를 덮은 모듈용 `xCreat
 | 호스트 파일 I/O | `os_jvm.c` (`vfs.f_open/read/write/sync/size/truncate/close`, export `jvm_set_native_locking`) | 메인 DB·WAL 만 WASI 대신 JVM 채널로. 짧은 읽기 = 0 채움 + `SHORT_READ`, sector 4096, `POWERSAFE_OVERWRITE` |
 | 채널 표 + 바이트 락 | `HostFiles` (프로세스 전역) | 정규 경로당 `FileChannel` 하나 + 참조 수. 락이 남아 있으면 마지막 락을 풀 때 닫는다 — POSIX "아무 fd 나 닫으면 그 파일의 락 전부 해제" 함정 방지 |
 | 2단 락 | `JvmVfsLocks.outer` → `ProcessLocks` → `HostFiles` | 안쪽 = JVM 안 커넥션 간(그대로), 바깥 = **프로세스 수준 상태가 바뀔 때만** fcntl (os_unix.c `unixInodeInfo` 역할) |
-| wal-index | `MappedShm` | region 쌍마다 arena 의 64KiB 정렬 페이지를 `-shm` 파일 매핑 페이지로 `PagedMemory.replacePage` (DIRECT = `BufferPage`(MappedByteBuffer), HEAP = `SegmentPage`(`Arena.ofShared`)) |
+| wal-index | `MappedShm` | region 쌍이 처음 필요할 때 guest `malloc(128KiB)` 안의 64KiB 정렬 페이지를 `-shm` 파일 매핑 페이지로 `PagedMemory.replacePage` — 메모리 백엔드와 무관하게 **항상 `BufferPage`(MappedByteBuffer)** (아래 성능 참고) |
 | 모드 혼용 차단 | `DbOwnerLock.acquire(shared=)` | 사이드카 `<db>.jvmlock`: 기본 모드 = exclusive, opt-in = shared → 서로 거부 (명확한 메시지). 마지막 shared 는 exclusive 로 바꿔 지운다 |
 
 **바이트** (os_unix.c 와 같음): DB `PENDING=0x40000000`, `RESERVED=+1`, `SHARED_FIRST=+2`, `SHARED_SIZE=510`; `-shm` 슬롯 i = `120+i`, `DMS=128`.
@@ -1688,7 +1688,7 @@ CREATE) / eponymous 전용 `xCreate=0` / `create()` 를 덮은 모듈용 `xCreat
   실패하면 shared 를 다시 잡고 BUSY, PENDING 은 쥔 채 (os_unix 와 같음 — 새 reader 를 막아 writer 굶주림 방지). 내리기도 같은 논증.
 - DMS: 프로세스가 그 `-shm` 을 처음 쓸 때 exclusive 가 되면 유일한 사용자 → 0 바이트 절단 → 풀고 shared. 강등이 없어 생기는 틈에 들어온 프로세스도 자르지만
   아직 아무도 wal-index 를 안 쓴 시점이라 결과가 같다.
-- `-shm` 은 64KiB 단위로 키운다 (파일이 비었고 `bExtend==0` 이면 0). arena = 8MiB (모든 모드, 256 region ≈ 100만 프레임), 넘치면 `IOERR_SHMMAP`.
+- `-shm` 은 64KiB 단위로 키운다 (파일이 비었고 `bExtend==0` 이면 0) — **O_APPEND 로 끝에 0 을 덧붙이기만** (아래 두 번째 리뷰). 페이지 상한 = 128쌍(8MiB, 256 region ≈ 100만 프레임), 넘치면 `IOERR_SHMMAP`.
 - `shm_map` import 에 conn 인자 추가 (음수 = -rc): 런타임의 마지막 사용자 연결이 `xShmUnmap` 할 때 매핑을 거둔다. 연결 없이 매핑을 들고 있으면
   네이티브가 지운 `-shm`(옛 inode)을 계속 보게 된다 — 반드시 거둔다. `deleteFlag` 면 os_unix 처럼 unlink.
 - 커넥션별 모드: 런타임마다 같은 파일 구간을 자기 arena 에 매핑 (OS 페이지 캐시로 공유) — `ShmReplica`/`ShmHub` 안 씀. JVM 페이지 캐시 꺼짐.
@@ -1707,29 +1707,67 @@ SHARED 복구, shm 슬롯, DMS 절단, close 함정), `NativeLockingOptionsTest`
 RESERVED 반영, `-shm` 디스크·헤더 3007000·마지막 연결 때 삭제, 커넥션별 모드, arena 소진 = I/O 오류 후 무결), `NativeLockingInteropTest` 9 (모드 혼용 거부 3종 +
 기본 모드끼리 거부, 롤백 저널 → WAL, `/usr/bin/sqlite3` 와 번갈아 300+300 커밋 + `wal_checkpoint(TRUNCATE)`, 두 JVM 동시 쓰기, kill -9 후 sqlol 먼저/sqlite3 먼저).
 - 전체 (최종 리뷰 반영 후, HostFilesTest 11): 기본 3모드 sqlite 각 182 / jdbc 473, 실패 0. `-Dsqlol.nativeLocking=true` (SHARED, PER_CONNECTION): sqlite 182 / jdbc 473, 실패 0.
+- 두 번째 리뷰 반영 후 (새 테스트 +8 → 39: HostFilesTest 13, NativeLockingIoTest 12, NativeLockingInteropTest 10, IsolatedWalTest +1): 기본 3모드·opt-in 2모드
+  모두 sqlite 190 / jdbc 473, 실패 0.
   opt-in 에서 건너뛰는 것: `VirtualTableModesTest.PER_CONNECTION_NO_THREADS` (설계상 거부), `JvmPageCacheTest` 일관성(캐시 꺼짐 — 적중 검사 무의미).
 
-**성능 기록** (`MemoryBackendBenchTest`, SHARED, 각 1회, 게이트 없음 — 기본 모드는 무변화 확인, opt-in 은 기록만)
+**성능 기록** (`MemoryBackendBenchTest`, SHARED, 같은 날 같은 기계, 각 1회 — 두 번째 리뷰 반영 후)
 | 셀 | 기본 ms | opt-in ms | 비율 |
 |---|---|---|---|
-| DIRECT C=8 | 5995 | 6103 | 1.02 |
-| HEAP C=8 | 6075 | 6285 | 1.03 |
-| DIRECT C=24 | 22769 | 24076 | 1.06 |
-| HEAP C=24 | 23618 | 23923 | 1.01 |
-| DIRECT C=64 | 60740 | 62203 | 1.02 |
-| HEAP C=64 | 61634 | 63539 | 1.03 |
-| DIRECT grow | 8509 / 8210 | 20746 / 18262 | ≈2.3 |
-| HEAP grow | 8632 / 8689 | 19188 / 18872 | ≈2.2 |
-- 기본 모드: §31 기준선(6554/6771/23549/23927/61917/65585)과 같은 범위 — 무변화.
-- opt-in: 쿼리 부하는 +1~6%, GC 가 늘었다(DIRECT C=64 1092 → 2592ms): 호스트 I/O 가 호출마다 힙 `byte[]` 로 복사(시제품). 쓰기 위주 `grow` 는 2.2~2.3배 —
-  같은 힙 복사 + JVM 페이지 캐시 꺼짐. 다음 후보: `f_read/f_write` 를 페이지의 ByteBuffer/세그먼트 조각으로 바로 (복사 제거).
+| DIRECT C=8 | 6545 | 6451 | 0.99 |
+| HEAP C=8 | 6428 | 6634 | 1.03 |
+| DIRECT C=24 | 24700 | 24292 | 0.98 |
+| HEAP C=24 | 24509 | 24498 | 1.00 |
+| DIRECT C=64 | 61994 | 64132 | 1.03 |
+| HEAP C=64 | 64785 | 67859 | 1.05 |
+| DIRECT grow | 8448 / 8443 | 8597 / 8409 | ≈1.0 |
+| HEAP grow | 8840 / 9123 | 8916 / 8921 | ≈1.0 |
+- **고친 회귀 (grow 2.2배)**: 처음엔 "호스트 I/O 힙 복사 + 페이지 캐시 꺼짐" 으로 추정했지만 틀렸다 — `grow` 는 I/O 가 거의 없는 인메모리 정렬이다.
+  JFR: wasm 정렬 비교 함수(`func_957`, 레코드 비교)에서 C2 `unstable_if` deopt 가 **`action=none` 으로 수백만 번** (재컴파일 한도 소진 → 그 분기마다 인터프리터).
+  단독 실행은 정상이고 같은 JVM 에서 HEAP 셀(C=8/24/64)을 먼저 돌린 뒤에만 느렸다. 원인 = HEAP 메모리(`SegmentPage` = 힙 `long[]` 세그먼트)에
+  **매핑(native) 세그먼트 페이지를 섞은 것** — 인라인된 세그먼트 접근 코드의 프로필이 갈라져 deopt/재컴파일이 반복된다. `Arena.ofShared` → `ofAuto`
+  (close handshake 제거) 로는 그대로(19.5s)였고, 매핑 페이지를 항상 `BufferPage`(MappedByteBuffer) 로 바꾸자 9.0s. 교훈: **한 `PagedMemory` 안의
+  같은 Page 클래스에 다른 백킹 구현을 섞지 말 것** (Page 클래스 자체가 둘인 건 괜찮다 — 이미 JVM 전체에서 DIRECT/HEAP 두 종류).
+- 쿼리 부하는 기본과 같은 범위(-2~+5%, 1회 측정 잡음 수준).
 
 **최종 리뷰 반영** (각각 실패 테스트 먼저)
 - **인터럽트**: `FileChannel` 의 read/write/size/truncate/force/map 은 호출 스레드가 인터럽트돼 있으면 채널을 닫는다 → 그 fd 의 락이 프로세스 전체에서 풀림
   (guest 는 호출자 스레드에서 돌아 `Future.cancel(true)` 가 닿는다). → I/O 는 같은 fd 의 `RandomAccessFile`(seek+read, 파일마다 직렬 — 인터럽트 무관),
   매핑은 전용 데몬 스레드 `sqlol-shm-map`, `tryLock`/`release` 는 원래 무관. sync 는 항상 fsync (fdatasync 구분 없음).
-- **`-shm` 확장은 WAL 쓰기 락(슬롯 0)을 쥔 쪽만** (`HostFiles.extendShm`): 쓰기 락 없이 "크기 확인 → 0 바이트 쓰기" 를 하면 그 사이 네이티브 writer 가 늘리고 써 넣은
-  해시 슬롯을 덮는다 (설계 문서 §5 의 "bExtend 와 상관없이" 를 바꿈). 슬롯 0 을 남이 쥐었으면 BUSY → 재시도.
+- ~~`-shm` 확장은 WAL 쓰기 락(슬롯 0)을 쥔 쪽만~~ → 두 번째 리뷰에서 O_APPEND 로 바꿈 (아래).
 - 사이드카: shared 는 마지막 shared 의 삭제용 exclusive 틈을 50×10ms 기다린다. 같은 JVM 두 번째 acquire 는 **채널을 열기 전에** 거부 (열었다 닫으면 첫 소유자 락이 풀림 — 기존 버그).
-- 미룬 것: 한 파일을 두 guest 이름으로 ATTACH, `f_open` 플래그 무시(읽기 전용 파일), 비정상 close 시 락 누수, 사용자 정의 메모리 캐스트,
-  커넥션별 opt-in 의 연결당 arena 8MiB+64KiB, 기본 모드 다중 프로세스 거부(동작 변경 — 릴리스 노트).
+
+**두 번째 리뷰 + 미룬 것 정리** (각각 실패 테스트 먼저)
+- **읽기 쪽 `-shm` 확장 (BUSY/PROTOCOL)**: 네이티브는 32KiB region 단위로 키우고 우리는 64KiB 쌍으로 매핑한다 → `sqlite3` 가 쓰기 트랜잭션을 쥔 채 `-shm` 이
+  32KiB 면 JVM reader 가 쌍 0 을 못 늘려 `WAL_RETRY` ~10초 뒤 `SQLITE_PROTOCOL` (쌍 > 0 이면 읽기 도중 BUSY). → `extendShm` 은 별도 **O_APPEND fd** 로
+  끝에 0 을 덧붙이기만 — 커널이 그 순간의 EOF 에 쓰므로 남이 써 넣은 바이트를 절대 덮지 않아 락이 필요 없다 (조금 더 커질 수는 있다, 무해).
+  덧붙이기 fd 는 POSIX close 함정 때문에 raf 와 함께 락이 없을 때만 닫는다. (`NativeLockingInteropTest` "sqlite3 가 쓰기 중이어도 읽기는 막히지 않는다")
+- **사이드카 별칭**: 같은 JVM 두 번째 acquire 검사가 경로 문자열 키라 심볼릭 링크 디렉터리·대소문자 무시 APFS·하드 링크로 우회 → 두 번째 fd 를 열었다
+  닫아 첫 소유자 락이 풀렸다. → 레지스트리 키 = 경로 + **fileKey**(열기 전 stat), acquire 전체를 JVM 전역 락으로 직렬화, 겹침 예외 채널은 닫지 않는다.
+- **사이드카 인터럽트**: shared 대기의 `Thread.sleep` 이 `InterruptedException` 을 던져 채널(fd)이 새고, 나중에 GC 가 닫으면 남의 락이 풀린다. → 모든
+  실패 출구에서 채널을 닫고, acquire 동안 인터럽트 플래그를 내렸다가 끝에 되살린다 (채널 I/O 가 인터럽트로 닫히지도 않게). `close()` 멱등.
+- **EXCLUSIVE 실패로 남은 PENDING**: 바깥 단이 PENDING 을 쥔 채 BUSY 를 돌려줘도 안쪽 레벨은 RESERVED 에 머물러 같은 JVM 의 새 SHARED 가 통과했다 →
+  안쪽에도 PENDING 으로 기록 (os_unix 와 같음, 풀기는 unlock 이).
+- **비정상 close 의 락 누수**: 커넥션을 닫지 않고 런타임이 닫히면 그 커넥션의 안쪽/바깥 락(예: WAL 쓰기 락)이 JVM 수명 내내 남았다 →
+  `JvmVfsLocks.releaseOwner(connTag)`.
+- **`f_open` CREATE 플래그**: CREATE 없이 연 없는 파일을 만들었다 → `SQLITE_CANTOPEN`. `HostFiles.guarded` 는 RuntimeException 도 rc 로 (wasm 관통 금지).
+- **커넥션별 opt-in 의 arena**: 런타임마다 8MiB+64KiB 를 미리 malloc (커넥션 64개면 0.5GiB) → 쌍이 처음 필요할 때 호출한 인스턴스의 `malloc` 으로 지연 할당
+  (한 쌍 = 128KiB). `nativeLocking` 은 `PagedMemory` 가 아니면 명확한 메시지로 거부.
+- `IsolatedWalGroup` 생성 실패(예: `.tmp` 가 파일) 시 소유 락이 남아 같은 JVM 에서 그 DB 를 다시 못 열던 것.
+- 테스트: shared 대기 테스트의 홀드를 300 → 100ms (부하 시 예산 ~500ms 에 근접).
+
+**판단으로 남긴 것** (고치지 않음 — 이유와 비용)
+- **한 파일을 두 guest 이름으로** (심볼릭 링크 등): 락 키만의 문제가 아니라 `-wal` 이 `link.db-wal`/`a.db-wal` 둘로 갈린다. 네이티브는 `xFullPathname` 에서
+  링크를 푼다 — 같게 하려면 os_jvm.c 의 full pathname 이 호스트 realpath 를 물어야 한다 (wasm ABI 변경·재빌드). 기본 모드에도 있던 한계. 비용: 링크로 같은 DB 를
+  두 이름으로 열면 WAL 분리 → 손상 가능. 운영상 금지.
+- **쓰기 불가 파일의 읽기 전용 대체 열기**: 지금은 `CANTOPEN` (안전하게 실패). 지원하려면 `f_open` 이 읽기 전용 여부를 돌려줘 C 가 `pOutFlags` 에 `READONLY`
+  를 세워야 한다 (ABI 변경) + 읽기 전용 Entry 의 exclusive 락 처리.
+- **파일당 I/O 직렬화** (`Entry.io`, seek+read): 위 벤치에서 회귀로 보이지 않음. 읽기 동시성이 큰 파일 DB 에서 한계가 되면 fd 여러 개 줄무늬
+  (fd 는 Entry 와 같이 락이 없을 때만 닫음) 가 순수 Java 해법. sync 는 항상 fsync (Linux 에선 fdatasync 보다 비쌀 수 있음).
+- `dbUnlockTo` 의 재-SHARED `tryLock` 이 던지는 경우 상태 일부가 남음 / `rel()` 이 열린 채널의 진짜 release 실패를 삼킴: 채널은 인터럽트로 닫히지 않게 됐고
+  (위) 닫히는 건 락이 없을 때뿐이라 도달 경로가 없다.
+- 사이드카 shared 대기(최대 ~500ms)가 JVM 전역 acquire 락 아래 — 별칭 경합을 닫는 대가. 다른 프로세스의 마지막 shared 삭제 틈에서만 생긴다.
+
+**릴리스 노트 (동작 변경)**: 기본 모드에서 같은 DB 를 다른 프로세스(다른 JVM 의 sqlol)가 이미 열고 있으면 이제 **실제로** 열기가 거부된다
+(`IllegalStateException: … 다른 프로세스가 사용 중`). 이전에는 `DbOwnerLock` 버그로 거부가 동작하지 않아 두 프로세스가 같이 열 수 있었다 (그리고 서로의 WAL
+락을 못 봐 손상 위험). 여러 프로세스가 함께 써야 하면 모든 프로세스에서 `nativeLocking = true`.

@@ -9,6 +9,7 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.ThreadLocalRandom
+import kotlin.concurrent.withLock
 
 /**
  * **호스트(OS) 레벨 단독 소유 가드** — "런타임 하나가 DB 파일을 독점한다"는 운영 전제를
@@ -38,7 +39,12 @@ internal class DbOwnerLock private constructor(
     private val verifier: FileChannel?,
 ) : AutoCloseable {
 
+    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** acquire 때 등록한 정체성 키 (경로 + fileKey) — close 가 정확히 이것만 지운다. */
+    internal var keys: List<Any> = emptyList()
+
     override fun close() {
+        if (!closed.compareAndSet(false, true)) return
         if (shared) {
             // 마지막 opt-in 프로세스면 지운다: shared 를 놓고 exclusive 가 되면 아무도 없다 → 지우고 놓는다.
             // 그 틈에 같은 inode 를 연 프로세스는 acquire 의 stat 재검증(경로가 사라짐/바뀜)으로 재시도한다.
@@ -52,19 +58,25 @@ internal class DbOwnerLock private constructor(
         }
         runCatching { channel.close() }
         runCatching { verifier?.close() }
-        held.remove(key(path))
+        registry.withLock { held.removeAll(keys.toSet()) }
     }
 
     companion object {
         /**
-         * 이 JVM 이 쥔 사이드카 — 같은 JVM 의 두 번째 acquire 는 **채널을 열기 전에** 거부한다. 열었다 닫으면(겹침 예외 후 close)
-         * POSIX 는 첫 소유자의 락까지 푼다.
+         * 이 JVM 이 쥔 사이드카의 정체성 — 경로(정규화)와 **fileKey(dev, ino)** 둘 다. 같은 JVM 의 두 번째 acquire 는 **채널을 열기 전에**
+         * 거부한다: 열었다 닫으면(겹침 예외 후 close) POSIX 는 첫 소유자의 락까지 푼다. 경로만으론 별칭(심볼릭 링크, 대소문자 무시 APFS,
+         * 하드 링크)을 못 잡으므로 fileKey 로도 본다. acquire 전체를 [registry] 로 직렬화해 "둘 다 아직 없음 → 둘 다 연다" 틈도 닫는다.
          */
-        private val held = java.util.concurrent.ConcurrentHashMap.newKeySet<Path>()
+        private val held = HashSet<Any>()
+        private val registry = java.util.concurrent.locks.ReentrantLock()
+        /** 겹침 예외를 낸 채널 — 닫으면 남의 락이 풀리므로 닫지 않고 둔다 (레지스트리가 막으므로 실제로는 오지 않는다). */
+        private val parked = ArrayList<FileChannel>()
         private fun key(p: Path): Path = p.toAbsolutePath().normalize()
 
         private fun fileKey(p: Path): Any? =
             runCatching { Files.readAttributes(p, BasicFileAttributes::class.java).fileKey() }.getOrNull()
+
+        private fun inUse(fileName: String) = IllegalStateException("DB '$fileName' 은 같은 JVM 의 다른 런타임이 사용 중입니다")
 
         /**
          * @param shared §32 nativeLocking 모드 — shared 락. 기본 모드(exclusive)와 서로 거부한다.
@@ -72,62 +84,77 @@ internal class DbOwnerLock private constructor(
          * 정체성 재검증(잠근 inode 가 아직 경로의 inode 인가): **같은 파일을 다른 fd 로 열었다 닫으면 POSIX 는 이 프로세스의
          * 락을 전부 푼다** — 그래서 경로 stat 의 fileKey(dev, ino)를 열기 전·후·잠근 뒤 세 번 비교한다 (fd 를 새로 열지 않음).
          * fileKey 가 없는 파일시스템이면 토큰 왕복으로 하되 두 번째 fd 는 락을 놓을 때까지 닫지 않는다.
+         *
+         * 인터럽트: 기다림(shared 의 삭제 틈) 중에도 던지지 않고 끝까지 시도한 뒤 플래그를 되살린다.
          */
-        fun acquire(hostDir: Path, fileName: String, shared: Boolean = false): DbOwnerLock {
+        fun acquire(hostDir: Path, fileName: String, shared: Boolean = false): DbOwnerLock = registry.withLock {
             val path = hostDir.resolve("$fileName.jvmlock")
-            if (!held.add(key(path))) throw IllegalStateException("DB '$fileName' 은 같은 JVM 의 다른 런타임이 사용 중입니다")
-            try {
-                return acquire0(path, fileName, shared)
-            } catch (t: Throwable) {
-                held.remove(key(path))
-                throw t
-            }
+            val pk = key(path)
+            if (pk in held) throw inUse(fileName)
+            fileKey(path)?.let { if (it in held) throw inUse(fileName) }
+            val l = acquire0(path, fileName, shared)
+            l.keys = listOfNotNull(pk, fileKey(path))
+            held.addAll(l.keys)
+            l
         }
 
         private fun acquire0(path: Path, fileName: String, shared: Boolean): DbOwnerLock {
+            // 인터럽트 플래그를 내려 두고(채널 I/O 가 인터럽트로 닫히지 않게, sleep 이 던지지 않게) 끝에 되살린다
+            var interrupted = Thread.interrupted()
+            try { return acquire1(path, fileName, shared) { interrupted = true } }
+            finally { if (interrupted) Thread.currentThread().interrupt() }
+        }
+
+        private inline fun acquire1(path: Path, fileName: String, shared: Boolean, onInterrupt: () -> Unit): DbOwnerLock {
             repeat(16) {
                 val k0 = fileKey(path)
                 val ch = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)
-                val k1 = fileKey(path)
-                val fl = try {
-                    var l = ch.tryLock(0, Long.MAX_VALUE, shared)
-                    // shared: 마지막 opt-in 프로세스가 지우려고 잠깐 exclusive 를 잡는 틈일 수 있다 — 잠시 기다린다
-                    var tries = 0
-                    while (l == null && shared && tries++ < 50) { Thread.sleep(10); l = ch.tryLock(0, Long.MAX_VALUE, true) }
-                    l
-                } catch (e: OverlappingFileLockException) {
-                    ch.close()
-                    throw IllegalStateException("DB '$fileName' 은 같은 JVM 의 다른 런타임이 사용 중입니다", e)
-                }
-                if (fl == null) {
-                    val msg = if (shared) {
-                        "DB '$fileName' 는 다른 프로세스가 기본(단독 소유) 모드로 쓰는 중입니다 (nativeLocking 과 섞어 쓸 수 없음)"
-                    } else {
-                        val byNative = runCatching { ch.tryLock(0, Long.MAX_VALUE, true)?.also { it.release() } != null }.getOrDefault(false)
-                        if (byNative) "DB '$fileName' 은 다른 프로세스가 사용 중입니다 (네이티브 락(nativeLocking) 모드 프로세스가 사용 중)"
-                        else "DB '$fileName' 은 다른 프로세스가 사용 중입니다"
+                var keep = false        // 성공(반환) 또는 겹침(닫으면 안 됨) 이면 true — 그 밖의 모든 출구에서 ch 를 닫는다
+                try {
+                    val k1 = fileKey(path)
+                    val fl = try {
+                        var l = ch.tryLock(0, Long.MAX_VALUE, shared)
+                        // shared: 마지막 opt-in 프로세스가 지우려고 잠깐 exclusive 를 잡는 틈일 수 있다 — 잠시 기다린다
+                        var tries = 0
+                        while (l == null && shared && tries++ < 50) {
+                            try { Thread.sleep(10) } catch (_: InterruptedException) { onInterrupt() }
+                            l = ch.tryLock(0, Long.MAX_VALUE, true)
+                        }
+                        l
+                    } catch (e: OverlappingFileLockException) {
+                        keep = true; synchronized(parked) { parked += ch }
+                        throw IllegalStateException("DB '$fileName' 은 같은 JVM 의 다른 런타임이 사용 중입니다", e)
                     }
-                    ch.close()
-                    throw IllegalStateException(msg)
+                    if (fl == null) {
+                        val msg = if (shared) {
+                            "DB '$fileName' 는 다른 프로세스가 기본(단독 소유) 모드로 쓰는 중입니다 (nativeLocking 과 섞어 쓸 수 없음)"
+                        } else {
+                            val byNative = runCatching { ch.tryLock(0, Long.MAX_VALUE, true)?.also { it.release() } != null }.getOrDefault(false)
+                            if (byNative) "DB '$fileName' 은 다른 프로세스가 사용 중입니다 (네이티브 락(nativeLocking) 모드 프로세스가 사용 중)"
+                            else "DB '$fileName' 은 다른 프로세스가 사용 중입니다"
+                        }
+                        throw IllegalStateException(msg)
+                    }
+                    if (k1 != null) {
+                        if (k0 != null && k0 == k1 && fileKey(path) == k1) { keep = true; return DbOwnerLock(path, ch, fl, shared, null) }
+                        // k0 == null: 방금 만들었다 — 한 번 더 (k0 확보). 아니면 고아 inode (직전 소유자가 close 에서 삭제) — 재시도
+                    } else if (!shared) {
+                        // fileKey 없음: 토큰 왕복 (verifier 는 닫지 않는다 — 닫으면 POSIX 에선 락이 풀린다)
+                        val token = ThreadLocalRandom.current().nextLong()
+                        ch.write(ByteBuffer.allocate(8).putLong(0, token), 0)
+                        ch.force(false)
+                        val v = runCatching { FileChannel.open(path, StandardOpenOption.READ) }.getOrNull()
+                        val seen = v?.let { c2 -> runCatching { ByteBuffer.allocate(8).also { c2.read(it, 0) }.getLong(0) }.getOrNull() }
+                        if (seen == token) { keep = true; return DbOwnerLock(path, ch, fl, shared, v) }
+                        runCatching { v?.close() }
+                    } else {
+                        keep = true
+                        return DbOwnerLock(path, ch, fl, shared, null)   // fileKey 없는 FS 의 shared: 재검증 생략 (nativeLocking 은 POSIX 전용)
+                    }
+                    runCatching { fl.release() }
+                } finally {
+                    if (!keep) runCatching { ch.close() }
                 }
-                if (k1 != null) {
-                    if (k0 == null) { runCatching { fl.release() }; ch.close(); return@repeat }   // 방금 만들었다 — 한 번 더 (k0 확보)
-                    if (k0 == k1 && fileKey(path) == k1) return DbOwnerLock(path, ch, fl, shared, null)
-                } else if (!shared) {
-                    // fileKey 없음: 토큰 왕복 (verifier 는 닫지 않는다 — 닫으면 POSIX 에선 락이 풀린다)
-                    val token = ThreadLocalRandom.current().nextLong()
-                    ch.write(ByteBuffer.allocate(8).putLong(0, token), 0)
-                    ch.force(false)
-                    val v = runCatching { FileChannel.open(path, StandardOpenOption.READ) }.getOrNull()
-                    val seen = v?.let { c2 -> runCatching { ByteBuffer.allocate(8).also { c2.read(it, 0) }.getLong(0) }.getOrNull() }
-                    if (seen == token) return DbOwnerLock(path, ch, fl, shared, v)
-                    runCatching { v?.close() }
-                } else {
-                    return DbOwnerLock(path, ch, fl, shared, null)   // fileKey 없는 FS 의 shared: 재검증 생략 (nativeLocking 은 POSIX 전용)
-                }
-                // 고아 inode (직전 소유자가 close 에서 삭제) — 정리하고 재시도
-                runCatching { fl.release() }
-                runCatching { ch.close() }
             }
             throw IllegalStateException("DB '$fileName' 소유 락 획득 실패 (삭제/재생성 경합 지속)")
         }

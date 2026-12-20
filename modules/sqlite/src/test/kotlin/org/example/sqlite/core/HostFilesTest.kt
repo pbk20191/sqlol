@@ -128,19 +128,20 @@ class HostFilesTest {
     }
 
     @Test
-    fun `-shm 확장은 WRITER 슬롯을 쥔 쪽만 (읽기 쪽 0 바이트 쓰기가 남의 해시 슬롯을 덮지 않게)`() {
-        Files.write(shm, ByteArray(32768))
+    fun `-shm 확장은 끝에 덧붙이기만 - 남이 쓰기 중이어도 읽기 쪽이 늘리고 기존 바이트는 그대로`() {
+        // 네이티브는 32KiB region 단위로 키우고 우리는 64KiB 쌍으로 매핑한다 — 홀수 region 에서 읽기 쪽이 늘려야 한다 (리뷰 I1)
+        Files.write(shm, ByteArray(32768) { 7 })
         val c = Probe()
         assertEquals("ok", c.cmd("shm 0 x"))            // 다른 프로세스가 WAL 쓰기 중
         val h = HostFiles.open(shm)
         try {
-            assertEquals(5, HostFiles.extendShm(h, 65536, haveWriter = false))
-            assertEquals(32768L, Files.size(shm))
-            assertEquals("ok", c.cmd("shmun 0"))
-            assertEquals(0, HostFiles.extendShm(h, 65536, haveWriter = false))
+            assertEquals(0, HostFiles.extendShm(h, 65536))
             assertEquals(65536L, Files.size(shm))
-            assertEquals(0, HostFiles.extendShm(h, 131072, haveWriter = true))
-            assertEquals(131072L, Files.size(shm))
+            val bytes = Files.readAllBytes(shm)
+            assertTrue((0 until 32768).all { bytes[it] == 7.toByte() })
+            assertTrue((32768 until 65536).all { bytes[it] == 0.toByte() })
+            assertEquals(0, HostFiles.extendShm(h, 65536))   // 이미 충분 — 그대로
+            assertEquals(65536L, Files.size(shm))
         } finally { HostFiles.close(h) }
     }
 
@@ -175,7 +176,29 @@ class HostFilesTest {
     fun `shared 사이드카는 잠깐의 exclusive (마지막 shared 의 삭제) 를 기다린다`() {
         Files.createFile(dir.resolve("a.db.jvmlock"))
         val c = Probe(dir.resolve("a.db.jvmlock"))
-        assertEquals("ok", c.cmd("holdx 0 ${Long.MAX_VALUE} 300"))
+        assertEquals("ok", c.cmd("holdx 0 ${Long.MAX_VALUE} 100"))
         DbOwnerLock.acquire(dir, "a.db", shared = true).close()
+    }
+
+    @Test
+    fun `별칭 경로(심볼릭 링크 디렉터리)의 두 번째 acquire 도 첫 락을 풀지 않는다`() {
+        val alias = Files.createSymbolicLink(Files.createTempDirectory("hostfiles-alias").resolve("d"), dir)
+        val a = DbOwnerLock.acquire(dir, "a.db")
+        try {
+            kotlin.test.assertFailsWith<IllegalStateException> { DbOwnerLock.acquire(alias, "a.db") }
+            assertEquals("busy", Probe(dir.resolve("a.db.jvmlock")).cmd("rawx 0 ${Long.MAX_VALUE}"))
+        } finally { a.close() }
+    }
+
+    @Test
+    fun `인터럽트된 스레드의 shared acquire 는 기다림을 마치고 인터럽트 플래그를 남긴다`() {
+        Files.createFile(dir.resolve("a.db.jvmlock"))
+        val c = Probe(dir.resolve("a.db.jvmlock"))
+        assertEquals("ok", c.cmd("holdx 0 ${Long.MAX_VALUE} 100"))
+        Thread.currentThread().interrupt()
+        try {
+            DbOwnerLock.acquire(dir, "a.db", shared = true).close()
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally { Thread.interrupted() }
     }
 }

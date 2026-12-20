@@ -26,14 +26,17 @@ internal class IsolatedWalGroup(
     val shared = SharedVfs()
     private val ownerLock = DbOwnerLock.acquire(hostDir, fileName)
     /** §24 이 묶음의 런타임들은 같은 파일을 한 소유자(shared)로 연다 — 다른 DataSource 의 ATTACH 는 거절. */
-    private val mainFile = hostDir.resolve(fileName).also { HostFileOwners.pin(it, shared) }
-    private val tmp: Path = hostDir.resolve(".tmp").also { Files.createDirectories(it) }
+    private val mainFile = hostDir.resolve(fileName)
+    private val tmp: Path = hostDir.resolve(".tmp")
     private val open = ConcurrentHashMap.newKeySet<Connection>()
     private val closed = AtomicBoolean(false)
     val guestPath = "/db/$fileName"
 
     init {
         try {
+            // 소유 락을 잡은 뒤의 실패는 전부 여기서 되돌린다 (아니면 이 JVM 안에서 그 DB 를 다시 못 연다)
+            HostFileOwners.pin(mainFile, shared)
+            Files.createDirectories(tmp)
             JvmVfsRuntime(mapOf("/db" to hostDir, "/tmp" to tmp), 0, null, 0, shared, linearMemory).use { rt ->   // 파일 선-생성 + WAL 영속화
                 val db = rt.openDb(guestPath)
                 rt.exec(db, "PRAGMA journal_mode=WAL")
