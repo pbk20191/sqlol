@@ -53,3 +53,33 @@ Windows 에는 wasi-sdk 가 없어 못 한다. `modules/sqlite/wasm-lib/build.sh
 ## 결과 보고
 
 `docs/handoff/duet-linux-results.md` 에 환경(배포판·커널·JDK·sqlite3 버전), A 의 테스트 수·실패, 벤치 중앙값 표, B 진행 상황을 적어 이 브랜치에 푸시.
+
+---
+
+# 2차 (2026-12-20) — `native-locking` 100a553 기준
+
+1차 결과(§47)는 `native-locking` 에 merge 됐다 (`100a553`, §48 = Windows 쪽 6a201bc 회귀 수정 + JDBC `sqlol.*` 옵션).
+`duet/linux-verify` 를 그 커밋으로 맞춰 두었다 — `git pull` 하면 된다. 결과는 `duet-linux-results.md` 에 "2차" 절로.
+
+## C. §48 Linux 검증
+
+A 와 같은 세 세트(기본·`-Dsqlol.locking=NATIVE`·`-Dsqlol.memoryMode=SHARED`) + JDK 21. Windows 수: sqlite 215 · jdbc 482 · Spring 3, 실패 0.
+특히 볼 것 (§48 에서 바뀐 곳, Windows 에서만 돌려 봤다):
+- `BusyRetryTest` (BUSY 재시도가 1초 창) · `MemoryWaitNotifyTest` (wait/notify generation) · `WalIndexReuseTest`
+- `JvmPageCacheTest`·`FixedHeapTest` "일관성 …" — Windows 에서 RESTART 체크포인트가 busy_timeout(5초)을 넘겨 BUSY 가 났던 테스트.
+  지금은 테스트가 BUSY 에서 다시 한다. Linux 에서 몇 번 다시 하는지 궁금하면 `BUSY/PROTOCOL 지속` 메시지에 시도 수·경과 시간이 찍힌다.
+- jdbc `FileUriTest` (POSIX `file:///tmp/...`·퍼센트 인코딩) · `SqlolOptionsTest` (NATIVE 는 `-shm` 파일이 디스크에 생기는지로 확인)
+- 멈춤 주의: 테스트가 실패한 뒤 풀의 `shutdownNow()` 가 wasm 안의 스레드를 인터럽트하면 `close()` 가 영원히 기다릴 수 있다
+  (Windows 에서 두 번 겪음, BUILD §48 "BUSY 창이 드러낸 것"). 테스트 태스크마다 시간 제한을 두고, 멈추면 `jcmd <pid> Thread.dump_to_file`
+  을 남겨 달라. 이 문제는 Windows 쪽이 지금 고치는 중 (아래 E).
+
+## D. wasm 다듬기 (1차 결과의 "남은 것")
+
+1. `build.sh` 끝에 `wasm-tools strip` — 저장소 wasm 의 `.debug_*`(~140 KB) 제거, 빌드 경로에 따른 바이트 차이 없애기.
+   AOT 결과(코어 jar)는 그대로여야 한다 — 전후 jar 크기·테스트 수 기록.
+2. 재빌드한 wasm 커밋 후 C 를 다시.
+
+## E. 다음에 올 것 (Windows 쪽 작업 중 — 올라오면 이 문서에 3차로 적는다)
+
+스레드 인터럽트가 wasm 을 중간에 끊지 않게 한다: 인터럽트는 문장을 `SQLITE_INTERRUPT` 로 깨끗이 끝내고(커넥션은 계속 쓸 수 있음),
+게스트 상태(뮤텍스·힙)는 깨지지 않는다. 올라오면 Linux 에서 인터럽트 테스트를 기본·NATIVE·SHARED 로.
