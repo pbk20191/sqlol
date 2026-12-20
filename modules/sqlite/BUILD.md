@@ -1698,7 +1698,7 @@ CREATE) / eponymous 전용 `xCreate=0` / `create()` 를 덮은 모듈용 `xCreat
 즉 기본 모드의 "다른 프로세스가 열면 거부" 가 실제로는 동작하지 않았다 (자식 JVM 테스트로 재현). → 경로 stat 의 `fileKey`(dev, ino)를 열기 전·후·잠근 뒤
 비교 (fd 를 새로 안 연다). fileKey 없는 FS 는 토큰 왕복 + 두 번째 fd 를 락을 놓을 때까지 유지.
 
-**제약**: Windows 거부, `PER_CONNECTION_NO_THREADS` 거부 (원자 연산 없는 모듈), 같은 JVM 의 두 런타임 공유는 범위 밖(`HostFileOwners` 그대로),
+**제약**: ~~Windows 거부~~ (§34 에서 지원), `PER_CONNECTION_NO_THREADS` 거부 (원자 연산 없는 모듈), 같은 JVM 의 두 런타임 공유는 범위 밖(`HostFileOwners` 그대로),
 WAL 전용, arena 한도, `-shm` 크기는 64KiB 단위(바이트 단위 동일성 포기, `readonly_shm` 범위 밖), `IsolatedWal` 경로 미지원.
 JDBC·`SqliteWal` 은 옵션이 없어 시스템 속성으로만 켜진다. 네이티브 CLI 는 사이드카를 안 보므로 **기본 모드** 와 CLI 의 혼용은 여전히 못 막는다.
 
@@ -1796,7 +1796,7 @@ RESERVED 반영, `-shm` 디스크·헤더 3007000·마지막 연결 때 삭제, 
 - `attachDirs` 의 guest 경로 = 호스트 절대 경로 전제가 `C:\…` 에선 성립 안 함 → `SqliteOptions.attachPath(hostFile)`: POSIX 는 그대로,
   Windows 는 `/C:/dir/x.db`. preopen 키도 이 함수로.
 - JDBC backup/restore: `Path.of` 가 못 읽는 이름(`(C:\…`)이 `InvalidPathException` 으로 새던 것 → CANTOPEN (`SQLiteException`).
-- nativeLocking(§32, Windows 거부) 테스트는 `@DisabledOnOs(WINDOWS)` + Windows 거부 자체를 확인하는 테스트 추가.
+- nativeLocking(§32, Windows 거부) 테스트는 `@DisabledOnOs(WINDOWS)` + Windows 거부 자체를 확인하는 테스트 추가. (→ §34 에서 Windows 지원, 건너뛰기 제거)
 
 검증 (Windows 11, JDK 25): sqlite 192 실패 0 (건너뜀 44 = 벤치 17 + @Disabled 스파이크 4 + Windows 의 nativeLocking 23 — sqlite3 CLI 상호운용 4 포함),
 jdbc 473 실패 0. **POSIX 재검증 필요** (endive 1.3.1 로 기본 3모드·opt-in 2모드, 성능 게이트).
@@ -1807,3 +1807,22 @@ jdbc 473 실패 0. **POSIX 재검증 필요** (endive 1.3.1 로 기본 3모드·
   `IllegalStateException("TempStore.JVM_HEAP 은 선택 의존성 com.google.jimfs:jimfs 가 필요합니다 …")` (클래스를 건드리기 전에 확인).
   런타임 의존성: kotlin-stdlib + endive(runtime·wasm·wasi·log) 만. 라이브러리 + 의존성 약 8MB → 5MB.
   남은 큰 덩어리 = AOT 머신 두 벌 (`JvmVfsModuleMachineFuncGroup_0` / `…St…`, 각 압축 ~0.95MB).
+## §34. Windows nativeLocking (§32 를 Windows 에서) (2026-12-20, 브랜치 `native-locking`)
+
+§32 는 Windows 를 거부했다. 바이트 위치는 os_win.c 와 같다 (`WIN_SHM_BASE` = 120, `WIN_SHM_DMS` = 128, DB 의 PENDING/RESERVED/SHARED 범위,
+NT 는 SHARED 범위 전체를 `LockFileEx` shared). Java `FileChannel.lock` 이 Windows 에선 `LockFileEx` 라 락 자체는 그대로 맞는다.
+다른 건 **강제 락**과 **매핑된 파일**이다. 첫 쓰기(`CREATE TABLE`)가 `IOERR_SHMSIZE`(3850) 로 실패하던 것부터.
+
+1. **빈 `-shm` 늘리기** — O_APPEND 로 0 을 덧붙이면 모든 연결이 shared 로 쥔 DMS(128) 바이트를 **덮어 쓴다** → Windows 거부.
+   Java `setLength` 도 그 아래 락 바이트가 있으면 거부된다 (실측; os_win 의 `SetEndOfFile` 과 다름). → 파일이 `SHM_DMS` 이하면
+   **마지막 바이트 하나**(`need-1`)만 써서 늘린다. 빈 파일을 늘리는 쪽은 `bExtend` writer 하나라 경합 없음. 그 이상은 기존 O_APPEND.
+2. **매핑 해제를 GC 에 맡기던 것** — Windows 는 매핑이 남은 파일을 자를 수 없다 → 닫고 바로 다시 열면 DMS 절단이 실패.
+   → `FileChannel.map(…, Arena.ofShared())` 로 쌍마다 arena, 페이지를 되돌린 뒤 `close()` 로 즉시 해제. `asByteBuffer()` 는 일반
+   `DirectByteBuffer` 라 §32 의 C2 교훈(한 Page 클래스에 다른 백킹을 섞지 말 것)에 맞다. POSIX 에서도 지운 `-shm`(옛 inode)을 쥐지 않게 됨.
+3. **`DbOwnerLock` shared + fileKey 없음** — 재검증을 건너뛰어 exclusive 소유자가 close 에서 지운 옛 파일을 잠그고 소유로 착각할 수 있었다
+   → shared 도 토큰 왕복 (shared 끼리 덮어도 불일치 → 재시도라 안전).
+- 테스트: 거부 테스트 → "닫고 바로 다시 열기 반복", `HostFilesTest` 빈 `-shm` 첫 확장 + fileKey 없는 FS 정체성 확인, O_APPEND 테스트는 잠긴 바이트를
+  건너뛰고 읽는다. `NativeLockingInteropTest` 의 네이티브 CLI 탐색 = `-Dsqlol.sqlite3` → PATH(`sqlite3.exe`) → Unix 위치.
+  Windows CLI: `winget install SQLite.SQLite` (3.55.0).
+- 전체 (Windows 11, JDK 25): 기본 sqlite 195 / jdbc 473, opt-in SHARED 195 / 473, opt-in PER_CONNECTION 195 / 473 — 실패 0.
+  건너뜀: 기본 21 (벤치 17 + spike 4), opt-in 은 거기에 설계상 해당 없음(NO_THREADS 거부·JVM 페이지 캐시 꺼짐) 2~5. **POSIX 재검증 필요**.

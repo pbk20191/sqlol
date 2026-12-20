@@ -31,8 +31,14 @@ class NativeLockingInteropTest {
 
     private fun opts(native: Boolean) = SqliteOptions(nativeLocking = native, memoryMode = MemoryMode.SHARED)
 
-    private val sqlite3: Path? = listOf("/usr/bin/sqlite3", "/usr/local/bin/sqlite3", "/opt/homebrew/bin/sqlite3")
-        .map { Path.of(it) }.firstOrNull { Files.isExecutable(it) }
+    /** 네이티브 CLI: `-Dsqlol.sqlite3=<경로>` → PATH 의 sqlite3(.exe) → 흔한 Unix 위치. Windows 는 sqlite.org 의 sqlite-tools-win-x64. */
+    private val sqlite3: Path? = run {
+        val exe = if (System.getProperty("os.name").startsWith("Windows")) "sqlite3.exe" else "sqlite3"
+        val onPath = System.getenv("PATH").orEmpty().split(java.io.File.pathSeparator).filter { it.isNotBlank() }.map { Path.of(it, exe) }
+        (listOfNotNull(System.getProperty("sqlol.sqlite3")?.let { Path.of(it) }) + onPath +
+            listOf("/usr/bin/sqlite3", "/usr/local/bin/sqlite3", "/opt/homebrew/bin/sqlite3").map { Path.of(it) })
+            .firstOrNull { Files.isExecutable(it) }
+    }
 
     private fun sh(db: Path, vararg sql: String): String {
         val p = ProcessBuilder(listOf(sqlite3.toString(), db.toString()) + sql).redirectErrorStream(true).start()
@@ -41,7 +47,6 @@ class NativeLockingInteropTest {
         return o.trim()
     }
 
-    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS, disabledReason = "nativeLocking 은 Windows 미지원 (POSIX fcntl 락 전제, §32)")
     @Test
     fun `기본 모드 프로세스가 쓰면 opt-in 열기 거부`() {
         val dir = Files.createTempDirectory("nl-mix1")
@@ -58,7 +63,6 @@ class NativeLockingInteropTest {
         assertTrue(e.message.orEmpty().contains("다른 프로세스"), e.message)
     }
 
-    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS, disabledReason = "nativeLocking 은 Windows 미지원 (POSIX fcntl 락 전제, §32)")
     @Test
     fun `opt-in 프로세스가 쓰면 기본 모드 열기 거부`() {
         val dir = Files.createTempDirectory("nl-mix2")
@@ -67,7 +71,6 @@ class NativeLockingInteropTest {
         assertTrue(e.message.orEmpty().contains("네이티브 락"), e.message)
     }
 
-    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS, disabledReason = "nativeLocking 은 Windows 미지원 (POSIX fcntl 락 전제, §32)")
     @Test
     fun `두 opt-in 프로세스는 같이 연다`() {
         val dir = Files.createTempDirectory("nl-mix3")
@@ -78,7 +81,6 @@ class NativeLockingInteropTest {
         c.closeInput(); c.expect("done")
     }
 
-    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS, disabledReason = "nativeLocking 은 Windows 미지원 (POSIX fcntl 락 전제, §32)")
     @Test
     fun `롤백 저널 DB 를 WAL 로 바꾼다`() {
         assumeTrue(sqlite3 != null, "sqlite3 없음")
@@ -96,7 +98,6 @@ class NativeLockingInteropTest {
         ds.getConnection().use { it.execute("CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, who TEXT, v BLOB)") }
     }
 
-    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS, disabledReason = "nativeLocking 은 Windows 미지원 (POSIX fcntl 락 전제, §32)")
     @Test
     fun `sqlite3 와 번갈아 쓰기`() {
         assumeTrue(sqlite3 != null, "sqlite3 없음")
@@ -129,7 +130,6 @@ class NativeLockingInteropTest {
         assertEquals("600", sh(db, "SELECT count(*) FROM t"))
     }
 
-    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS, disabledReason = "nativeLocking 은 Windows 미지원 (POSIX fcntl 락 전제, §32)")
     @Test
     fun `sqlite3 가 쓰기 중이어도 읽기는 막히지 않는다 (-shm 이 32KiB region 하나뿐)`() {
         assumeTrue(sqlite3 != null, "sqlite3 없음")
@@ -151,7 +151,6 @@ class NativeLockingInteropTest {
         assertTrue(cli.waitFor(30, TimeUnit.SECONDS))
     }
 
-    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS, disabledReason = "nativeLocking 은 Windows 미지원 (POSIX fcntl 락 전제, §32)")
     @Test
     fun `두 JVM 동시 쓰기`() {
         val dir = Files.createTempDirectory("nl-2jvm")
@@ -182,7 +181,6 @@ class NativeLockingInteropTest {
         return last
     }
 
-    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS, disabledReason = "nativeLocking 은 Windows 미지원 (POSIX fcntl 락 전제, §32)")
     @Test
     fun `크래시 뒤 열기 - sqlol 먼저`() {
         val dir = Files.createTempDirectory("nl-crash1")
@@ -196,7 +194,6 @@ class NativeLockingInteropTest {
         if (sqlite3 != null) assertEquals("ok", sh(dir.resolve("a.db"), "PRAGMA integrity_check"))
     }
 
-    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS, disabledReason = "nativeLocking 은 Windows 미지원 (POSIX fcntl 락 전제, §32)")
     @Test
     fun `크래시 뒤 열기 - sqlite3 먼저`() {
         assumeTrue(sqlite3 != null, "sqlite3 없음")

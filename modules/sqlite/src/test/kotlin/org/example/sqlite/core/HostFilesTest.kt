@@ -127,7 +127,6 @@ class HostFilesTest {
         assertFalse(HostFiles.isOpen(db))
     }
 
-    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS, disabledReason = "nativeLocking 은 Windows 미지원 (POSIX fcntl 락 전제, §32)")
     @Test
     fun `-shm 확장은 끝에 덧붙이기만 - 남이 쓰기 중이어도 읽기 쪽이 늘리고 기존 바이트는 그대로`() {
         // 네이티브는 32KiB region 단위로 키우고 우리는 64KiB 쌍으로 매핑한다 — 홀수 region 에서 읽기 쪽이 늘려야 한다 (리뷰 I1)
@@ -138,12 +137,45 @@ class HostFilesTest {
         try {
             assertEquals(0, HostFiles.extendShm(h, 65536))
             assertEquals(65536L, Files.size(shm))
-            val bytes = Files.readAllBytes(shm)
-            assertTrue((0 until 32768).all { bytes[it] == 7.toByte() })
+            val bytes = readAround(shm, HostFiles.SHM_BASE)   // 자식이 슬롯 0 을 exclusive — Windows 는 그 바이트를 읽을 수도 없다
+            assertTrue((0 until 32768).all { it == HostFiles.SHM_BASE.toInt() || bytes[it] == 7.toByte() })
             assertTrue((32768 until 65536).all { bytes[it] == 0.toByte() })
             assertEquals(0, HostFiles.extendShm(h, 65536))   // 이미 충분 — 그대로
             assertEquals(65536L, Files.size(shm))
         } finally { HostFiles.close(h) }
+    }
+
+    /** 파일 전체를 읽되 [skip] 바이트 하나는 건너뛴다 (0 으로) — Windows 강제 락이 걸린 바이트. */
+    private fun readAround(p: Path, skip: Long): ByteArray {
+        val out = ByteArray(Files.size(p).toInt())
+        java.io.RandomAccessFile(p.toFile(), "r").use { f ->
+            f.seek(0); f.readFully(out, 0, skip.toInt())
+            f.seek(skip + 1); f.readFully(out, skip.toInt() + 1, out.size - skip.toInt() - 1)
+        }
+        return out
+    }
+
+    @Test
+    fun `빈 -shm 의 첫 확장 - 우리가 DMS 를 쥔 채여도 된다 (Windows 강제 락 바이트를 쓰지 않는다)`() {
+        // 첫 writer 가 빈 -shm 을 늘릴 때 모든 연결 프로세스가 DMS(128) 를 shared 로 쥐고 있다. 0 덧붙이기는 그 바이트를 덮어
+        // Windows 에서 거부된다 (os_win 은 SetEndOfFile 로 늘린다). 빈 파일을 늘리는 쪽은 WAL 쓰기 락을 쥔 writer 뿐이라 경합 없음.
+        val h = HostFiles.open(shm)
+        try {
+            assertEquals(0, HostFiles.dmsAttach(h))
+            assertEquals(0L, Files.size(shm))
+            assertEquals(0, HostFiles.extendShm(h, 65536))
+            assertEquals(65536L, Files.size(shm))
+            assertEquals("ok", Probe().cmd("dms"))   // 다른 프로세스도 그대로 붙는다 (자르지 않음)
+            assertEquals(65536L, Files.size(shm))
+        } finally { HostFiles.dmsDetach(h); HostFiles.close(h) }
+    }
+
+    @Test
+    fun `fileKey 없는 FS 에서도 shared 사이드카는 정체성을 확인한다 (지워진 옛 파일을 잠그지 않게)`() {
+        val noFileKey = java.nio.file.Files.readAttributes(dir, java.nio.file.attribute.BasicFileAttributes::class.java).fileKey() == null
+        org.junit.jupiter.api.Assumptions.assumeTrue(noFileKey, "fileKey 가 있는 FS (POSIX) — 그쪽은 stat 재검증")
+        DbOwnerLock.acquire(dir, "a.db", shared = true).use { assertTrue(it.identityChecked) }
+        DbOwnerLock.acquire(dir, "b.db").use { assertTrue(it.identityChecked) }
     }
 
     @Test

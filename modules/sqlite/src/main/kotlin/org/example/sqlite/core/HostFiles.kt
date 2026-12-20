@@ -3,7 +3,6 @@ package org.example.sqlite.core
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
-import java.nio.MappedByteBuffer
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
@@ -148,8 +147,13 @@ internal object HostFiles {
         } finally { if (interrupted) Thread.currentThread().interrupt() }
     }
 
-    fun mapBuffer(h: Handle, pos: Long, size: Long): MappedByteBuffer =
-        onMapper { h.en.ch.map(FileChannel.MapMode.READ_WRITE, pos, size) }
+    /**
+     * [arena] 수명의 매핑 (그 arena 를 닫으면 바로 풀린다). GC 에 맡기면 안 된다: Windows 는 매핑이 남은 파일을 자를 수 없어
+     * 다음 연결의 DMS 절단이 실패하고, POSIX 에서도 네이티브가 지운 `-shm`(옛 inode)을 계속 쥐게 된다.
+     * 돌려주는 버퍼는 일반 `DirectByteBuffer` 라 DIRECT 메모리의 페이지와 같은 클래스 (C2 프로필이 갈라지지 않음, BUILD §32).
+     */
+    fun mapBuffer(h: Handle, pos: Long, size: Long, arena: java.lang.foreign.Arena): ByteBuffer =
+        onMapper { h.en.ch.map(FileChannel.MapMode.READ_WRITE, pos, size, arena).asByteBuffer() }
 
     // ---- DB 파일 락 (os_unix.c unixLock/posixUnlock 순서) ----
 
@@ -247,11 +251,20 @@ internal object HostFiles {
      * 쓰므로 남(네이티브 writer)이 그 사이 늘리고 써 넣은 바이트를 절대 덮지 않는다 (확인-후-pwrite 는 덮을 수 있었다). 그래서 WAL
      * 쓰기 락 없이 읽기 쪽도 늘릴 수 있다 — 네이티브는 32KiB region 단위로 키우고 우리는 64KiB 쌍으로 매핑하므로 필요하다.
      * 경합으로 조금 더 커질 수는 있다 (무해 — wal.c 는 새 region 의 해시 테이블을 쓰기 전에 0 으로 채운다).
+     *
+     * 예외: 덧붙일 구간이 락 바이트(120..128)를 덮는 경우(= 빈 `-shm`)는 **마지막 바이트 하나만** `need-1` 에 써서 늘린다.
+     * Windows 바이트 락은 강제 락이라 모든 연결 프로세스가 shared 로 쥔 DMS 바이트를 쓰기로 덮을 수 없고, Java `setLength` 로
+     * 늘리는 것도 그 아래에 락 바이트가 있으면 거부된다 (실측, os_win 의 `SetEndOfFile` 과 다름). 빈 파일을 늘리는 쪽은
+     * `bExtend` (WAL 쓰기 락·복구) 를 가진 writer 하나뿐이라 확인-후-쓰기 경합이 없다 ([MappedShm.map] 은 빈 파일 + `bExtend == 0` 이면 0).
      */
     fun extendShm(h: Handle, need: Long): Int = state.withLock {
         guarded {
             val e = h.en
             var size = size(h)
+            if (size < need && size <= SHM_DMS) {
+                e.io.withLock { e.raf.seek(need - 1); e.raf.write(0) }
+                size = size(h)
+            }
             if (size < need) {
                 // 추가 fd: 닫으면 POSIX 가 이 프로세스의 락을 푼다 — raf 와 같이 maybeClose (락이 없을 때) 에서만 닫는다
                 val app = e.append ?: FileOutputStream(e.path.toFile(), true).also { e.append = it }

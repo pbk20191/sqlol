@@ -16,7 +16,6 @@ class NativeLockingOptionsTest {
         }
     }
 
-    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS, disabledReason = "nativeLocking 은 Windows 미지원 (POSIX fcntl 락 전제, §32)")
     @Test
     fun `켜면 JVM 페이지 캐시 꺼짐`() {
         val dir = Files.createTempDirectory("nl-opt")
@@ -27,15 +26,18 @@ class NativeLockingOptionsTest {
     }
 
     @Test
-    @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
-    fun `Windows 에서 켜면 열 때 명확히 거부`() {
-        val dir = Files.createTempDirectory("nl-win")
-        val e = assertFailsWith<UnsupportedOperationException> {
-            SqliteDataSource(dir, "a.db", SqliteOptions(nativeLocking = true, memoryMode = MemoryMode.SHARED))
+    fun `닫고 바로 다시 열기 반복 - 매핑이 남아 -shm 절단(DMS)이 막히지 않는다`() {
+        // Windows 는 매핑된 파일을 자를 수 없다 — 앞 런타임의 -shm 매핑을 GC 에 맡기면 다음 열기의 DMS 절단이 실패한다
+        val dir = Files.createTempDirectory("nl-reopen")
+        repeat(5) { i ->
+            SqliteDataSource(dir, "a.db", SqliteOptions(nativeLocking = true, memoryMode = MemoryMode.SHARED)).use { ds ->
+                ds.getConnection().use { c ->
+                    c.execute("CREATE TABLE IF NOT EXISTS t(x)")
+                    c.execute("INSERT INTO t VALUES (?)", i)
+                    assertEquals((i + 1).toLong(), c.queryLong("SELECT count(*) FROM t"))
+                }
+            }
         }
-        assertTrue(e.message.orEmpty().contains("Windows"))
-        // 거부 뒤에도 같은 DB 를 기본 모드로 열 수 있다 (사이드카 락이 남지 않음)
-        SqliteDataSource(dir, "a.db").use { it.getConnection().use { c -> c.execute("CREATE TABLE t(x)") } }
     }
 
     @Test

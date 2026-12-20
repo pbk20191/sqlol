@@ -228,5 +228,7 @@ tasks.test {
     System.getProperty("sqlol.mems")?.let { systemProperty("sqlol.mems", it) }
     System.getProperty("sqlol.memoryMode")?.let { systemProperty("sqlol.memoryMode", it) }
     System.getProperty("sqlol.nativeLocking")?.let { systemProperty("sqlol.nativeLocking", it) }
+    // §32/§34 상호운용 테스트의 네이티브 CLI 위치 (없으면 PATH → 흔한 Unix 위치)
+    System.getProperty("sqlol.sqlite3")?.let { systemProperty("sqlol.sqlite3", it) }
     System.getProperty("sqlol.benchHeap")?.let { maxHeapSize = it }
 }

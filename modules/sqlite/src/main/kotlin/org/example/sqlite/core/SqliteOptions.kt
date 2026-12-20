@@ -67,8 +67,8 @@ enum class TempStore {
  * @param attachDirs `ATTACH` 를 허용할 호스트 디렉터리 (§24). guest 경로가 호스트 절대 경로와 같아서
  *   `ATTACH '/abs/dir/other.db' AS o` 처럼 쓴다 (Windows 는 `/C:/dir/other.db` — [attachPath] 로 만든다). 기본은 DB 파일이 있는 디렉터리(guest `/db`)만. 붙인 파일도 소유권을 거치므로
  *   다른 DataSource 가 연 파일은 ATTACH 가 실패하고(SQLITE_BUSY), ATTACH 해 둔 동안엔 그 파일을 따로 열 수 없다.
- * @param nativeLocking 네이티브 SQLite(unix VFS)와 같은 fcntl 바이트 락·같은 `-shm` 파일(mapped wal-index)로 다른 프로세스
- *   (네이티브 `sqlite3`·다른 JVM)와 같은 DB 를 동시에 쓴다 (§32). WAL 전용, JVM 페이지 캐시는 꺼진다. Windows·
+ * @param nativeLocking 네이티브 SQLite(unix·win VFS)와 같은 바이트 락(POSIX fcntl / Windows LockFileEx)·같은 `-shm` 파일(mapped
+ *   wal-index)로 다른 프로세스(네이티브 `sqlite3`·다른 JVM)와 같은 DB 를 동시에 쓴다 (§32, Windows §34). WAL 전용, JVM 페이지 캐시는 꺼진다.
  *   [MemoryMode.PER_CONNECTION_NO_THREADS] 와는 같이 못 쓴다. 기본값은 시스템 속성 `sqlol.nativeLocking`, 없으면 false.
  */
 data class SqliteOptions @JvmOverloads constructor(

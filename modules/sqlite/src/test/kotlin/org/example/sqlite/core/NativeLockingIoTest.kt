@@ -10,7 +10,6 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /** §32 nativeLocking — 메인 DB·WAL 이 HostFiles(프로세스 전역 채널)를 거친다. */
-@org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS, disabledReason = "nativeLocking 은 Windows 미지원 (POSIX fcntl 락 전제, §32)")
 class NativeLockingIoTest {
     private val probes = ArrayList<Process>()
 

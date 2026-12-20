@@ -198,11 +198,7 @@ class SqliteDataSource @JvmOverloads constructor(
             memoryMode: MemoryMode = MemoryMode.default(),
             nativeLocking: Boolean = java.lang.Boolean.getBoolean("sqlol.nativeLocking"),
         ): RuntimeHandle {
-            if (nativeLocking) {
-                if (System.getProperty("os.name").orEmpty().startsWith("Windows"))
-                    throw UnsupportedOperationException("nativeLocking 은 Windows 를 지원하지 않는다 (POSIX fcntl 락 전제)")
-                require(!memoryMode.singleThreaded) { "nativeLocking 은 PER_CONNECTION_NO_THREADS 와 같이 쓸 수 없다" }
-            }
+            if (nativeLocking) require(!memoryMode.singleThreaded) { "nativeLocking 은 PER_CONNECTION_NO_THREADS 와 같이 쓸 수 없다" }
             val ownerLock = DbOwnerLock.acquire(hostDir, fileName, shared = nativeLocking)
             var tmpFs: java.nio.file.FileSystem? = null
             try {

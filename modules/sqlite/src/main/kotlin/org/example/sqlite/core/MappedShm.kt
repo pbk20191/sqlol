@@ -22,7 +22,8 @@ internal class MappedShm(
     private val maxPages: Int,
     private val resolve: (String) -> Path?,
 ) {
-    private class Pair(val page: Int)
+    /** [arena] = 그 쌍의 매핑 수명 — 페이지를 되돌린 뒤 닫아 즉시 푼다 ([HostFiles.mapBuffer]). */
+    private class Pair(val page: Int, val arena: java.lang.foreign.Arena)
     private class State(val path: Path, val h: HostFiles.Handle) {
         val users = HashSet<Long>()
         val pairs = HashMap<Int, Pair>()
@@ -69,12 +70,13 @@ internal class MappedShm(
                     (raw + Page.SIZE - 1) / Page.SIZE
                 }
                 val off = pairNo.toLong() * Page.SIZE
-                // 메모리 백엔드와 무관하게 항상 BufferPage(MappedByteBuffer): HEAP(SegmentPage) 메모리에 매핑 세그먼트를 섞으면
+                // 메모리 백엔드와 무관하게 항상 BufferPage(DirectByteBuffer): HEAP(SegmentPage) 메모리에 매핑 세그먼트를 섞으면
                 // 세그먼트 접근 인라인 코드의 프로필이 갈라져 C2 가 재컴파일 한도를 소진 → grow 2.2배 (BUILD §32 성능)
+                val arena = java.lang.foreign.Arena.ofShared()
                 try {
-                    mem.replacePage(page, BufferPage(HostFiles.mapBuffer(st.h, off, Page.SIZE.toLong())))
-                } catch (t: Throwable) { free.addFirst(page); throw t }
-                val p = Pair(page)
+                    mem.replacePage(page, BufferPage(HostFiles.mapBuffer(st.h, off, Page.SIZE.toLong(), arena)))
+                } catch (t: Throwable) { free.addFirst(page); runCatching { arena.close() }; throw t }
+                val p = Pair(page, arena)
                 st.pairs[pairNo] = p
                 p
             }
@@ -98,7 +100,10 @@ internal class MappedShm(
     private fun tearDown(name: String, st: State) {
         states.remove(name)
         for (p in st.pairs.values) {
-            runCatching { mem.replacePage(p.page, mem.allocator().allocate()) }   // 매핑은 GC 가 푼다
+            runCatching { mem.replacePage(p.page, mem.allocator().allocate()) }
+            // 바로 푼다 (GC 를 기다리면 Windows 에서 다음 DMS 절단이 실패). guest 는 이미 이 쌍을 안 쓴다 (마지막 사용자가 unmap) —
+            // 그래도 늦게 닿으면 IllegalStateException(닫힌 세션)이지 잘못된 메모리 접근이 아니다.
+            runCatching { p.arena.close() }
             free.addLast(p.page)
         }
         st.pairs.clear()

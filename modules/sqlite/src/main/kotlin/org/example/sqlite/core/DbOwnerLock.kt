@@ -37,6 +37,8 @@ internal class DbOwnerLock private constructor(
     private val shared: Boolean,
     /** fileKey 가 없는 파일시스템(Windows 등)의 토큰 재검증용 두 번째 fd — 락을 놓을 때까지 연 채로 둔다. */
     private val verifier: FileChannel?,
+    /** 잠근 파일이 지금 경로의 파일임을 확인했나 (fileKey 재검증 또는 토큰 왕복) — 테스트용. */
+    internal val identityChecked: Boolean,
 ) : AutoCloseable {
 
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -144,20 +146,19 @@ internal class DbOwnerLock private constructor(
                         throw IllegalStateException(msg)
                     }
                     if (k1 != null) {
-                        if (k0 != null && k0 == k1 && fileKey(path) == k1) { keep = true; return DbOwnerLock(path, ch, fl, shared, null) }
+                        if (k0 != null && k0 == k1 && fileKey(path) == k1) { keep = true; return DbOwnerLock(path, ch, fl, shared, null, true) }
                         // k0 == null: 방금 만들었다 — 한 번 더 (k0 확보). 아니면 고아 inode (직전 소유자가 close 에서 삭제) — 재시도
-                    } else if (!shared) {
-                        // fileKey 없음: 토큰 왕복 (verifier 는 닫지 않는다 — 닫으면 POSIX 에선 락이 풀린다)
+                    } else {
+                        // fileKey 없음 (Windows): 토큰 왕복. shared 도 한다 — 안 하면 exclusive 소유자가 close 에서 지운 옛 파일을 잠그고
+                        // 소유로 착각해, 새 파일을 잠근 기본 모드 프로세스와 공존할 수 있다. shared 끼리는 토큰을 서로 덮을 수 있다
+                        // (확인 전에 덮이면 불일치 → 재시도, 확인 뒤면 무해). verifier 는 닫지 않는다 — 닫으면 POSIX 에선 락이 풀린다.
                         val token = ThreadLocalRandom.current().nextLong()
                         ch.write(ByteBuffer.allocate(8).putLong(0, token), 0)
                         ch.force(false)
                         val v = runCatching { FileChannel.open(path, StandardOpenOption.READ) }.getOrNull()
                         val seen = v?.let { c2 -> runCatching { ByteBuffer.allocate(8).also { c2.read(it, 0) }.getLong(0) }.getOrNull() }
-                        if (seen == token) { keep = true; return DbOwnerLock(path, ch, fl, shared, v) }
+                        if (seen == token) { keep = true; return DbOwnerLock(path, ch, fl, shared, v, true) }
                         runCatching { v?.close() }
-                    } else {
-                        keep = true
-                        return DbOwnerLock(path, ch, fl, shared, null)   // fileKey 없는 FS 의 shared: 재검증 생략 (nativeLocking 은 POSIX 전용)
                     }
                     runCatching { fl.release() }
                 } finally {
