@@ -17,7 +17,8 @@ VFSIMPORT("name_id")        extern int  jvm_name_id(const char *z);
 VFSIMPORT("lock")           extern int  jvm_lock(int conn, int id, const char *z, int level);
 VFSIMPORT("unlock")         extern int  jvm_unlock(int conn, int id, const char *z, int level);
 VFSIMPORT("check_reserved") extern int  jvm_check_reserved(int conn, int id, const char *z);
-VFSIMPORT("shm_map")        extern int  jvm_shm_map(int id, const char *z, int iRegion, int szRegion, int bExtend);
+/* shm_map -> 포인터(>0) | 0(없음/확장 안 함) | -rc (§32: DMS BUSY 등) */
+VFSIMPORT("shm_map")        extern int  jvm_shm_map(int conn, int id, const char *z, int iRegion, int szRegion, int bExtend);
 VFSIMPORT("shm_lock")       extern int  jvm_shm_lock(int conn, int id, const char *z, int offset, int n, int flags);
 VFSIMPORT("shm_unmap")      extern int  jvm_shm_unmap(int conn, int id, const char *z, int deleteFlag);
 /* 커넥션별 메모리 모드(BUILD.md §21) 전용: wal-index 사본을 JVM 원본과 맞춘다. 공유 메모리 기본 모드에선 안 불린다. */
@@ -125,7 +126,8 @@ static int    jCheckReserved(sqlite3_file *f,int *pOut){ *pOut=jvm_check_reserve
 
 /* --- shm: 바이트는 공유 linear memory, 조율은 JVM --- */
 static int    jShmMap(sqlite3_file *f,int iRegion,int szRegion,int bExtend,void volatile **pp){
-    int ptr=jvm_shm_map(NID(f),NAME(f),iRegion,szRegion,bExtend);
+    int ptr=jvm_shm_map(CONN(f),NID(f),NAME(f),iRegion,szRegion,bExtend);
+    if(ptr<0){ *pp=0; return -ptr; }
     *pp=(void *)ptr;
     return ptr ? SQLITE_OK : (bExtend ? SQLITE_IOERR_SHMMAP : SQLITE_OK);
 }

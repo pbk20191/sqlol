@@ -116,4 +116,65 @@ class NativeLockingIoTest {
             assertEquals(0, ds.rt.checkReserved(0, "/db/a.db"))
         }
     }
+
+    @Test
+    fun `-shm 파일이 디스크에 있고 wal-index 헤더가 보인다`() {
+        val dir: Path = Files.createTempDirectory("nl-shm")
+        val shm = dir.resolve("a.db-shm")
+        SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+            ds.getConnection().use { c ->
+                c.execute("CREATE TABLE t(x)")
+                c.execute("INSERT INTO t VALUES (1)")
+                assertTrue(Files.exists(shm))
+                assertTrue(Files.size(shm) >= 65536, "size=${Files.size(shm)}")
+                val b = Files.readAllBytes(shm)
+                val ver = java.nio.ByteBuffer.wrap(b, 0, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
+                assertEquals(3007000, ver)
+            }
+        }
+        assertFalse(Files.exists(shm), "마지막 연결이 닫히면 -shm 삭제")
+    }
+
+    @Test
+    fun `커넥션별 모드 두 커넥션이 서로의 커밋을 본다`() {
+        val dir: Path = Files.createTempDirectory("nl-pc")
+        SqliteDataSource(dir, "a.db", opts(true, MemoryMode.PER_CONNECTION)).use { ds ->
+            ds.getConnection().use { a ->
+                ds.getConnection().use { b ->
+                    a.execute("CREATE TABLE t(x)")
+                    a.execute("INSERT INTO t VALUES (1)")
+                    assertEquals(1L, b.queryLong("SELECT count(*) FROM t"))
+                    b.execute("INSERT INTO t VALUES (2)")
+                    assertEquals(2L, a.queryLong("SELECT count(*) FROM t"))
+                    assertTrue(ds.runtimes().all { it.shmDiag() == "-" })
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `arena 소진은 SHMMAP 오류`() {
+        val dir: Path = Files.createTempDirectory("nl-arena")
+        JvmVfsRuntime.arenaBytesForTest = 2 * 65536   // region 4개
+        try {
+            SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+                ds.getConnection().use { c ->
+                    c.execute("PRAGMA wal_autocheckpoint=0")
+                    c.execute("CREATE TABLE t(x)")
+                    val e = assertFailsWith<Exception> {
+                        c.execute("BEGIN")
+                        for (i in 1..20_000) c.execute("INSERT INTO t VALUES (randomblob(3000))")
+                        c.execute("COMMIT")
+                    }
+                    assertTrue(e.message.orEmpty().contains("I/O", ignoreCase = true), e.message)
+                    runCatching { c.execute("ROLLBACK") }
+                }
+            }
+        } finally {
+            JvmVfsRuntime.arenaBytesForTest = null
+        }
+        SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+            ds.getConnection().use { assertEquals("ok", it.queryText("PRAGMA integrity_check")) }
+        }
+    }
 }

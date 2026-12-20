@@ -210,7 +210,10 @@ class JvmVfsRuntime internal constructor(
     }
     internal val arena = ShmArena(mem)
     /** 커넥션별 메모리 모드의 wal-index 사본 (기본 모드면 null — arena 가 곧 공유 wal-index). */
-    private val replica: ShmReplica? = shared?.let { ShmReplica(mem, it.hub, arena) }
+    private val replica: ShmReplica? = if (nativeLocking) null else shared?.let { ShmReplica(mem, it.hub, arena) }
+    /** §32 nativeLocking 의 wal-index = `<db>-shm` 파일 매핑 (아니면 null). init 에서 arena 를 잡은 뒤 만든다. */
+    internal var mappedShm: MappedShm? = null
+        private set
     internal fun shmDiag(): String = replica?.diag() ?: "-"
     val workerErrors = ConcurrentLinkedQueue<Throwable>()
 
@@ -307,10 +310,19 @@ class JvmVfsRuntime internal constructor(
             // (풀 자체가 hard 상한 — memsys5 가 NULL 을 주면 SQLITE_NOMEM.)
             exports.sqlite3SoftHeapLimit64(fixedHeapBytes.toLong() * 3 / 4)
         }
-        val arenaBytes = if (shared == null) ARENA_BYTES else ISOLATED_ARENA_BYTES
-        arena.base = exports.malloc(arenaBytes)
-        arena.capacity = arenaBytes
-        if (shared != null) exports.jvmSetShmSync(1)
+        if (nativeLocking) {
+            // §32: region 쌍마다 64KiB 페이지 하나를 파일 매핑으로 바꾼다 → 64KiB 정렬, 모든 모드에서 8MiB (256 region)
+            val bytes = arenaBytesForTest ?: ARENA_BYTES
+            val raw = exports.malloc(bytes + Page.SIZE)
+            check(raw != 0) { "shm arena malloc 실패 (${bytes}B)" }
+            val base = (raw + Page.SIZE - 1) and (Page.SIZE - 1).inv()
+            mappedShm = MappedShm(mem as PagedMemory, base / Page.SIZE, bytes / Page.SIZE, ::hostPathOf)
+        } else {
+            val arenaBytes = if (shared == null) ARENA_BYTES else ISOLATED_ARENA_BYTES
+            arena.base = exports.malloc(arenaBytes)
+            arena.capacity = arenaBytes
+            if (replica != null) exports.jvmSetShmSync(1)
+        }
     }
 
     /** `sqlite3.u1.isInterrupted` 오프셋 — 전문화 모듈에서 export 호출 없이 취소 플래그를 세운다 ([interruptDb]). */
@@ -356,10 +368,14 @@ class JvmVfsRuntime internal constructor(
             hf("lock", 4) { _, a -> locks.lock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
             hf("unlock", 4) { _, a -> locks.unlock(conn(a[0]), key(a[1], a[2]), a[3].toInt()).toLong() },
             hf("check_reserved", 3) { _, a -> checkReserved(a[0], key(a[1], a[2])).toLong() },
-            hf("shm_map", 5) { _, a ->
-                val n = key(a[0], a[1])
-                (replica?.map(n, a[2].toInt(), a[3].toInt(), a[4].toInt())
-                    ?: arena.map(n, a[2].toInt(), a[3].toInt(), a[4].toInt())).toLong()
+            hf("shm_map", 6) { _, a ->
+                val n = key(a[1], a[2])
+                val m = mappedShm
+                when {
+                    m != null -> m.map(conn(a[0]), n, a[3].toInt(), a[4].toInt(), a[5].toInt())
+                    else -> replica?.map(n, a[3].toInt(), a[4].toInt(), a[5].toInt())
+                        ?: arena.map(n, a[3].toInt(), a[4].toInt(), a[5].toInt())
+                }.toLong()
             },
             hf("shm_lock", 6) { _, a ->
                 val n = key(a[1], a[2]); val flags = a[5].toInt()
@@ -383,7 +399,9 @@ class JvmVfsRuntime internal constructor(
                 val n = key(a[1], a[2])
                 locks.shmUnmap(conn(a[0]), n)
                 val r = replica
-                if (r != null) r.unmap(n, a[3].toInt() != 0) else if (a[3].toInt() != 0) arena.dropFile(n)
+                val m = mappedShm
+                if (m != null) m.unmap(conn(a[0]), n, a[3].toInt() != 0)
+                else if (r != null) r.unmap(n, a[3].toInt() != 0) else if (a[3].toInt() != 0) arena.dropFile(n)
                 0L
             },
         )
@@ -712,7 +730,8 @@ class JvmVfsRuntime internal constructor(
         if (!closedFlag.compareAndSet(false, true)) return
         try {
             wasiLock.write { wasi.close() }
-            // §32 닫히지 않은 호스트 파일(비정상 종료 경로) — 참조를 돌려줘야 채널·락이 남지 않는다
+            // §32 닫히지 않은 호스트 파일·매핑(비정상 종료 경로) — 참조를 돌려줘야 채널·락이 남지 않는다
+            mappedShm?.closeAll()
             hostHandles.values.forEach { runCatching { HostFiles.close(it) } }
             hostHandles.clear()
         } finally {
@@ -730,6 +749,8 @@ class JvmVfsRuntime internal constructor(
         internal const val YIELD_ONLY_KEY = -1
         private const val MAX_PAGES = 32768
         private const val ARENA_BYTES = 8 * 1024 * 1024
+        /** 테스트 전용 — nativeLocking arena 크기 (region 소진 검증). null = [ARENA_BYTES]. */
+        @Volatile internal var arenaBytesForTest: Int? = null
         /** memsys5 최소 할당 단위 — 작은 할당은 lookaside 가 받으므로 64B 면 제어 바이트 오버헤드 ~1.5%. */
         private const val FIXED_HEAP_MIN_ALLOC = 64
         // §32 호스트 파일 I/O 결과 코드 (sqlite3.h)

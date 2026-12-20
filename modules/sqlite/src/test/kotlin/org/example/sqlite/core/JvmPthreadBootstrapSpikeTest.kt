@@ -119,7 +119,7 @@ class JvmPthreadBootstrapSpikeTest {
             hf("lock", 4) { i, a -> locks.lock(a[0], cstr(i, a[2]), a[3].toInt()).toLong() },
             hf("unlock", 4) { i, a -> locks.unlock(a[0], cstr(i, a[2]), a[3].toInt()).toLong() },
             hf("check_reserved", 3) { i, a -> locks.checkReserved(a[0], cstr(i, a[2])).toLong() },
-            hf("shm_map", 5) { i, a -> arena.map(cstr(i, a[1]), a[2].toInt(), a[3].toInt(), a[4].toInt()).toLong() },
+            hf("shm_map", 6) { i, a -> arena.map(cstr(i, a[2]), a[3].toInt(), a[4].toInt(), a[5].toInt()).toLong() },
             hf("shm_lock", 6) { i, a -> locks.shmLock(a[0], cstr(i, a[2]), a[3].toInt(), a[4].toInt(), a[5].toInt()).toLong() },
             hf("shm_unmap", 4) { i, a ->
                 val n = cstr(i, a[2]); locks.shmUnmap(a[0], n)
