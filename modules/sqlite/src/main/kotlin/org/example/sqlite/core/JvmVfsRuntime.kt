@@ -74,6 +74,8 @@ class JvmVfsRuntime internal constructor(
      * 커넥션별 메모리 모드 전용 (이 메모리를 다른 스레드가 동시에 만질 일이 없어야 한다).
      */
     val singleThreaded: Boolean = false,
+    /** §32 네이티브 호환 락 (opt-in) — [SqliteOptions.nativeLocking]. */
+    val nativeLocking: Boolean = false,
 ) : AutoCloseable {
 
     @JvmOverloads

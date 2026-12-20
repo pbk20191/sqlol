@@ -67,6 +67,9 @@ enum class TempStore {
  * @param attachDirs `ATTACH` 를 허용할 호스트 디렉터리 (§24). guest 경로가 호스트 절대 경로와 같아서
  *   `ATTACH '/abs/dir/other.db' AS o` 처럼 쓴다. 기본은 DB 파일이 있는 디렉터리(guest `/db`)만. 붙인 파일도 소유권을 거치므로
  *   다른 DataSource 가 연 파일은 ATTACH 가 실패하고(SQLITE_BUSY), ATTACH 해 둔 동안엔 그 파일을 따로 열 수 없다.
+ * @param nativeLocking 네이티브 SQLite(unix VFS)와 같은 fcntl 바이트 락·같은 `-shm` 파일(mapped wal-index)로 다른 프로세스
+ *   (네이티브 `sqlite3`·다른 JVM)와 같은 DB 를 동시에 쓴다 (§32). WAL 전용, JVM 페이지 캐시는 꺼진다. Windows·
+ *   [MemoryMode.PER_CONNECTION_NO_THREADS] 와는 같이 못 쓴다. 기본값은 시스템 속성 `sqlol.nativeLocking`, 없으면 false.
  */
 data class SqliteOptions @JvmOverloads constructor(
     val tempStore: TempStore = TempStore.DISK,
@@ -78,10 +81,14 @@ data class SqliteOptions @JvmOverloads constructor(
     val attachDirs: List<java.nio.file.Path> = emptyList(),
     val linearMemory: LinearMemory? = null,
     val memoryMode: MemoryMode = MemoryMode.default(),
+    val nativeLocking: Boolean = java.lang.Boolean.getBoolean("sqlol.nativeLocking"),
 ) {
     init {
         require(cacheSizeKiB == null || cacheSizeKiB > 0) { "cacheSizeKiB must be > 0" }
         require(fixedHeapMiB == null || fixedHeapMiB in 1..1024) { "fixedHeapMiB must be in 1..1024" }
         require(yieldEveryOps >= 0) { "yieldEveryOps must be >= 0" }
+        require(!(nativeLocking && memoryMode == MemoryMode.PER_CONNECTION_NO_THREADS)) {
+            "nativeLocking 은 PER_CONNECTION_NO_THREADS 와 같이 쓸 수 없다 (원자 연산 없는 모듈 — 다른 프로세스와 wal-index 를 나눌 수 없음)"
+        }
     }
 }

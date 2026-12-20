@@ -34,13 +34,13 @@ class SqliteDataSource @JvmOverloads constructor(
 ) : AutoCloseable {
 
     private val handle: RuntimeHandle =
-        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads, options.yieldEveryOps, options.attachDirs, options.linearMemory, options.memoryMode)
+        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.guestThreads, options.yieldEveryOps, options.attachDirs, options.linearMemory, options.memoryMode, options.nativeLocking)
     internal val rt: JvmVfsRuntime get() = handle.rt
     private val connections = ConcurrentHashMap.newKeySet<SqliteConnection>()
     private val closed = AtomicBoolean(false)
 
     init {
-        rt.pageCache.enabled = options.jvmPageCache
+        rt.pageCache.enabled = options.jvmPageCache && !options.nativeLocking
     }
 
     /** 커넥션 생성 — 워커를 그때그때 spawn (open+WAL+warmup 완료 후 반환). */
@@ -201,7 +201,13 @@ class SqliteDataSource @JvmOverloads constructor(
             attachDirs: List<Path> = emptyList(),
             linearMemory: LinearMemory? = null,
             memoryMode: MemoryMode = MemoryMode.default(),
+            nativeLocking: Boolean = false,
         ): RuntimeHandle {
+            if (nativeLocking) {
+                if (System.getProperty("os.name").orEmpty().startsWith("Windows"))
+                    throw UnsupportedOperationException("nativeLocking 은 Windows 를 지원하지 않는다 (POSIX fcntl 락 전제)")
+                require(!memoryMode.singleThreaded) { "nativeLocking 은 PER_CONNECTION_NO_THREADS 와 같이 쓸 수 없다" }
+            }
             val ownerLock = DbOwnerLock.acquire(hostDir, fileName)
             var tmpFs: java.nio.file.FileSystem? = null
             try {
@@ -215,7 +221,7 @@ class SqliteDataSource @JvmOverloads constructor(
                 val mem = linearMemory ?: memoryMode.defaultLinearMemory()
                 // §27 커넥션별: 모든 런타임이 같은 SharedVfs(락·wal-index 원본·페이지 캐시·파일 소유자)를 쓴다
                 val shared = if (memoryMode.perConnection) SharedVfs() else null
-                fun newRt() = JvmVfsRuntime(preopens, fixedHeapMiB * 1024 * 1024, guestThreads, yieldEveryOps, shared, mem, memoryMode.singleThreaded)
+                fun newRt() = JvmVfsRuntime(preopens, fixedHeapMiB * 1024 * 1024, guestThreads, yieldEveryOps, shared, mem, memoryMode.singleThreaded, nativeLocking)
                 val rt = newRt()
                 val mainFile = hostDir.resolve(fileName)
                 try {
