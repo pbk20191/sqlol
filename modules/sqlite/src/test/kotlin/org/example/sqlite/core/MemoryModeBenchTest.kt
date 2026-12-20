@@ -34,9 +34,9 @@ class MemoryModeBenchTest {
         return r
     }
 
-    private fun bench(mode: MemoryMode): List<String> {
+    private fun bench(mode: MemoryMode, lm: LinearMemory? = null): List<String> {
         val out = ArrayList<String>()
-        SqliteDataSource(Files.createTempDirectory("mm"), "m.db", SqliteOptions(memoryMode = mode)).use { ds ->
+        SqliteDataSource(Files.createTempDirectory("mm"), "m.db", SqliteOptions(memoryMode = mode, linearMemory = lm)).use { ds ->
             ds.getConnection().use { c ->
                 c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, w INTEGER, k INTEGER, pad TEXT)")
                 c.execute("CREATE TABLE big(x, pad)")
@@ -101,8 +101,11 @@ class MemoryModeBenchTest {
     @Test
     fun `메모리 모드 비교`() {
         assumeTrue(System.getProperty("sqlol.bench") == "true")
-        val modes = MemoryMode.entries
-        modes.forEach { bench(it) }   // 워밍업
-        for (m in modes) println("[mode $m] " + bench(m).joinToString(" | "))
+        // 셀 = 모드[:메모리], `-Dsqlol.benchCells=SHARED:HEAP,PER_CONNECTION` (없으면 세 모드의 기본 메모리)
+        val cells = (System.getProperty("sqlol.benchCells")?.split(',') ?: MemoryMode.entries.map { it.name })
+            .map { c -> c.split(':').let { MemoryMode.valueOf(it[0]) to it.getOrNull(1)?.let(LinearMemory::valueOf) } }
+            .filter { (m, _) -> !(java.lang.Boolean.getBoolean("sqlol.nativeLocking") && m.singleThreaded) }
+        cells.forEach { (m, lm) -> bench(m, lm) }   // 워밍업
+        for ((m, lm) in cells) println("[mode $m ${lm ?: "기본"} native=${java.lang.Boolean.getBoolean("sqlol.nativeLocking")}] " + bench(m, lm).joinToString(" | "))
     }
 }

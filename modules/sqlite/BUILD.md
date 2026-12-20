@@ -1826,3 +1826,53 @@ NT 는 SHARED 범위 전체를 `LockFileEx` shared). Java `FileChannel.lock` 이
   Windows CLI: `winget install SQLite.SQLite` (3.55.0).
 - 전체 (Windows 11, JDK 25): 기본 sqlite 195 / jdbc 473, opt-in SHARED 195 / 473, opt-in PER_CONNECTION 195 / 473 — 실패 0.
   건너뜀: 기본 21 (벤치 17 + spike 4), opt-in 은 거기에 설계상 해당 없음(NO_THREADS 거부·JVM 페이지 캐시 꺼짐) 2~5. **POSIX 재검증 필요**.
+
+## §35. 리서치 — 모드 통합 방향 (스레드 빌드 하나, 커넥션별, 네이티브 호환 shm, 페이지 캐시, 힙 메모리) (2026-12-20)
+
+목표 (사용자): ① 스레드 빌드 하나로 (no-threads 는 인터럽트 방식만 남김) ② 커넥션별이 정말 유의미하면 채택 ③ wal/shm 을 다른 SQLite
+바이너리와 호환 ④ 페이지 캐시가 빠지는 경로 수정 ⑤ JVM 안 전용 다중 커넥션 wal/shm 최적화는 옵션으로 ⑥ 메모리는 가능하면 JVM 힙.
+
+**측정** (`MemoryModeBenchTest`, Windows 11 4코어, JDK 25, 힙 2g, 셀 = `-Dsqlol.benchCells`, 실행마다 워밍업 1회 후 1회 — 동시 부하 숫자는
+실행 간 ±50% 흔들림, 점 조회·열기는 안정)
+| 셀 | 점 조회 | 4w+4r 쓰기 / 읽기 | 1w+8r 쓰기 / 읽기 |
+|---|---|---|---|
+| SHARED DIRECT, WASI I/O | 269~361µs | 3.4~3.8k / 82~113k | 3.7~4.6k / 79~83k |
+| SHARED HEAP, WASI I/O | 268~387µs | 4.1~7.6k / 112~129k | 3.1~4.7k / 86~105k |
+| PER_CONNECTION HEAP, WASI I/O | 282~368µs | 1.5~6.7k / 73~93k | 3.7~4.4k / 123~188k |
+| PER_CONNECTION_NO_THREADS HEAP, WASI I/O | 275~370µs | 4.3~4.7k / 61~69k | 3.9~6.1k / 128~136k |
+| SHARED HEAP, **호스트 I/O** (락은 JVM 안만, 실험 토글) | **16~17µs** | 4.5~8.7k / 36~48k | 4.3~4.4k / 39~43k |
+| PER_CONNECTION HEAP, 호스트 I/O | **17~19µs** | 4.1~4.6k / 31~40k | 3.6k / 34~45k |
+| SHARED DIRECT, nativeLocking | 22~23µs | 3.9~8.9k / 34~38k | 3.5~5.2k / 30~32k |
+| SHARED HEAP, nativeLocking | 25~26µs | 4.3~5.7k / 39~45k | 5.3k / 30~35k |
+| PER_CONNECTION HEAP, nativeLocking | 44~46µs | 6.5k / 43~55k | 6.1~6.5k / 41~42k |
+
+**발견**
+1. **Windows 의 WASI 파일 경로가 점 조회를 16배 느리게 한다** (270µs vs 17µs). §27 의 POSIX 측정(17µs)과 호스트 I/O 숫자가 같다 →
+   endive WASI 의 Windows 경로(속성 대체 `BasicFileAttributes` 등) 비용으로 추정, 프로파일 미확인. os_jvm.c 의 호스트 I/O(`gNative`)는 이미
+   있고 **락과 독립**(`jvm_set_native_locking` 은 메인 DB/WAL 의 I/O 경로만 바꾼다) → C 재빌드 없이 모든 모드에서 켤 수 있다.
+2. **호스트 I/O 경로엔 JVM 페이지 캐시가 없다** (`jRead` 의 `HF(f)` 가 `pc_*` 앞에서 리턴) + 파일당 I/O 직렬화(`Entry.io`) → 동시 읽기
+   2.5~5배 낮다 (WASI+캐시 80~190k vs 30~55k q/s). = "페이지 캐시 깨진 경로". 캐시를 Kotlin `f_read` 에 두면 C 변경 없음.
+   다른 프로세스와의 일관성은 wal-index 로 판정 가능: 메인 DB 는 체크포인트(백필)로만 바뀌고, 백필은 모든 reader 의 read mark 이하 프레임만
+   쓴다 → 그 reader 들은 그 페이지를 WAL 에서 읽는다. 그래서 read 슬롯을 잡을 때 매핑된 헤더의 (salt1, salt2, nBackfill) 가 마지막 본 값과
+   다르면 DB 캐시 세대 증가(전체 무효화), salt 가 바뀌면 WAL 캐시도. WAL 프레임은 salt 가 같은 동안 커밋된 오프셋이 다시 쓰이지 않는다.
+3. **NO_THREADS 전문화의 이득이 없다** (이 기계에서 잡음 안). AOT 머신 한 벌(압축 ~0.95MB)·wasm 2MB 를 지울 수 있다. 남길 것 = main 인스턴스에서
+   직접 실행 + 인터럽트 플래그 직접 쓰기 (child 인스턴스 생략 → 커넥션별 열기 비용·메모리 감소). 스레드 빌드에서 뮤텍스 비용이 문제면
+   커넥션별 런타임에 `SQLITE_CONFIG_MULTITHREAD`(코어 뮤텍스 유지, 커넥션 뮤텍스 끔 — 보조 정렬 스레드 안전) 후보.
+4. **SHARED + HEAP 이 더는 무너지지 않는다**: §26 의 8r 붕괴(24k → 0.85k)는 줄무늬 락 HeapMemory 시절. §31 이후 HEAP = `SegmentPage`(힙
+   `long[]`, VarHandle 원자 연산 락 없음) → SHARED 에서도 DIRECT 와 같거나 낫다. **모든 모드 기본을 HEAP 으로** 해도 된다. 힙 밖에 남는 건
+   nativeLocking 의 `-shm` 매핑(≤ 8MiB) 뿐 — 다른 프로세스와 공유하려면 피할 수 없다.
+5. **커넥션별의 이득은 이 기계에선 아직 판정 불가**: 쓰기는 잡음 범위, 1w+8r 읽기만 커넥션별이 높다(WASI+캐시 123~188k vs 86~105k).
+   nativeLocking 에선 커넥션별 점 조회가 2배 느리다(45 vs 25µs, 호스트 I/O 만 켜면 17µs 로 같음 → 커넥션별 + 매핑/프로세스 락 쪽 비용, 미조사).
+   비용: 열기 ~2배(4~6ms), 커넥션당 힙 ~4.7MiB(닫으면 0). 장점: 닫으면 메모리 회수, 확장·오염 격리. → 아래 ③ 뒤 3~5회 중앙값으로 재판정.
+
+**제안 구조** (통합 순서)
+① 스레드 빌드 하나 — `JvmVfsModuleSt`·`sqlite3-jvm-st.wasm`·`PER_CONNECTION_NO_THREADS` 제거(옛 이름은 PER_CONNECTION 별칭으로 남길지 결정).
+   커넥션별 런타임은 main 직접 실행 + 플래그 인터럽트.
+② 메인 DB/WAL I/O 는 항상 호스트 I/O (WASI 는 임시·ATTACH 밖 파일만) + JVM 페이지 캐시를 `f_read`/`f_write` 로 옮기고 wal-index 세대 판정,
+   `Entry.io` 직렬화 → 읽기 fd 줄무늬.
+③ wal-index 백엔드 하나 = "region 쌍 → `Page` 를 각 런타임 `PagedMemory` 에 `replacePage`": 페이지 출처만 다르다 —
+   JVM 전용(옵션, 기본) = 파일별 공유 **힙 `SegmentPage`** (같은 Page 객체를 모든 런타임에 꽂음 → 복사·병합 없음, `ShmArena`·`ShmReplica`/`ShmHub`·
+   `shm_barrier`·`jvm_set_shm_sync` 제거), 네이티브 호환 = `-shm` 매핑 페이지(지금 `MappedShm`). 락은 `JvmVfsLocks` + (네이티브면) `ProcessLocks`.
+   C2 주의(§32): HEAP 메모리에 힙 SegmentPage 를 꽂는 건 같은 백킹이라 프로필이 갈라지지 않는다.
+④ 옵션 축 정리: `memoryMode = SHARED | PER_CONNECTION`, `locking = JVM | NATIVE` (지금 `nativeLocking`), `linearMemory` 기본 HEAP.
+⑤ 3~5회 중앙값 + POSIX 에서 재측정 → 커넥션별 기본 채택 여부 판정.
