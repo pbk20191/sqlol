@@ -257,7 +257,7 @@ class JvmVfsRuntime internal constructor(
     private val wasi: WasiPreview1 = WasiPreview1.builder()
         .withOptions(
             WasiOptions.builder()
-                .inheritSystem()
+                .inheritSystemStreams()
                 .withRandom(ThreadLocalRandom.current())
                 .apply { preopens.forEach { (guest, host) -> withDirectory(guest, host) } }
                 .build()
@@ -734,10 +734,9 @@ class JvmVfsRuntime internal constructor(
     val isClosed: Boolean get() = closedFlag.get()
 
     /**
-     * `path_readlink` 우회 — endive 1.1.0 은 링크 대상의 **마지막 이름만** 돌려준다 (`link.getFileName()`). 그러면 SQLite
-     * `unixFullPathname` 이 `sub/up.db -> ../a.db` 를 `/db/sub/a.db` 로 풀어 엉뚱한 새 DB 를 만든다. 원래 링크 내용을 돌려준다:
-     * 상대 경로는 그대로 (SQLite 가 guest 공간에서 풀고, 샌드박스는 열 때 WASI 가 지킨다), 호스트 절대 경로는 preopen 안이면 guest 절대
-     * 경로로, 밖이면 그대로 (guest 에서 열리지 않음 = 안전한 실패). 성공 경로만 다루고 오류(errno)는 원래 구현에 맡긴다 (null).
+     * `path_readlink` 보강 — 링크 대상이 **preopen 안의 호스트 절대 경로**면 guest 절대 경로로 바꿔 돌려준다
+     * (`abs.db -> /host/dir/a.db` 를 `/db/a.db` 로). 그 밖(상대 경로, preopen 밖, 오류)은 endive 원래 구현 (null).
+     * endive 1.1.0 은 링크 대상의 마지막 이름만 돌려줘(§32) 상대 경로까지 여기서 다뤘지만, 1.3.1 은 링크 전체를 '/' 구분자로 돌려준다 (§33).
      * dirFd: wasi-libc 의 readlink 는 preopen fd(3 부터, [preopens] 순서 = endive 의 LinkedHashMap 순서) + 상대 경로로 부른다.
      */
     private fun readlink(inst: Instance, a: LongArray): LongArray? {
@@ -749,14 +748,12 @@ class JvmVfsRuntime internal constructor(
         val path = dir.resolve(raw).normalize()
         if (!path.startsWith(dir)) return null
         val target = try { java.nio.file.Files.readSymbolicLink(path) } catch (_: Exception) { return null }
-        // guest 구분자는 '/' 뿐 — Windows 호스트의 '\' 를 바꾼다 (안 바꾸면 `..\a.db` 가 이름 하나로 읽힌다)
-        fun guest(p: Path) = p.toString().replace(p.fileSystem.separator, "/")
-        val out = if (!target.isAbsolute) guest(target) else {
-            val t = target.normalize()
-            preopens.entries.firstOrNull { t.startsWith(it.value.toAbsolutePath().normalize()) }
-                ?.let { (g, h) -> g.trimEnd('/') + "/" + guest(h.toAbsolutePath().normalize().relativize(t)) }
-                ?: guest(t)
-        }
+        if (!target.isAbsolute) return null
+        val t = target.normalize()
+        val (g, h) = preopens.entries.firstOrNull { t.startsWith(it.value.toAbsolutePath().normalize()) } ?: return null
+        // guest 구분자는 '/' 뿐 — Windows 호스트의 '\' 를 바꾼다
+        val rel = h.toAbsolutePath().normalize().relativize(t)
+        val out = g.trimEnd('/') + "/" + rel.toString().replace(rel.fileSystem.separator, "/")
         val bytes = out.toByteArray(Charsets.UTF_8)
         val used = minOf(bytes.size, a[4].toInt())
         m.write(a[3].toInt(), bytes, 0, used)

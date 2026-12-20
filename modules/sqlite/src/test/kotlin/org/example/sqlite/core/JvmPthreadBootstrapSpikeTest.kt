@@ -106,7 +106,7 @@ class JvmPthreadBootstrapSpikeTest {
         val errors = ConcurrentLinkedQueue<Throwable>()
         val bodies = ConcurrentHashMap<Int, (JvmVfsModule_ModuleExports) -> Unit>()
 
-        val optsB = WasiOptions.builder().inheritSystem()
+        val optsB = WasiOptions.builder().inheritSystemStreams()
         preopens.forEach { (g, h) -> optsB.withDirectory(g, h) }
         val wasi = WasiPreview1.builder().withOptions(optsB.build()).build()
 
