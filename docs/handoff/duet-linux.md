@@ -87,3 +87,26 @@ A 와 같은 세 세트(기본·`-Dsqlol.locking=NATIVE`·`-Dsqlol.memoryMode=SH
   이제 C 에서 말한 멈춤은 나오지 않아야 한다 — 나오면 스레드 덤프를 남겨 달라 (그게 가장 중요한 결과).
 - D 로 wasm 을 재빌드하면 생성 클래스가 다시 만들어지므로 `disableInterruptPolling` 이 그대로 통과하는지(빌드 실패 없이) 확인.
 - Windows 수: sqlite 219 · jdbc 484 · Spring 3 (JDK 25·21, NATIVE), 실패 0.
+
+---
+
+# 3차 (2026-12-20) — §51 (파일마다 조정 상태 하나, 런타임은 커넥션 옵션대로)
+
+2차(9b0d4da, §50 strip·재현 빌드)는 `native-locking` 에 merge 됐다 (`e97832a`) — rebase 는 필요 없다. `duet/linux-verify` 를
+그 커밋으로 맞춰 두었으니 `git pull` (fast-forward) 하면 된다. 결과는 `duet-linux-results.md` 에 "3차" 절로.
+
+## F. §51 Linux 검증
+
+세 세트(기본·NATIVE·SHARED) + JDK 21. Windows 수: sqlite 221 · jdbc 484 · Spring 3, 실패 0 (merge 뒤 strip 된 wasm 으로).
+§51 에서 바뀐 것: `SharedVfs` 가 모든 메모리 모드에서 파일마다 하나가 되고, 공유 모드 런타임도 그것을 쓴다. 특히 볼 것:
+- `MixedRuntimeTest` — 공유/커넥션별 × HEAP/DIRECT 네 설정이 한 파일에 동시에 쓰고 읽는다 (합계 불변·integrity_check).
+  NATIVE 락에서는 POSIX fcntl 의 "fd 하나 닫으면 그 프로세스의 락이 다 풀림" 규칙과 부딪히지 않는지가 핵심 —
+  런타임이 여럿이어도 락은 `SharedVfs.locks` 하나(+`ProcessLocks` 하나)를 거쳐야 한다. 반복해서(`--rerun` 10회 정도) 돌려 달라.
+- jdbc `SqlolOptionsTest` "같은 파일 - 런타임 옵션은 커넥션마다 달라도 되고…"
+- 기본 모드의 벤치 1~2개를 2차와 비교 (공유 모드 런타임의 락·wal-index 가 이제 SharedVfs 를 거친다 — 회귀가 없어야 한다).
+
+## G. (선택) SHARED 1w+8r 쓰기 굶음
+
+1차에서 본 SHARED 모드 1 writer + 8 readers 의 쓰기 ~700 tx/s 굶음 — 원인 후보를 좁힐 자료: writer 가 기다리는 곳
+(스레드 덤프 몇 장 — `PagedMemory.await`/`JvmVfsLocks`/`dbGate` 중 어디인지), PER_CONNECTION 같은 조건과의 비교.
+고치지는 말고 자료만 — Windows 쪽에서 본다.
