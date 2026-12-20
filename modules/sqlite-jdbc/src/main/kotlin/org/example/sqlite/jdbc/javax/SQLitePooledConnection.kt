@@ -118,7 +118,11 @@ class SQLitePooledConnection internal constructor(physicalConn: SQLiteConnection
                                 throw SQLException("Connection is closed")
                             }
 
-                            return method.invoke(physicalConn, *(args ?: emptyArray()))
+                            try {
+                                return method.invoke(physicalConn, *(args ?: emptyArray()))
+                            } catch (ex: InvocationTargetException) {
+                                throw ex.cause!!   // 리플렉션 포장을 벗겨야 아래의 SQLException 처리(오류 이벤트)가 본다
+                            }
                         } catch (e: SQLException) {
                             if ("database connection closed"
                                 == e.message

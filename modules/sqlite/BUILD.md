@@ -2052,3 +2052,62 @@ NATIVE 락은 세 셀 모두 쓰기 4.3~5.9k tx/s·읽기 76~108k q/s — 프로
   HEAD 에 없는 커밋이 있던 `wasmgc-bridge`(정적 링크 확장 `bcba2d7`, 리뷰 수정 `6a201bc`)·`dummy_wip`(§14 대안선 33커밋)는
   `archive/wasmgc-bridge`·`archive/dummy_wip` 태그로 보관 후 삭제.
 - 검증 (Windows 11): sqlite 201 (JDK 25·21) / jdbc 473 (JDK 25·21) / Spring 3, `-Dsqlol.locking=NATIVE` sqlite 201 / jdbc 473.
+
+## §48. 회귀 수정 이식 (archive/wasmgc-bridge `6a201bc`) + JDBC 의 sqlol 옵션 (2026-12-20)
+
+`6a201bc`(리뷰 수정) 의 회귀 테스트를 먼저 옮겨 HEAD 에서 실제로 재현되는 것만 고쳤다.
+
+| 테스트 | HEAD 에서 | 수정 |
+|---|---|---|
+| `BusyRetryTest` | 단일 문장 BUSY 재시도 47 초, 다중 문장이 BUSY 에서 앞 문장까지 다시 실행 | `RetryPolicy.WINDOW_MS`(1 초) 마감 창, 트랜잭션 안(autocommit off)이면 재시도 안 함, 다중 문장(`exec`)은 재시도 없음 |
+| `MemoryWaitNotifyTest` | 늦게 온 대기자가 앞선 notify 를 가로챔 (0, 기대 2) | `PagedMemory` 대기 상태에 `generation` (도착 뒤 깨움만 가져감) + 비면 맵에서 제거(`dead`) + 포화 마감. `lock(addr)` 은 지우지 않는 별도 맵 |
+| `CallbackExceptionTest` | 콜백 예외가 wasm 을 넘어 메모리 범위 밖 접근 | jdbc `WorkerDB`: busy·progress·commit·rollback·update·collation 콜백을 `guarded` 로 감싸 오류를 보관 → 호출 끝에 SQLException. 중첩 UDF 호출 상태 저장·복원 |
+| `FileUriTest` | `file:` 이 작업 디렉터리 상대 경로로 (`InvalidPathException` on Windows) | jdbc `openDB` 에서 URI 해석: 퍼센트 디코딩, `file://`(빈·localhost 호스트), Windows `/C:/`, `mode=memory`·`mode=ro` |
+| `WalIndexReuseTest` | 통과 (§41 로 이미 해결) | — |
+| `GcCollectReentryTest` | 중첩 `queryGc` 가 null 참조 trap | **wasm 재빌드 필요** (gc_collect 누적기 스택·`gc_abort`, `sqlite_gc_bridge.wat`) → `@Disabled`, Duet 핸드오프 B |
+
+함께 옮긴 것 (테스트 없이 코드 리뷰로):
+- `SqliteWorker.interrupt()` 를 `dbGate` 락 아래로 (닫는 중 해제된 db 에 interrupt 금지), `stop()` 은 진행 중 문장을 1 초 기다리고
+  interrupt 후 60 초. 멈추지 못하면 `closed` 를 되돌리고 던진다 — `SqliteConnection`·`WorkerDbPort`·`SqliteDataSource`·`SqliteWal`
+  의 `close()` 도 실패하면 런타임을 닫지 않고 다시 close 할 수 있게 (전엔 실행 중인 워커 밑의 런타임을 닫았다).
+- `SqliteWal.open(..., options)` (`@JvmOverloads`), `readers >= 1`, 워커마다 `cacheSizeKiB`. 옵션→런타임 변환은
+  `openRuntimeHandle(dir, name, options)` 하나로 (`jvmPageCache` 포함).
+- `JvmVfsRuntime` 생성 실패 시 WASI·자체 실행기 정리. malloc 0 → SQLITE_NOMEM (SQL 버퍼·scratch). 집계 `xInverse` 의 aggSet 실패도 오류로.
+- jdbc: 실제 경로(`toRealPath`)로 런타임 공유 키, `SQLitePooledConnection` 이 `InvocationTargetException` 을 벗겨 오류 이벤트를 낸다,
+  열기 실패의 원인이 SQLException 이면 그대로 (전엔 "Error opening connection" 으로 덮었다).
+
+### JDBC 에서 sqlol 옵션 — `sqlol.*`
+
+URL `jdbc:sqlite:/data/app.db?sqlol.memoryMode=SHARED&sqlol.locking=NATIVE` 또는 Properties 같은 키 (Properties 가 이긴다).
+키: `memoryMode`·`locking`·`linearMemory`·`tempStore`·`fixedHeapMiB`·`yieldEveryOps`·`jvmPageCache`·`attachDirs`
+(경로 구분자)·`executor`(ExecutorService 객체 — Properties 로만, `SQLiteConfig.setSqlolExecutor`). 대소문자 무관.
+모르는 키·잘못된 값은 SQLException (오타가 조용히 기본값이 되지 않게). `cacheSizeKiB` 는 받지 않는다 — 커넥션마다 거는
+PRAGMA 라 드라이버의 `cache_size` 로 (안내 메시지와 함께 SQLException).
+
+같은 JVM 에서 한 파일은 런타임(SqliteDataSource) 하나를 공유한다. `locking=NATIVE` 도 다른 **프로세스**(네이티브 sqlite3·다른 JVM)
+와의 호환용이다: 같은 JVM 의 런타임 둘은 JDK 파일 락이 JVM 단위(`OverlappingFileLockException`)이고 POSIX fcntl 락은 fd 하나만
+닫혀도 프로세스 전체가 풀리므로 서로 조정되지 않는다 (네이티브 SQLite 가 프로세스 전역 inode 표로 막는 것; 한 프로세스에 SQLite
+두 벌이 링크된 것과 같은 위험). `DbOwnerLock` 이 JVM 안의 두 번째 런타임을 모드와 상관없이 거부하는 이유.
+
+그래서 옵션은 파일당 하나: 첫 커넥션의 옵션으로 만들고, 뒤 커넥션이 **지정한** 옵션이 다르면 SQLException (열린 옵션과
+"빼면 합류" 안내 포함), 지정하지 않으면 합류. `executor` 는 비교하지 않는다 (객체 동일성 — 먼저 연 쪽 것을 쓴다).
+다 닫힌 뒤엔 새 옵션으로 열린다. 테스트 `SqlolOptionsTest`.
+남는 한계: 결과가 여는 순서에 달려 있다 (맨 URL 이 먼저 열면 기본값 런타임이 생겨 옵션을 지정한 쪽이 거절된다).
+다음 단계로 SharedVfs(락·wal-index·페이지 캐시)를 파일당 하나로 두고 런타임은 커넥션 옵션대로 만들어 그 위에 붙이면
+`locking`·`jvmPageCache` 만 파일 단위로 남고 나머지는 커넥션마다 달라도 된다.
+
+### BUSY 창이 드러낸 것
+
+JDK 21 전체 실행에서 `JvmPageCacheTest`(쓰기 2 + 읽기 4 + 60 트랜잭션마다 `wal_checkpoint(RESTART)`)가 `BEGIN IMMEDIATE` 의
+BUSY 로 실패했다 — 한 번의 시도가 busy_timeout(5초)을 다 쓰고 5.4초 (오류 메시지에 시도 수·경과 시간을 넣었다).
+RESTART 체크포인트가 읽기들이 빠질 때까지 쓰기 락을 쥐고 기다리는 것으로, 네이티브 SQLite 도 같은 상황에서 BUSY 다.
+전에는 200회 × busy_timeout 재시도가 가려 줬다. 같은 구조인 `FixedHeapTest` 도 JDK 25 에서 같은 식으로 실패 — 두 테스트의
+쓰기가 앱처럼 BUSY 에서 다시 하도록 고쳤다 (나머지 경합 테스트는 이미 `retry` 헬퍼를 쓴다).
+
+그 실패 뒤 테스트가 **멈췄다** (17 분): 실패 후 `pool.shutdownNow()` 가 wasm 안에서 문장을 돌던 읽기 스레드를 인터럽트 →
+endive 가 `WasmInterruptedException` 으로 게스트 프레임을 풀어 sqlite 뮤텍스가 잠긴 채 남음 → `ds.close()` 의 `sqlite3_finalize`
+가 그 뮤텍스를 영원히 기다림 (jstack: `PagedMemory.await` 하나뿐, 쥔 스레드 없음). 이번 변경 전부터 있던 위험이다 —
+후속: wasm 밖으로 예외가 빠져나간 런타임을 "오염"으로 표시하고 닫을 때 게스트를 부르지 않고 버린다 (커넥션별 모드는 그 메모리만,
+공유 모드는 런타임 전체).
+
+검증 (Windows 11): sqlite 211 (JDK 25·21) / jdbc 481 (JDK 25·21) / Spring 3, `-Dsqlol.locking=NATIVE` sqlite 211 / jdbc 481 — 실패 0.

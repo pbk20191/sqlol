@@ -286,6 +286,16 @@ class SQLiteConfig @JvmOverloads constructor(private val pragmaTable: Properties
      * 
      * @return The property object.
      */
+    /** sqlol 옵션 (§48, [SqlolProperties]) — `sqlol.*` 키가 없으면 null (= 지정 안 함). */
+    @Throws(java.sql.SQLException::class)
+    fun sqlolOptions(): org.example.sqlite.core.SqliteOptions? = SqlolProperties.parse(pragmaTable)
+
+    /** 정렬 보조 스레드·NATIVE `-shm` 매핑 실행기 ([org.example.sqlite.core.SqliteOptions.executor]) — URL 로는 줄 수 없어 객체로. */
+    fun setSqlolExecutor(executor: java.util.concurrent.ExecutorService?) {
+        val k = SqlolProperties.PREFIX + "executor"
+        if (executor == null) pragmaTable.remove(k) else pragmaTable[k] = executor
+    }
+
     fun toProperties(): Properties {
         pragmaTable.setProperty(Pragma.OPEN_MODE.pragmaName, openModeFlags.toString())
         pragmaTable.setProperty(

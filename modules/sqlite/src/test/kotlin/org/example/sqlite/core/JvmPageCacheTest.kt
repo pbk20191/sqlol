@@ -83,7 +83,10 @@ class JvmPageCacheTest {
                             val rnd = java.util.Random(w.toLong())
                             repeat(300) { i ->
                                 val a = rnd.nextInt(2000) + 1; val b = rnd.nextInt(2000) + 1; val amt = rnd.nextInt(50)
-                                con.execute("BEGIN IMMEDIATE")
+                                // RESTART 체크포인트는 읽기 4개가 빠질 때까지 쓰기 락을 쥐고 busy_timeout(5초)을 다 쓸 수 있다 (JDK 21 에서 실측 5.4초).
+                                // §48 부터 BUSY 는 그 시간을 넘으면 그대로 돌아오므로 (네이티브와 같다) 앱이 하듯 다시 한다.
+                                while (runCatching { con.execute("BEGIN IMMEDIATE") }
+                                        .onFailure { if ((it as? SqliteNativeException)?.rc != 5) throw it }.isFailure) Thread.sleep(10)
                                 con.execute("UPDATE acct SET bal = bal - ?, pad = randomblob(1500) WHERE id = ?", amt, a)
                                 con.execute("UPDATE acct SET bal = bal + ?, pad = randomblob(1500) WHERE id = ?", amt, b)
                                 con.execute("COMMIT")

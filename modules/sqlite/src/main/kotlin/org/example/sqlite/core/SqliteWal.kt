@@ -71,13 +71,12 @@ class SqliteWal private constructor(
     /** 워커 종료(in-flight 호출은 per-child 락으로 자연 대기) → 런타임·소유 락·임시 저장소 반납. 멱등. */
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        try {
-            writer.stop()
-            readers.forEach { it.stop() }
-        } finally {
-            ownedRuntimes.forEach { runCatching { it.close() } }
-            handle.close()   // 정리 실패 시에도 소유권은 반납 (잔류 락 방지)
-        }
+        // 워커 하나가 실패해도 나머지는 닫는다 (전엔 writer 가 실패하면 reader 는 건너뛰고 그 밑의 런타임을 닫았다, §48)
+        var err: Throwable? = null
+        (listOf(writer) + readers).forEach { w -> runCatching { w.stop() }.onFailure { e -> if (err == null) err = e else err!!.addSuppressed(e) } }
+        if (err != null) { closed.set(false); throw err!! }   // 실행 중 문장이 끝나지 않았다 — 런타임은 그대로, 다시 close 가능
+        ownedRuntimes.forEach { runCatching { it.close() } }
+        handle.close()
     }
 
     companion object {
@@ -85,8 +84,11 @@ class SqliteWal private constructor(
          * [hostDir]/[fileName] 파일 DB 를 writer 1 + reader [readers] 워커로 연다.
          * 스키마(CREATE TABLE 등)는 생성 후 [exec] 로 만든다.
          */
-        fun open(hostDir: Path, fileName: String, readers: Int = 3): SqliteWal {
-            val h = SqliteDataSource.openRuntimeHandle(hostDir, fileName)
+        @JvmStatic
+        @JvmOverloads
+        fun open(hostDir: Path, fileName: String, readers: Int = 3, options: SqliteOptions = SqliteOptions()): SqliteWal {
+            require(readers >= 1) { "readers must be >= 1 (읽기는 reader 풀에서만 돈다)" }
+            val h = SqliteDataSource.openRuntimeHandle(hostDir, fileName, options)
             val spawned = ArrayList<SqliteWorker>(readers + 1)
             val owned = ArrayList<JvmVfsRuntime>()
             try {
@@ -95,6 +97,7 @@ class SqliteWal private constructor(
                     val crt = h.connectionRuntime()
                     if (crt !== h.rt) owned += crt
                     spawned += crt.newWorker(h.guestPath)
+                    options.cacheSizeKiB?.let { kib -> spawned.last().run("PRAGMA cache_size=-$kib", isQuery = false) }
                 }
             } catch (t: Throwable) {
                 spawned.forEach { runCatching { it.stop() } }

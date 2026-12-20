@@ -334,28 +334,40 @@ internal class JvmVfsRuntime(
     internal val store: Store = Store().addImportValues(buildImports())
     private val importValues: ImportValues = store.toImportValues()
 
-    val main: Instance = Instance.builder(module)
-        .withMachineFactory(machineFactory)
-        .withImportValues(importValues)
-        .withStart(false).withInitialize(true).build()
+    /** 생성 도중 실패하면 이미 만든 WASI(열린 디렉터리)와 자체 실행기를 닫고 다시 던진다 (§48). */
+    private inline fun <T> failClosing(body: () -> T): T =
+        try { body() } catch (t: Throwable) {
+            runCatching { wasi.close() }
+            runCatching { ownedExecutor?.shutdown() }
+            throw t
+        }
+
+    val main: Instance = failClosing {
+        Instance.builder(module)
+            .withMachineFactory(machineFactory)
+            .withImportValues(importValues)
+            .withStart(false).withInitialize(true).build()
+    }
 
     val exports = JvmVfsModule_ModuleExports(main)
 
     init {
-        exports._initialize()
-        if (fixedHeapBytes > 0) {
-            // sqlite3_initialize(= install_jvm_vfs 안의 vfs_register) 전에만 설정 가능
-            val rc = exports.jvmConfigFixedHeap(fixedHeapBytes, FIXED_HEAP_MIN_ALLOC)
-            check(rc == 0) { "memsys5 고정 힙 설정 실패 rc=$rc (${fixedHeapBytes}B)" }
-        }
-        // §37: 메인 DB/WAL I/O 는 모든 모드에서 호스트 채널 (C 이름은 §32 그대로 — 이 export 는 I/O 경로만 바꾼다, 락과 무관).
-        // Windows 에서 WASI 파일 경로는 점 조회 16배 (§35).
-        exports.jvmSetNativeLocking(1)
-        check(exports.installJvmVfs() == 0) { "install_jvm_vfs 실패" }
-        if (fixedHeapBytes > 0) {
-            // 풀의 3/4 에서 soft limit: 넘으면 pcache1 이 새 페이지 대신 LRU 재활용 + sqlite3_release_memory.
-            // (풀 자체가 hard 상한 — memsys5 가 NULL 을 주면 SQLITE_NOMEM.)
-            exports.sqlite3SoftHeapLimit64(fixedHeapBytes.toLong() * 3 / 4)
+        failClosing {
+            exports._initialize()
+            if (fixedHeapBytes > 0) {
+                // sqlite3_initialize(= install_jvm_vfs 안의 vfs_register) 전에만 설정 가능
+                val rc = exports.jvmConfigFixedHeap(fixedHeapBytes, FIXED_HEAP_MIN_ALLOC)
+                check(rc == 0) { "memsys5 고정 힙 설정 실패 rc=$rc (${fixedHeapBytes}B)" }
+            }
+            // §37: 메인 DB/WAL I/O 는 모든 모드에서 호스트 채널 (C 이름은 §32 그대로 — 이 export 는 I/O 경로만 바꾼다, 락과 무관).
+            // Windows 에서 WASI 파일 경로는 점 조회 16배 (§35).
+            exports.jvmSetNativeLocking(1)
+            check(exports.installJvmVfs() == 0) { "install_jvm_vfs 실패" }
+            if (fixedHeapBytes > 0) {
+                // 풀의 3/4 에서 soft limit: 넘으면 pcache1 이 새 페이지 대신 LRU 재활용 + sqlite3_release_memory.
+                // (풀 자체가 hard 상한 — memsys5 가 NULL 을 주면 SQLITE_NOMEM.)
+                exports.sqlite3SoftHeapLimit64(fixedHeapBytes.toLong() * 3 / 4)
+            }
         }
     }
 

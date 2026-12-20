@@ -556,11 +556,37 @@ open class SQLiteDataSource : DataSource {
         private fun openDB(url: String, origFileName: String, props: Properties): org.example.sqlite.jdbc.core.DB {
             val newProps = Properties().also { it.putAll(props) }
             var fileName = extractPragmasFromFilename(url, origFileName, newProps)
+            // `file:` URI (§48, archive/wasmgc-bridge 6a201bc) — 전엔 이름 그대로 호스트 상대 경로로 열어 `./file:/tmp/a.db` 를 만들었다.
+            // 우리 런타임은 URI 를 sqlite 에 넘기지 않으므로 여기서 풀어 둔다: mode=memory·:memory: → 메모리 DB,
+            // mode=ro → 읽기 전용, 그 밖의 URI 매개변수는 무시. 경로는 퍼센트 디코딩.
+            var uriReadOnly = false
+            if (fileName.startsWith("file:")) {
+                val q = fileName.indexOf('?')
+                var path = if (q < 0) fileName.substring(5) else fileName.substring(5, q)
+                val query = if (q < 0) "" else fileName.substring(q + 1)
+                val params = query.split('&').filter { it.isNotEmpty() }.associate {
+                    val kv = it.split('=', limit = 2); kv[0].lowercase() to kv.getOrElse(1) { "" }
+                }
+                if (path.startsWith("//")) {   // file://host/path — 호스트는 비었거나 localhost 만 (sqlite 와 같음)
+                    val slash = path.indexOf('/', 2)
+                    val host = if (slash < 0) path.substring(2) else path.substring(2, slash)
+                    if (host.isNotEmpty() && host != "localhost") throw SQLException("invalid uri authority: $host")
+                    path = if (slash < 0) "" else path.substring(slash)
+                }
+                path = java.net.URLDecoder.decode(path.replace("+", "%2B"), Charsets.UTF_8)
+                // Windows: file:///C:/x → "/C:/x" — 드라이브 문자 앞의 / 는 경로가 아니다
+                if (path.length >= 3 && path[0] == '/' && path[1].isLetter() && path[2] == ':') path = path.substring(1)
+                when (params["mode"]) {
+                    "memory" -> path = ":memory:"
+                    "ro" -> uriReadOnly = true
+                }
+                fileName = if (path.isEmpty()) "" else path
+            }
             val config = SQLiteConfig(newProps)
+            if (uriReadOnly) config.setReadOnly(true)
 
             if (fileName.isNotEmpty() &&
                 fileName != ":memory:" &&
-                !fileName.startsWith("file:") &&
                 !fileName.contains("mode=memory")
             ) {
                 fileName = if (fileName.startsWith(RESOURCE_NAME_PREFIX)) {
@@ -587,8 +613,10 @@ open class SQLiteDataSource : DataSource {
             val isMemory = fileName.isEmpty() || fileName == ":memory:" || fileName.contains("mode=memory")
             val db = try {
                 WorkerDBFactory.create(url, fileName, config, isMemory)
+            } catch (e: SQLException) {
+                throw e   // 원인이 이미 SQLException (예: 잘못된 sqlol.* 옵션, §48) — 그대로 보인다
             } catch (e: Exception) {
-                throw SQLException("Error opening connection").also { it.initCause(e) }
+                throw SQLException("Error opening connection: ${e.message}", e)
             }
             db.open(fileName, config.openModeFlags)
             return db
@@ -639,7 +667,11 @@ open class SQLiteDataSource : DataSource {
 
                 val kvp = parameter.split("=").dropLastWhile { it.isEmpty() }
                 val key = kvp[0].trim().lowercase()
-                if (SQLiteConfig.pragmaSet.contains(key)) {
+                if (key.startsWith(SqlolProperties.PREFIX)) {
+                    // sqlol 옵션 (§48) — Properties 에 같은 키(대소문자 무관)가 있으면 그쪽이 이긴다
+                    if (kvp.size == 1) throw SQLException("Please specify a value for $key in URL $url")
+                    if (prop.keys.none { it.toString().equals(key, ignoreCase = true) }) prop.setProperty(key, kvp[1].trim())
+                } else if (SQLiteConfig.pragmaSet.contains(key)) {
                     if (kvp.size == 1) throw SQLException("Please specify a value for PRAGMA $key in URL $url")
                     val value = kvp[1].trim()
                     if (value.isNotEmpty() && !prop.containsKey(key)) prop.setProperty(key, value)

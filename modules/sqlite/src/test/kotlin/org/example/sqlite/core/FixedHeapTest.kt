@@ -116,7 +116,9 @@ class FixedHeapTest {
                             val rnd = java.util.Random(w.toLong())
                             repeat(200) { i ->
                                 val a = rnd.nextInt(2000) + 1; val b = rnd.nextInt(2000) + 1; val amt = rnd.nextInt(50)
-                                con.execute("BEGIN IMMEDIATE")
+                                // RESTART 체크포인트가 쓰기 락을 busy_timeout 넘게 쥘 수 있다 — BUSY 면 앱처럼 다시 (§48, JvmPageCacheTest 와 같음)
+                                while (runCatching { con.execute("BEGIN IMMEDIATE") }
+                                        .onFailure { if ((it as? SqliteNativeException)?.rc != 5) throw it }.isFailure) Thread.sleep(10)
                                 con.execute("UPDATE acct SET bal = bal - ?, pad = randomblob(1500) WHERE id = ?", amt, a)
                                 con.execute("UPDATE acct SET bal = bal + ?, pad = randomblob(1500) WHERE id = ?", amt, b)
                                 con.execute("COMMIT")

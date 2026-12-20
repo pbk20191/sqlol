@@ -36,8 +36,7 @@ class SqliteDataSource private constructor(
     /** 파일 DB `hostDir/fileName` (WAL). 같은 파일은 프로세스(JVM)마다 DataSource 하나 ([DbOwnerLock], §24). */
     @JvmOverloads
     constructor(hostDir: Path, fileName: String, options: SqliteOptions = SqliteOptions()) : this(
-        openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.executor, options.yieldEveryOps,
-            options.attachDirs, options.linearMemory, options.memoryMode, options.locking == Locking.NATIVE),
+        openRuntimeHandle(hostDir, fileName, options),
         options,
     )
 
@@ -110,12 +109,14 @@ class SqliteDataSource private constructor(
     /** 열려 있는 커넥션을 전부 닫고 런타임을 내린다 (단독 소유 락·임시 FS 반납은 [RuntimeHandle.close]). 멱등. */
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        try {
-            connections.toList().forEach { it.close() }
-            ports.toList().forEach { runCatching { it.close() } }
-        } finally {
-            handle.close()
+        // 커넥션·포트 하나가 실패해도 나머지는 닫는다. 못 닫은 것이 있으면 그 밑의 런타임은 닫지 않고 예외 —
+        // 다시 close 하면 남은 것부터 이어서 닫는다 (§48).
+        var err: Throwable? = null
+        (connections.toList() + ports.toList()).forEach { c ->
+            runCatching { c.close() }.onFailure { e -> if (err == null) err = e else err!!.addSuppressed(e) }
         }
+        err?.let { closed.set(false); throw it }
+        handle.close()
     }
 
     /**
@@ -192,6 +193,12 @@ class SqliteDataSource private constructor(
          * **단독 소유 락([DbOwnerLock]) 선획득** → "/db"(데이터) + "/tmp"(sorter PMA 스필·VACUUM·
          * 임시 테이블) preopen → 파일 선-생성 + WAL 영속화 (동시 생성/wal-index 초기화 경합 방지).
          */
+        /** 옵션 → 런타임. [SqliteDataSource]·[SqliteWal] 이 모두 이리로 와서 옵션이 경로마다 달리 빠지지 않는다 (§48). */
+        internal fun openRuntimeHandle(hostDir: Path, fileName: String, options: SqliteOptions): RuntimeHandle =
+            openRuntimeHandle(hostDir, fileName, options.tempStore, options.fixedHeapMiB ?: 0, options.executor, options.yieldEveryOps,
+                options.attachDirs, options.linearMemory, options.memoryMode, options.locking == Locking.NATIVE,
+            ).also { it.rt.pageCache.enabled = options.jvmPageCache }
+
         internal fun openRuntimeHandle(
             hostDir: Path,
             fileName: String,
@@ -295,7 +302,7 @@ class SqliteConnection internal constructor(
     }
 
     fun cancel() {
-        rt.interruptDb(worker.dbPtr)
+        worker.interrupt()
     }
 
     /** ?-바인딩 prepared statement 생성 — stmt 는
@@ -446,9 +453,13 @@ class SqliteConnection internal constructor(
         statements.clear()
         try {
             worker.stop()
-        } finally {
-            if (ownsRuntime) runCatching { rt.close() }
-            ds.onConnectionClosed(this)
+        } catch (t: Throwable) {
+            // 워커를 못 닫았다(실행 중 문장이 끝나지 않음) — 런타임을 그 밑에서 닫지 않고, DataSource 목록에도 남겨
+            // 나중에 다시 닫을 수 있게 한다 (§48: 전엔 영영 새었다).
+            closed.set(false)
+            throw t
         }
+        if (ownsRuntime) runCatching { rt.close() }
+        ds.onConnectionClosed(this)
     }
 }

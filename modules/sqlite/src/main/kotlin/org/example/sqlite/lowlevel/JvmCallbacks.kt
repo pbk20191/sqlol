@@ -102,7 +102,7 @@ class CallbackEnv internal constructor(
      * 이 인스턴스(= 콜백을 부른 wasm pthread child) 전용 WasmGC 브리지 — 람다 UDF/UDAF 가 인자 디코드와
      * externref 누적기 보관에 쓴다. 지연 생성 (람다 함수를 안 쓰는 커넥션은 비용 0).
      */
-    internal val gc: GcBridge by lazy { GcBridge(x) }
+    internal val gc: GcBridge by lazy(LazyThreadSafetyMode.PUBLICATION) { GcBridge(x) }   // 모니터 없이
 
 
     /**
@@ -147,21 +147,22 @@ class CallbackEnv internal constructor(
 
     fun resultText(ctx: Int, s: String?) {
         if (s == null) return resultNull(ctx)
-        withScratch(s.toByteArray(Charsets.UTF_8)) { p, n -> x.sqlite3ResultText(ctx, p, n, SQLITE_TRANSIENT) }
+        withScratch(ctx, s.toByteArray(Charsets.UTF_8)) { p, n -> x.sqlite3ResultText(ctx, p, n, SQLITE_TRANSIENT) }
     }
 
     fun resultBlob(ctx: Int, b: ByteArray?) {
         if (b == null) return resultNull(ctx)
-        withScratch(b) { p, n -> x.sqlite3ResultBlob(ctx, p, n, SQLITE_TRANSIENT) }
+        withScratch(ctx, b) { p, n -> x.sqlite3ResultBlob(ctx, p, n, SQLITE_TRANSIENT) }
     }
 
     fun resultError(ctx: Int, msg: String) {
-        withScratch(msg.toByteArray(Charsets.UTF_8)) { p, n -> x.sqlite3ResultError(ctx, p, n) }
+        withScratch(ctx, msg.toByteArray(Charsets.UTF_8)) { p, n -> x.sqlite3ResultError(ctx, p, n) }
     }
 
     /** TRANSIENT(-1) = sqlite 가 호출 중 복사 → 즉시 free 가능. 콜백은 저빈도라 per-call malloc 허용. */
-    private inline fun withScratch(b: ByteArray, f: (Int, Int) -> Unit) {
+    private inline fun withScratch(ctx: Int, b: ByteArray, f: (Int, Int) -> Unit) {
         val p = x.malloc(maxOf(b.size, 1))
+        if (p == 0) { x.sqlite3ResultErrorNomem(ctx); return }   // 0 에 쓰면 linear memory 맨 앞(공유 정적 데이터)을 덮는다
         try {
             mem.putBytes(p, b)
             f(p, b.size)

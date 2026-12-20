@@ -59,8 +59,11 @@ enum class FunctionKind { SCALAR, AGGREGATE, WINDOW }
 /** `sqlite3_carray_bind` 의 원소 타입 (SQLITE_CARRAY_*). */
 internal enum class CarrayType(val code: Int) { INT64(1), DOUBLE(2), TEXT(3) }
 
-/** BUSY(5)/PROTOCOL(15) 같은 일시적 rc 재시도 정책 — 총 ~1s. [SqliteWorker.Session] 과 [WorkerDbPort] 가 공유. */
+/**
+ * BUSY(5)/PROTOCOL(15) 같은 일시적 rc 재시도 정책 — 첫 시도부터 [WINDOW_MS] 안에서만, 사이마다 [SLEEP_MS].
+ * 각 시도 안에서 SQLite busy handler 가 busy_timeout 만큼 이미 기다린다. [SqliteWorker.Session] 과 [WorkerDbPort] 가 공유.
+ */
 internal object RetryPolicy {
-    const val MAX_TRIES = 200
+    const val WINDOW_MS = 1000L
     const val SLEEP_MS = 5L
 }

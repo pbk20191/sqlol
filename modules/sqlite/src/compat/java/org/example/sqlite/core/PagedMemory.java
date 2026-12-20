@@ -443,16 +443,20 @@ public final class PagedMemory implements Memory {
         final ReentrantLock lock = new ReentrantLock();
         final Condition cond = lock.newCondition();
         int waiters;
-        int pending; // 깨우기로 한 수 (0 <= pending <= waiters)
+        int pending;     // 깨우기로 한 수 (0 <= pending <= waiters)
+        long generation; // 깨우는 notify 마다 +1 — 그 뒤에 온 대기자는 이 깨움을 못 가져간다 (endive ByteArrayMemory 와 같음, §48)
+        boolean dead;    // 맵에서 뺐다 — 잡은 쪽은 맵에서 다시 얻는다
     }
 
     private final ConcurrentHashMap<Integer, WaitState> waitStates = new ConcurrentHashMap<>();
+    /** [lock] 용 — 대기 상태와 달리 지우지 않는다 (지우면 쥔 쪽과 새로 얻은 쪽의 락이 달라져 배타가 깨진다). */
+    private final ConcurrentHashMap<Integer, ReentrantLock> addrLocks = new ConcurrentHashMap<>();
 
     @Override
     @SuppressWarnings("removal")   // endive Memory 의 추상 메서드 (폐기 예정이지만 구현은 필수)
     public Lock lock(int address) {
         if (!shared()) throw new UnsupportedOperationException();
-        return waitStates.computeIfAbsent(address, k -> new WaitState()).lock;
+        return addrLocks.computeIfAbsent(address, k -> new ReentrantLock());
     }
 
     @Override public int atomicWait(int addr, int expected, long timeout) { return await(addr, () -> atomicReadInt(addr) == expected, timeout); }
@@ -464,47 +468,59 @@ public final class PagedMemory implements Memory {
 
     private int await(int addr, BooleanSupplier stillEqual, long timeoutNanos) {
         if (!shared()) throw new WasmEngineException("Attempt to wait on a non-shared memory, not supported.");
-        long deadline = timeoutNanos < 0 ? Long.MAX_VALUE : System.nanoTime() + timeoutNanos;
-        WaitState s = waitStates.computeIfAbsent(addr, k -> new WaitState());
-        s.lock.lock();
-        try {
-            if (!stillEqual.getAsBoolean()) return 1; // not-equal
-            s.waiters++;
+        long now = System.nanoTime();
+        long deadline = timeoutNanos < 0 || now + timeoutNanos < now ? Long.MAX_VALUE : now + timeoutNanos; // 포화 덧셈
+        while (true) {
+            WaitState s = waitStates.computeIfAbsent(addr, k -> new WaitState());
+            s.lock.lock();
             try {
-                while (s.pending == 0) {
-                    long rem = deadline - System.nanoTime();
-                    if (rem <= 0) return 2; // timed-out
-                    try {
-                        if (deadline == Long.MAX_VALUE) s.cond.await(); else s.cond.awaitNanos(rem);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        throw new WasmInterruptedException("Thread interrupted");
+                if (s.dead) continue; // 방금 맵에서 빠진 상태 — 새로 얻는다
+                if (!stillEqual.getAsBoolean()) return 1; // not-equal
+                s.waiters++;
+                final long arrival = s.generation;
+                try {
+                    while (s.pending == 0 || s.generation == arrival) {
+                        long rem = deadline - System.nanoTime();
+                        if (rem <= 0) return 2; // timed-out
+                        try {
+                            if (deadline == Long.MAX_VALUE) s.cond.await(); else s.cond.awaitNanos(rem);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new WasmInterruptedException("Thread interrupted");
+                        }
                     }
+                    return 0; // ok
+                } finally {
+                    // 기다리는 동안 생긴 깨움만 가져간다 — 늦게 온 대기자가 남의 깨움을 가로채지 않게 (§48)
+                    if (s.pending > 0 && s.generation != arrival) s.pending--;
+                    s.waiters--;
+                    // 아무도 없으면 맵에서 뺀다 — malloc 한 뮤텍스 주소가 바뀌며 상태가 끝없이 쌓이지 않게
+                    if (s.waiters == 0 && s.pending == 0) { s.dead = true; waitStates.remove(addr, s); }
                 }
-                return 0; // ok
             } finally {
-                if (s.pending > 0) s.pending--;
-                s.waiters--;
+                s.lock.unlock();
             }
-        } finally {
-            s.lock.unlock();
         }
     }
 
     private int wake(int addr, int maxThreads) {
         if (!shared()) return 0;
-        WaitState s = waitStates.get(addr);
-        if (s == null) return 0;
-        s.lock.lock();
-        try {
-            int idle = s.waiters - s.pending;
-            if (idle == 0) return 0;
-            int n = maxThreads < 0 ? idle : min(idle, maxThreads);
-            s.pending += n;
-            s.cond.signalAll();
-            return n;
-        } finally {
-            s.lock.unlock();
+        while (true) {
+            WaitState s = waitStates.get(addr);
+            if (s == null) return 0;
+            s.lock.lock();
+            try {
+                if (s.dead) continue;
+                int idle = s.waiters - s.pending;
+                if (idle == 0) return 0;
+                int n = maxThreads < 0 ? idle : min(idle, maxThreads);
+                s.pending += n;
+                s.generation++;
+                s.cond.signalAll();
+                return n;
+            } finally {
+                s.lock.unlock();
+            }
         }
     }
 }
