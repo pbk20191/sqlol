@@ -639,28 +639,28 @@ class JvmVfsRuntime internal constructor(
      * 아무 caller 스레드가 per-child 락 아래에서 한다. 종료는 [closeChild] 가 같은 start_args 로 다시 들어가 리턴.
      */
     fun spawnPthread(): ChildModule {
-        val req = SpawnWorkerHandle.Phase1()
+        val req: SpawnWorkerHandle.Phase1
         mainLock.withLock {
             val pt = malloc(4)
-            var rc = 0
-            // route A 는 이 pthread_create 호출 **안에서 이 스레드에 동기로** 일어난다 — ScopedValue
-            // 바인딩이 정확히 route A 에게만 보인다.
-            ScopedValue.where(SpawnWorkerHandle.childCallbackScope, req).run {
-                rc = exports.pthreadCreate(pt, 0, /*start_func=테이블 slot*/ 0, SpawnWorkerHandle.ARG_SENTINEL)
-            }
+            // route A 는 이 pthread_create 호출 **안에서 이 스레드에 동기로** 일어난다. 디스패처는 start_args 의
+            // (fn=0, arg=SENTINEL) 로 알아보고 결과를 routeA 에 남긴다 (mainLock 아래라 한 번에 하나).
+            spawnHandle.routeA = null
+            val rc = exports.pthreadCreate(pt, 0, /*start_func=테이블 slot*/ 0, SpawnWorkerHandle.ARG_SENTINEL)
             free(pt)
             check(rc == 0) { "pthread_create rc=$rc (route A 실패 포함); workerErrors=$workerErrors" }
+            req = checkNotNull(spawnHandle.routeA) { "route A 미수행 (fn=0 spawn 인데 디스패처 미호출)" }
+            spawnHandle.routeA = null
         }
-        val childExports = checkNotNull(req.exports) { "route A 미수행 (fn=0 spawn 인데 Phase1 미호출)" }
+        val childExports = req.exports
         try {
-            ScopedValue.where(SpawnWorkerHandle.childCallbackScope, SpawnWorkerHandle.Start).run {
-                childExports.wasiThreadStart(req.tid, req.args)
-            }
+            // route B: wasi_thread_start 는 start_args 의 arg 를 slot 0 디스패처에 그대로 넘긴다 → 표식으로 단계를 알린다
+            mem.writeI32(req.args + SpawnWorkerHandle.START_ARG_OFFSET, SpawnWorkerHandle.ARG_START)
+            childExports.wasiThreadStart(req.tid, req.args)
             error("route B 가 접히지 않음 (Start 단계 미도달)")
         } catch (t: Throwable) {
             if (!t.isSuspend()) throw t
         }
-        return ChildModule(childExports, req.tid, req.args, checkNotNull(req.instance))
+        return ChildModule(childExports, req.tid, req.args, req.instance)
     }
 
     private fun Throwable.isSuspend(): Boolean =
@@ -672,9 +672,8 @@ class JvmVfsRuntime internal constructor(
      * 호출측은 in-flight export 호출이 없음을 보장할 것 ([SqliteWorker] 가 락으로 담당).
      */
     fun closeChild(c: ChildModule) {
-        ScopedValue.where(SpawnWorkerHandle.childCallbackScope, SpawnWorkerHandle.Exit).run {
-            c.exports.wasiThreadStart(c.tid, c.args)
-        }
+        mem.writeI32(c.args + SpawnWorkerHandle.START_ARG_OFFSET, SpawnWorkerHandle.ARG_EXIT)
+        c.exports.wasiThreadStart(c.tid, c.args)
     }
 
     /**
@@ -840,12 +839,12 @@ class JvmVfsRuntime internal constructor(
  * (테이블은 LLD min=max 고정이라 grow 불가 → null-trap 예약석 slot 0 재활용).
  *
  * 세 갈래 (§9, §9.2):
- *  - **route A** — [JvmVfsRuntime.spawnPthread] 가 [childCallbackScope] 에 [Phase1] 을 바인딩한 채 `pthread_create(fn=0)` 를
+ *  - **route A** — [JvmVfsRuntime.spawnPthread] 가 `pthread_create(fn=0, arg=ARG_SENTINEL)` 를
  *    부르면, libc 의 thread-spawn 이 그 호출 **안에서 같은 스레드로** 여기 들어온다. child 인스턴스만 만들어
- *    exports/tid/start_args 를 [Phase1] 에 돌려준다. (fn=0 은 위조 spawn 만 쓴다 — 정상 guest 는 null 함수 포인터로 생성할 수 없다.)
- *  - **route B** — pthread_create 리턴 뒤 같은 caller 스레드가 child 의 `wasi_thread_start` 를 부르면 slot 0 을 거쳐 [Start]:
- *    detach 후 [Suspend] 로 wasm 스택을 접는다. 종료 때는 [Exit] 로 다시 들어가 리턴 → libc detached exit. **워커 전용 스레드 없음** (§22).
- *  - **guest 발 진짜 spawn** (sorter 보조 스레드 등) — 스코프 미바인딩. lazy 로 child 를 만들어 VT 에서 실행.
+ *    [routeA] 에 돌려준다. (fn=0 은 위조 spawn 만 쓴다 — 정상 guest 는 null 함수 포인터로 생성할 수 없다.)
+ *  - **route B** — pthread_create 리턴 뒤 같은 caller 스레드가 child 의 `wasi_thread_start` 를 부르면 slot 0 을 거쳐 `ARG_START`:
+ *    detach 후 [Suspend] 로 wasm 스택을 접는다. 종료 때는 `ARG_EXIT` 로 다시 들어가 리턴 → libc detached exit. **워커 전용 스레드 없음** (§22).
+ *  - **guest 발 진짜 spawn** (sorter 보조 스레드 등) — fn ≠ 0. lazy 로 child 를 만들어 VT 에서 실행.
  */
 class SpawnWorkerHandle(
     val delegatedSpawns: AtomicInteger,
@@ -860,26 +859,14 @@ class SpawnWorkerHandle(
     /** wasi_thread_start 에 넘길 tid — 고유 양수면 충분 (tls+40 에 저장됨). */
     private val threadCounter = AtomicInteger(1)
 
+    /** route A 결과 — child 인스턴스와 그 tid/start_args. */
+    class Phase1(val exports: JvmVfsModule_ModuleExports, val instance: Instance, val tid: Int, val args: Int)
+
     /**
-     * spawn 단계 (모두 caller 스레드에서 동기 — ScopedValue 바인딩이 그 호출 안에서만 보인다):
-     *  - [Phase1]: route A 요청-응답 객체. [Start]/[Exit]: route B 진입·종료.
-     * sorter 등 guest 발 진짜 spawn 은 스코프 미바인딩 (caller 스레드의 실행 중 sqlite 가 부르는 경우는 바인딩이 없다).
+     * route A 의 결과를 [JvmVfsRuntime.spawnPthread] 에 넘기는 자리 — 같은 스레드에서 mainLock 아래 pthread_create 호출 안에서만 채워진다
+     * (ThreadLocal·ScopedValue·전역 없이 런타임 객체 상태로).
      */
-    sealed interface SpawnPhase
-
-    /** route A — main 의 pthread_create 안: child 인스턴스만 만들어 [exports]/[tid]/[args] 에 돌려준다 (스레드 없음). */
-    class Phase1 : SpawnPhase {
-        var exports: JvmVfsModule_ModuleExports? = null
-        var instance: Instance? = null
-        var tid = 0
-        var args = 0
-    }
-
-    /** route B 진입 — caller 스레드가 child 의 wasi_thread_start 를 부르면 detach 후 [Suspend] 로 wasm 스택을 접는다. */
-    object Start : SpawnPhase
-
-    /** 종료 — 같은 start_args 로 wasi_thread_start 를 다시 부르면 이번엔 그냥 리턴 → libc detached exit (스택/TLS 해제). */
-    object Exit : SpawnPhase
+    @Volatile internal var routeA: Phase1? = null
 
     /**
      * route B 를 접는 신호. 이 시점의 wasm 스택은 wasi_thread_start → __wasi_thread_start_C → (call_indirect) 뿐이고
@@ -890,10 +877,13 @@ class SpawnWorkerHandle(
     }
 
     companion object {
-        internal val childCallbackScope: ScopedValue<SpawnPhase> = ScopedValue.newInstance()
-
-        /** 위조 spawn 의 start_arg 상수 — start_args@12 레이아웃 자가 검증용 (키 역할 아님). */
+        /** 위조 spawn 의 start_arg — 디스패처가 route A 를 알아보는 표식 (start_args = {.., fn@8 = 0, arg@12 = 이것}). */
         internal const val ARG_SENTINEL = 0x5EA1
+        /** route B 진입·종료 표식 — start_args 의 arg 칸에 써 두면 slot 0 디스패처의 첫 인자로 온다. 홀수 = 정렬된 포인터와 안 겹친다. */
+        internal const val ARG_START = 0x5EA3
+        internal const val ARG_EXIT = 0x5EA5
+        /** wasi-libc `struct start_args` 의 arg 오프셋 (fn = 8, arg = 12 — §9.1 자가 검증과 같은 레이아웃). */
+        internal const val START_ARG_OFFSET = 12
     }
 
     /** 자체 실행기 (호출측이 실행기를 넘기지 않았을 때만) — 런타임이 소유하고 [shutdown] 에서 닫는다. */
@@ -928,20 +918,25 @@ class SpawnWorkerHandle(
         val v = args[0].toInt()
         ThreadLocalRandom.current()   // 이 스레드의 TLR 시드 초기화 (wasi random_get 이 TLR 공유 사용)
 
-        if (!childCallbackScope.isBound) {
-            // guest 발 진짜 pthread_create (예: sorter) — lazy 생성 (sqlite 의 create 는 빨리 리턴)
-            // 여기는 guest 의 pthread_create 안(__tl_lock 구간)이라 예외를 wasm 으로 흘리면 안 된다 → 실패는 음수 (EAGAIN).
-            val tid = threadCounter.getAndIncrement()
+        // route B (slot 0 = start_func(arg)): arg 가 표식이면 단계. 그 밖의 v 는 thread-spawn import 의 start_args 포인터.
+        if (v == ARG_START) {
+            // caller 스레드, wasi_thread_start 의 call_indirect(slot 0). TLS/SP 세팅 완료 상태. wasm 스택을 예외로 접고 돌아간다 —
+            // pthread 정체성(TLS·tid·스택)은 인스턴스와 메모리에 그대로 남는다.
+            val x = JvmVfsModule_ModuleExports(instance)
+            check(x.pthreadDetach(x.pthreadSelf()) == 0) { "pthread_detach 실패" }
+            throw Suspend
+        }
+        if (v == ARG_EXIT) return longArrayOf(0)   // 리턴 → __wasi_thread_start_C 의 detached exit (스택/TLS 해제)
+
+        val sMem = instance.memory()
+        if (sMem.readInt(v + 8) == 0 && sMem.readInt(v + START_ARG_OFFSET) == ARG_SENTINEL) {
+            // route A — main 의 pthread_create **안** (libc 가 __tl_lock 보유 구간): fn=0 은 위조 spawn 뿐 (정상 guest 는 null 함수로 못 만든다).
+            // **여기서 Java 예외가 wasm 을 관통하면 락이 고아가 된다** → 무예외, 실패 = 음수 (pthread_create 가 EAGAIN).
             return try {
-                executor.execute {
-                    try {
-                        ThreadLocalRandom.current()
-                        JvmVfsModule_ModuleExports(buildChild(instance)).wasiThreadStart(tid, v)
-                    } catch (t: Throwable) {
-                        workerErrors.uncaughtException(Thread.currentThread(), t)   // 넘겨받은 실행기도 런타임에 보고
-                    }
-                }
-                this.delegatedSpawns.incrementAndGet()
+                // child **eager 생성** (이 스레드 — 인스턴스 생성은 스레드 무관). route B 는 여기서 하지 않는다 — 아직 __tl_lock 안.
+                val child = buildChild(instance)
+                val tid = threadCounter.getAndIncrement()
+                routeA = Phase1(JvmVfsModule_ModuleExports(child), child, tid, v)
                 longArrayOf(tid.toLong())
             } catch (t: Throwable) {
                 workerErrors.uncaughtException(Thread.currentThread(), t)
@@ -949,45 +944,23 @@ class SpawnWorkerHandle(
             }
         }
 
-        when (val phase = childCallbackScope.get()) {
-            is Phase1 -> {
-                // route A — main 의 pthread_create **안** (libc 가 __tl_lock 보유 구간):
-                // **여기서 Java 예외가 wasm 을 관통하면 락이 고아가 된다** → 무예외, 실패 = 음수 반환
-                // (wasi thread-spawn 규약: 음수 → pthread_create 가 EAGAIN 으로 깨끗하게 실패).
-                return try {
-                    val sMem = instance.memory()
-                    // 위조 spawn 의 start_args 자가 검증 (fn==0 + SENTINEL — 레이아웃 회귀 감시, §9.1)
-                    check(sMem.readInt(v + 8) == 0 && sMem.readInt(v + 12) == ARG_SENTINEL) {
-                        "start_args 레이아웃 불일치 — wasi-libc 변경?"
-                    }
-                    // child **eager 생성** (이 스레드 — 인스턴스 생성은 스레드 무관: 자기 전용
-                    // globals/table 초기화뿐, 공유메모리의 passive segment 적용은 1회 가드됨).
-                    // route B(wasi_thread_start) 는 여기서 하지 않는다 — 아직 __tl_lock 안이다. spawnPthread 가
-                    // pthread_create 리턴 뒤 같은 스레드에서 부른다.
-                    val child = buildChild(instance)
-                    phase.instance = child
-                    phase.exports = JvmVfsModule_ModuleExports(child)
-                    phase.tid = threadCounter.getAndIncrement()
-                    phase.args = v
-                    longArrayOf(phase.tid.toLong())
+        // guest 발 진짜 pthread_create (예: sorter) — lazy 생성 (sqlite 의 create 는 빨리 리턴)
+        // 여기는 guest 의 pthread_create 안(__tl_lock 구간)이라 예외를 wasm 으로 흘리면 안 된다 → 실패는 음수 (EAGAIN).
+        val tid = threadCounter.getAndIncrement()
+        return try {
+            executor.execute {
+                try {
+                    ThreadLocalRandom.current()
+                    JvmVfsModule_ModuleExports(buildChild(instance)).wasiThreadStart(tid, v)
                 } catch (t: Throwable) {
-                    // 런타임 workerErrors 로 (spawnPthread 의 실패 메시지가 그걸 보여준다)
-                    workerErrors.uncaughtException(Thread.currentThread(), t)
-                    longArrayOf(-1)
+                    workerErrors.uncaughtException(Thread.currentThread(), t)   // 넘겨받은 실행기도 런타임에 보고
                 }
             }
-            Start -> {
-                // route B — caller 스레드, wasi_thread_start 의 call_indirect(slot 0). TLS/SP 세팅 완료 상태.
-                // 예전엔 여기서 워커 VT 가 종료 신호를 기다리며 잠들었다 (워커마다 스레드 1개). 이제는 wasm 스택을
-                // 예외로 접고 돌아간다 — pthread 정체성(TLS·tid·스택)은 인스턴스와 메모리에 그대로 남는다.
-                val x = JvmVfsModule_ModuleExports(instance)
-                check(x.pthreadDetach(x.pthreadSelf()) == 0) { "pthread_detach 실패" }
-                throw Suspend
-            }
-            Exit -> {
-                // 여기서 리턴 → __wasi_thread_start_C 의 detached exit 경로 (스택/TLS 해제, thread list 정리)
-                return longArrayOf(0)
-            }
+            this.delegatedSpawns.incrementAndGet()
+            longArrayOf(tid.toLong())
+        } catch (t: Throwable) {
+            workerErrors.uncaughtException(Thread.currentThread(), t)
+            longArrayOf(-1)
         }
     }
 }

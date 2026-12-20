@@ -1915,3 +1915,13 @@ NT 는 SHARED 범위 전체를 `LockFileEx` shared). Java `FileChannel.lock` 이
   - 커넥션별의 nativeLocking 점 조회 2배 느림(§35 발견 5)은 캐시가 꺼져 있던 탓이었다 → 사라짐.
   - 커넥션별이 읽기에서 꾸준히 높다 (1w+8r 1.5~2.4배). 쓰기는 여전히 잡음 범위.
 - 테스트 (Windows): 네 조합 모두 sqlite 194 / jdbc 473, 실패 0.
+
+## §38. ScopedValue 제거 — spawn 단계는 start_args 표식으로 (2026-12-20)
+
+워커 spawn(§22)의 thread-spawn 디스패처는 "지금이 route A / 진입 / 종료 / 진짜 spawn 중 무엇인가" 를 ScopedValue 로 받았다 (JDK 25 정식 API —
+JDK 21 지원의 걸림돌, 암묵 컨텍스트). 필요한 정보가 이미 wasm 메모리에 있다:
+- route A = `start_args` 의 `fn@8 == 0 && arg@12 == ARG_SENTINEL` (정상 guest 는 null 함수로 스레드를 못 만든다). 결과(child·tid·args)는 디스패처
+  필드 `routeA` 로 (mainLock 아래 pthread_create 호출 안에서만 채워짐 — 한 번에 하나).
+- route B 진입/종료 = `wasi_thread_start` 가 `start_args.arg` 를 slot 0 디스패처의 첫 인자로 넘기므로, 부르기 직전 그 칸에 홀수 표식
+  `ARG_START`/`ARG_EXIT` 을 쓴다 (정렬된 start_args 포인터와 겹치지 않음).
+- 나머지 = guest 발 진짜 spawn (fn ≠ 0). 코드에서 ThreadLocal·ScopedValue·전역 컨텍스트가 모두 사라졌다.

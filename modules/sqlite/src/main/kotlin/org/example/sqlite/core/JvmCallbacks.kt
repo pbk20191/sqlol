@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * externref 로 직접 넘긴다 ([GcBridge.fnPut], [WorkerDbPort.createFunction]).
  *
  * 디스패치 키가 스레드가 아니라 user_data 인 이유 (§9.1): 콜레이션은 sorter 보조 스레드(손자 VT,
- * 워커 ScopedValue 스코프 밖)에서도 호출된다 — user_data 는 sqlite 가 모든 콜백에 끼워 주는
+ * 호출한 워커와 다른 스레드)에서도 호출된다 — user_data 는 sqlite 가 모든 콜백에 끼워 주는
  * 스레드 무관 통로다. 키 0 은 NULL 과 겹치므로 1부터 발급.
  */
 class JvmCallbacks internal constructor() {
