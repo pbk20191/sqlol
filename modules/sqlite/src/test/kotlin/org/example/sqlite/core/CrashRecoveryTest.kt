@@ -13,10 +13,10 @@ import java.util.concurrent.TimeUnit
 /**
  * 크래시 복구 (BUILD.md 후보 ②).
  *
- * 우리 구조의 크래시-임계 불변식: **wal-index 는 프로세스 사유 linear memory(ShmArena)라 크래시 시
+ * 우리 구조의 크래시-임계 불변식: **JVM 락 모드의 wal-index 는 프로세스 사유 JVM 힙(공유 페이지, §41)이라 크래시 시
  * 소멸하고, -wal 파일만 디스크에 영속**한다. 따라서 비정상 종료 후 새 프로세스가 DB 를 열면 반드시
  * 빈 wal-index 를 디스크 -wal 프레임에서 **재구성(WAL recovery)** 해야 한다 — 표준 SQLite walIndexRecover
- * 경로가 우리 os_jvm VFS(파일 I/O 는 WASI 실파일 위임, shm 만 인메모리) 위에서 정상 동작하는지 검증.
+ * 경로가 우리 os_jvm VFS(메인 DB·WAL 은 호스트 파일 I/O, shm 만 인메모리) 위에서 정상 동작하는지 검증.
  *
  * 크래시 모사 = **디스크 파일 스냅샷**: 첫 런타임이 커밋한 직후(체크포인트 전) db+wal 을 새 디렉터리로
  * 복사하면 "커밋된 -wal 프레임 + wal-index 없음" = 프로세스가 막 죽은 디스크 상태와 동형.
