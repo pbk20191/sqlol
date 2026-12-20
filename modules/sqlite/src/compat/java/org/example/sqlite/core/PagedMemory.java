@@ -16,7 +16,6 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import run.endive.runtime.Instance;
 import run.endive.runtime.Memory;
-import run.endive.runtime.WasmInterruptedException;
 import run.endive.runtime.WasmRuntimeException;
 import run.endive.wasm.UninstantiableException;
 import run.endive.wasm.WasmEngineException;
@@ -470,6 +469,10 @@ public final class PagedMemory implements Memory {
         if (!shared()) throw new WasmEngineException("Attempt to wait on a non-shared memory, not supported.");
         long now = System.nanoTime();
         long deadline = timeoutNanos < 0 || now + timeoutNanos < now ? Long.MAX_VALUE : now + timeoutNanos; // 포화 덧셈
+        // §49: 인터럽트로 대기를 끊지 않는다 — 게스트의 뮤텍스·join 대기 도중 예외로 빠지면 잠긴 상태가 남는다.
+        // 끝까지 기다리고 플래그만 되살린다 (문장 중단은 progress handler 가 SQLITE_INTERRUPT 로).
+        boolean interrupted = false;
+        try {
         while (true) {
             WaitState s = waitStates.computeIfAbsent(addr, k -> new WaitState());
             s.lock.lock();
@@ -485,8 +488,7 @@ public final class PagedMemory implements Memory {
                         try {
                             if (deadline == Long.MAX_VALUE) s.cond.await(); else s.cond.awaitNanos(rem);
                         } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            throw new WasmInterruptedException("Thread interrupted");
+                            interrupted = true;   // 플래그는 지워졌다 — 다시 기다린다
                         }
                     }
                     return 0; // ok
@@ -500,6 +502,9 @@ public final class PagedMemory implements Memory {
             } finally {
                 s.lock.unlock();
             }
+        }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 

@@ -95,6 +95,7 @@ class WorkerDbPort private constructor(
                 }
             }
             if (rc != SQLITE_PROTOCOL) return rc
+            if (Thread.currentThread().isInterrupted) return SQLITE_INTERRUPT   // §49
             Thread.sleep(RetryPolicy.SLEEP_MS)
         }
         return SQLITE_BUSY
@@ -271,9 +272,9 @@ class WorkerDbPort private constructor(
         s.x.sqlite3BusyHandler(s.db, if (key == 0) 0 else p.xBusy, key)
     }
 
-    /** [key] 0 = 해제 — 런타임 양보(§23)가 켜져 있으면 양보 전용 handler 로 되돌린다. */
+    /** [key] 0 = 해제 — 기본 handler(인터럽트 확인 §49 + 양보 §23)로 되돌린다. 사용자 handler 가 걸린 동안에도 인터럽트는 본다. */
     fun progressHandler(vmCalls: Int, key: Int): Unit = submit { s ->
-        if (key == 0) rt.installYield(s.x, s.db)
+        if (key == 0) rt.installProgress(s.x, s.db)
         else s.x.sqlite3ProgressHandler(s.db, vmCalls, rt.cbPtrs.xProgress, key)
     }
 

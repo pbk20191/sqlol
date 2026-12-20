@@ -3,6 +3,7 @@ package org.example.sqlite.core
 /** SQLite 결과 코드 */
 internal const val SQLITE_OK = 0
 internal const val SQLITE_BUSY = 5
+internal const val SQLITE_INTERRUPT = 9
 internal const val SQLITE_LOCKED = 6
 internal const val SQLITE_NOMEM = 7
 internal const val SQLITE_PROTOCOL = 15

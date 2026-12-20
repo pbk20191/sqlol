@@ -102,6 +102,36 @@ abstract class GenerateEndiveModules : DefaultTask() {
         generator.generateMetaWasm(interpretedFunctions)
         generator.generateSources()
         generator.generateModuleInterface(name)
+        disableInterruptPolling(outputClasses.asFile.get(), name)
+    }
+
+    /**
+     * §49: 생성된 머신이 뒤로 가는 분기·호출마다 부르는 `checkInterruption()`(스레드가 인터럽트돼 있으면
+     * `WasmInterruptedException`) 을 빈 메서드로 바꾼다. 그 예외는 게스트 C 코드를 아무 데서나 끊어 sqlite 뮤텍스·malloc 힙을
+     * 쥔 채로 남기고, 그 뒤 같은 메모리를 쓰는 호출은 영원히 기다린다 (BUILD §48 "BUSY 창이 드러낸 것").
+     * 대신 인터럽트는 progress handler 가 보고 문장을 SQLITE_INTERRUPT 로 깨끗이 끝낸다 ([JvmVfsRuntime.installProgress]).
+     * endive 가 이름·시그니처를 바꾸면 여기서 빌드가 실패한다 (조용히 옛 동작으로 돌아가지 않게).
+     */
+    private fun disableInterruptPolling(classes: File, name: String) {
+        val f = File(classes, name.replace('.', '/') + "MachineShaded.class")
+        check(f.isFile) { "생성 클래스 없음: $f" }
+        val reader = org.objectweb.asm.ClassReader(f.readBytes())
+        val writer = org.objectweb.asm.ClassWriter(0)
+        var patched = 0
+        reader.accept(object : org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9, writer) {
+            override fun visitMethod(access: Int, mName: String, desc: String, sig: String?, ex: Array<String>?): org.objectweb.asm.MethodVisitor? {
+                val mv = super.visitMethod(access, mName, desc, sig, ex)
+                if (mName != "checkInterruption" || desc != "()V") return mv
+                patched++
+                mv.visitCode()
+                mv.visitInsn(org.objectweb.asm.Opcodes.RETURN)
+                mv.visitMaxs(0, 0)
+                mv.visitEnd()
+                return null   // 원래 본문은 버린다
+            }
+        }, 0)
+        check(patched == 1) { "checkInterruption()V 를 ${patched}개 찾음 (1개여야 함): $f" }
+        f.writeBytes(writer.toByteArray())
     }
 }
 

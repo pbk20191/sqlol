@@ -56,7 +56,7 @@ Windows 에는 wasi-sdk 가 없어 못 한다. `modules/sqlite/wasm-lib/build.sh
 
 ---
 
-# 2차 (2026-12-20) — `native-locking` 100a553 기준
+# 2차 (2026-12-20) — `native-locking` 최신 기준 (§48 + §49)
 
 1차 결과(§47)는 `native-locking` 에 merge 됐다 (`100a553`, §48 = Windows 쪽 6a201bc 회귀 수정 + JDBC `sqlol.*` 옵션).
 `duet/linux-verify` 를 그 커밋으로 맞춰 두었다 — `git pull` 하면 된다. 결과는 `duet-linux-results.md` 에 "2차" 절로.
@@ -79,7 +79,11 @@ A 와 같은 세 세트(기본·`-Dsqlol.locking=NATIVE`·`-Dsqlol.memoryMode=SH
    AOT 결과(코어 jar)는 그대로여야 한다 — 전후 jar 크기·테스트 수 기록.
 2. 재빌드한 wasm 커밋 후 C 를 다시.
 
-## E. 다음에 올 것 (Windows 쪽 작업 중 — 올라오면 이 문서에 3차로 적는다)
+## E. 인터럽트 (§49, 올라왔다 — 이 브랜치에 포함)
 
-스레드 인터럽트가 wasm 을 중간에 끊지 않게 한다: 인터럽트는 문장을 `SQLITE_INTERRUPT` 로 깨끗이 끝내고(커넥션은 계속 쓸 수 있음),
-게스트 상태(뮤텍스·힙)는 깨지지 않는다. 올라오면 Linux 에서 인터럽트 테스트를 기본·NATIVE·SHARED 로.
+스레드 인터럽트가 wasm 을 중간에 끊지 않는다: 생성 코드의 `checkInterruption()` 을 빌드 때 비우고(`generateWasmAot` 의
+`disableInterruptPolling`), progress handler 가 인터럽트를 보면 문장을 `SQLITE_INTERRUPT` 로 끝낸다. 자세한 건 BUILD §49.
+- C 의 세 세트에 `InterruptTest` (SHARED·PER_CONNECTION) · jdbc `InterruptJdbcTest` · `GuestThreadsTest` 가 들어 있다.
+  이제 C 에서 말한 멈춤은 나오지 않아야 한다 — 나오면 스레드 덤프를 남겨 달라 (그게 가장 중요한 결과).
+- D 로 wasm 을 재빌드하면 생성 클래스가 다시 만들어지므로 `disableInterruptPolling` 이 그대로 통과하는지(빌드 실패 없이) 확인.
+- Windows 수: sqlite 219 · jdbc 484 · Spring 3 (JDK 25·21, NATIVE), 실패 0.

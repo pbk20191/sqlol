@@ -88,8 +88,9 @@ class GuestThreadsTest {
                     val flag = Thread.interrupted()
                     assertTrue(used.get() > before, "새 커넥션이 매핑했어야 함")
                     assertTrue(!interruptCaller.get(), "매핑 도중 인터럽트가 걸렸어야 함")
-                    assertTrue(flag || seen.exceptionOrNull() is run.endive.runtime.WasmInterruptedException,
-                        "인터럽트는 호출자에게 보여야 한다 (플래그 또는 WasmInterruptedException): $seen")
+                    // §49: 인터럽트는 게스트를 끊지 않는다 — 플래그로 남고, 긴 문장이었다면 SQLITE_INTERRUPT 로 끝났을 것
+                    assertTrue(flag, "인터럽트 플래그는 호출자에게 남아야 한다: $seen")
+                    assertTrue(seen.isSuccess, "짧은 문장과 close 는 인터럽트와 상관없이 끝난다: $seen")
                     // 공유 -shm 채널이 인터럽트로 닫히지 않았다 — 먼저 열린 커넥션이 계속 쓴다
                     c.execute("INSERT INTO t VALUES (2)")
                     assertEquals(2L, c.queryLong("SELECT count(*) FROM t"))

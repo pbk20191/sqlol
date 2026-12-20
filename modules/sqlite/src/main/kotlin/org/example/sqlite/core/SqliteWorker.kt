@@ -76,15 +76,32 @@ internal class SqliteWorker private constructor(
     fun run(sql: String, isQuery: Boolean, params: List<Any?> = emptyList()): SqlResult =
         run { s -> s.run(sql, isQuery, params) }
 
+    private fun tryLockUninterruptibly(time: Long, unit: TimeUnit): Boolean {
+        val deadline = System.nanoTime() + unit.toNanos(time)
+        var interrupted = false
+        try {
+            while (true) {
+                try {
+                    return lock.tryLock(maxOf(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
     /**
      * 종료: 커넥션 close(guest) → child 정리. 멱등.
      * in-flight 호출은 락으로 대기한다 — 1초 안에 안 끝나면 [interrupt] 로 실행 중 문장을 중단시키고 더 기다린다.
      * 그래도 못 잡으면 예외: 워커는 닫히지 않은 그대로라 호출자는 나중에 다시 닫을 수 있다.
      */
     fun stop() {
-        if (!lock.tryLock(1, TimeUnit.SECONDS)) {
+        // 인터럽트된 스레드도 닫을 수 있어야 한다 (§49) — 기다림은 인터럽트로 끊지 않고 플래그만 되살린다
+        if (!tryLockUninterruptibly(1, TimeUnit.SECONDS)) {
             interrupt()
-            check(lock.tryLock(60, TimeUnit.SECONDS)) {
+            check(tryLockUninterruptibly(60, TimeUnit.SECONDS)) {
                 "워커 종료 대기 초과 — 실행 중 문장을 중단시켰지만 끝나지 않았다; workerErrors=${rt.workerErrors}"
             }
         }
@@ -129,7 +146,7 @@ internal class SqliteWorker private constructor(
                 // WAL 공식 권장 조합: NORMAL 은 커밋마다 fsync 하지 않고 checkpoint 에서만 sync.
                 s.exec("PRAGMA synchronous=NORMAL")
                 s.exec("PRAGMA busy_timeout=5000")
-                rt.installYield(s.x, s.db)   // §23 (yieldEveryOps=0 이면 아무것도 안 건다)
+                rt.installProgress(s.x, s.db)   // §49 인터럽트 확인 + §23 양보
                 rt.installExtensions(s.x, s.db)   // §47 정적 링크 확장
                 check(s.run("SELECT 1", isQuery = true).long == 1L) { "warmup 실패" }
                 return s
@@ -331,6 +348,8 @@ internal class SqliteWorker private constructor(
                 tries++
                 attempt()?.let { return it }
                 if (x.sqlite3GetAutocommit(db) == 0 || System.nanoTime() > deadline) break
+                // §49: 인터럽트된 스레드는 다시 하지 않는다 (sleep 이 InterruptedException 으로 플래그를 지우지도 않게)
+                if (Thread.currentThread().isInterrupted) throw SqliteNativeException(SQLITE_INTERRUPT, "interrupted: $what")
                 Thread.sleep(RetryPolicy.SLEEP_MS)
             }
             throw SqliteNativeException(SQLITE_BUSY,

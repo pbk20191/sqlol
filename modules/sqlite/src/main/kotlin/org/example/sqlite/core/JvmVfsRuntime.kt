@@ -544,8 +544,14 @@ internal class JvmVfsRuntime(
                 // §23: 가상 스레드면 여기서 캐리어를 내어 준다 (wasm 프레임도 전부 Java 프레임이라 unmount 가능).
                 // 사용자 progress handler 가 걸린 동안에도 같은 지점에서 양보한다.
                 if (yieldEveryOps > 0 && Thread.currentThread().isVirtual) { vtYields.increment(); Thread.yield() }
+                // §49: 스레드 인터럽트 = 문장 중단. 생성 코드의 인터럽트 확인은 꺼 두었으므로 (게스트를 아무 데서나 끊지 않게)
+                // 여기서 SQLITE_INTERRUPT 로 깨끗이 끝낸다. 플래그는 지우지 않는다 (호출자가 본다).
                 val k = a[0].toInt()
-                longArrayOf(if (k == YIELD_ONLY_KEY) 0L else cb.progress(k).progress().toLong())
+                longArrayOf(when {
+                    Thread.currentThread().isInterrupted -> 1L
+                    k == YIELD_ONLY_KEY -> 0L
+                    else -> cb.progress(k).progress().toLong()
+                })
             },
             HostFunction("env", "xCommit", FunctionType.of(listOf(i32), listOf(i32))) { _, a ->
                 longArrayOf(cb.commit(a[0].toInt()).commit().toLong())
@@ -576,7 +582,18 @@ internal class JvmVfsRuntime(
                     HostFunction(old.module(), old.name(), old.functionType()) { a, b ->
                         wasiGuard(name) { wasiLock.write { old.handle().apply(a, *b) } }
                     }
-                name == "poll_oneoff" || name.startsWith("fd_") ||
+                // §49: 잠자는 도중 인터럽트되면 endive 는 예외를 던지고 InterruptedException 이 플래그를 지운다 →
+                // 플래그를 되살리고 EINTR. busy handler 의 잠은 짧게 끝나고 다음 progress 확인이 문장을 끝낸다.
+                name == "poll_oneoff" ->
+                    HostFunction(old.module(), old.name(), old.functionType()) { a, b ->
+                        try {
+                            wasiLock.read { old.handle().apply(a, *b) }
+                        } catch (e: RuntimeException) {
+                            if (e.cause is InterruptedException) { Thread.currentThread().interrupt(); longArrayOf(WASI_EINTR) }
+                            else wasiGuard(name) { throw e }
+                        }
+                    }
+                name.startsWith("fd_") ||
                     name.startsWith("path_") || name.startsWith("sock_") ->
                     HostFunction(old.module(), old.name(), old.functionType()) { a, b ->
                         wasiGuard(name) { wasiLock.read { old.handle().apply(a, *b) } }
@@ -746,10 +763,12 @@ internal class JvmVfsRuntime(
         if (directMain) mainLock.withLock { SqliteWorker.direct(this, guestPath, flags) }
         else spawnLock.withLock { SqliteWorker.spawn(this, guestPath, flags) }
 
-    /** 워커 커넥션에 양보 전용 progress handler 를 건다 (켜져 있을 때만). 사용자 handler 해제 때도 이걸로 되돌린다. */
-    internal fun installYield(x: JvmVfsModule_ModuleExports, db: Int) {
-        if (yieldEveryOps > 0) x.sqlite3ProgressHandler(db, yieldEveryOps, cbPtrs.xProgress, YIELD_ONLY_KEY)
-        else x.sqlite3ProgressHandler(db, 0, 0, 0)
+    /**
+     * 워커 커넥션의 기본 progress handler — 인터럽트 확인(§49) + 가상 스레드 양보(§23, 켜져 있을 때).
+     * 사용자 handler 를 해제할 때도 이걸로 되돌린다. 주기는 [yieldEveryOps] 가 있으면 그것, 없으면 [INTERRUPT_CHECK_OPS].
+     */
+    internal fun installProgress(x: JvmVfsModule_ModuleExports, db: Int) {
+        x.sqlite3ProgressHandler(db, if (yieldEveryOps > 0) yieldEveryOps else INTERRUPT_CHECK_OPS, cbPtrs.xProgress, YIELD_ONLY_KEY)
     }
 
     /** 워커 커넥션에 정적 링크 확장을 등록한다 (§47). 0 이면 아무것도 안 한다. */
@@ -816,6 +835,9 @@ internal class JvmVfsRuntime(
         private const val WAL_READ_LOCK0 = 3
         /** 양보 전용 progress handler 의 user_data — [JvmCallbacks] 키(1부터)와 겹치지 않는다. */
         internal const val YIELD_ONLY_KEY = -1
+        /** 인터럽트 확인 주기 (VDBE 명령 수, §49) — 1000 명령마다 호스트 호출 한 번. */
+        internal const val INTERRUPT_CHECK_OPS = 1000
+        private const val WASI_EINTR = 27L
         private const val MAX_PAGES = 32768
         /** wal-index 슬롯 상한 — 8MiB = region 쌍 128개 (WAL 프레임 약 100만 개분). 지연 할당. */
         private const val SHM_BYTES = 8 * 1024 * 1024

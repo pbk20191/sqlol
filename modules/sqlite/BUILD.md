@@ -2172,3 +2172,35 @@ endive 가 `WasmInterruptedException` 으로 게스트 프레임을 풀어 sqlit
 검증 (Windows 11): sqlite 211 (JDK 25·21) / jdbc 481 (JDK 25·21) / Spring 3, `-Dsqlol.locking=NATIVE` sqlite 211 / jdbc 481 — 실패 0.
 merge (§47 Duet + §48) 후 (Windows 11, SQLite 3.55.0 wasm): sqlite 215 (JDK 25·21, 건너뜀 17·19) / jdbc 482 (JDK 25·21) / Spring 3,
 NATIVE sqlite 215 / jdbc 482 — 실패 0.
+
+## §49. 스레드 인터럽트 = 깨끗한 SQLITE_INTERRUPT (2026-12-20)
+
+§48 에서 두 번 겪은 멈춤의 원인: endive 생성 코드는 뒤로 가는 분기·호출마다 `checkInterruption()` 을 불러, 스레드가
+인터럽트돼 있으면 `WasmInterruptedException` 으로 게스트 C 코드를 **아무 데서나** 끊는다. sqlite 뮤텍스·malloc 힙을 쥔 채로
+끊기면, 그 메모리를 쓰는 다음 호출(같은 커넥션의 `close` 의 `sqlite3_finalize`, SHARED 면 다른 커넥션 전부)이 영원히 기다린다.
+`ExecutorService.shutdownNow()`·`Future.cancel(true)`·풀 종료처럼 앱이 평범하게 하는 일로 생긴다.
+
+바꾼 것 — 인터럽트는 게스트를 끊지 않고, 문장 경계에서 SQLite 방식으로 끝낸다:
+- **생성 코드의 인터럽트 확인 끄기**: `generateWasmAot` 가 생성 직후 `JvmVfsModuleMachineShaded.checkInterruption()V` 를
+  빈 메서드로 바꾼다 (ASM, buildscript classpath 에 이미 있음). 이름·시그니처가 바뀌면 빌드가 실패한다 (endive 갱신 때 조용히 옛 동작으로
+  돌아가지 않게). 런타임 쪽 `Instance.setTailCall` 의 확인은 꼬리 호출 순환에서만 불리고 SQLite C 빌드엔 없다.
+- **progress handler 가 본다**: 모든 워커 커넥션에 기본 progress handler (`installProgress`, 전 `installYield`) — 주기는
+  `yieldEveryOps` 가 있으면 그것, 없으면 1000 VDBE 명령. 스레드가 인터럽트돼 있으면 1 을 돌려 문장이 `SQLITE_INTERRUPT` 로 끝난다.
+  사용자 progress handler 가 걸린 동안에도 먼저 본다. **플래그는 지우지 않는다** — 호출자가 본다. 커넥션은 계속 쓸 수 있다.
+  비용: 3M 행 재귀 CTE·200k 행 스캔에서 회차 편차보다 작다 (주기 1000 vs 사실상 끔 비교, 끈 쪽이 오히려 느리게 나옴).
+- **게스트 안의 기다림은 끊지 않는다**: `PagedMemory.await` (memory.atomic.wait — 뮤텍스·pthread_join) 는 인터럽트를 받아도 끝까지 기다리고
+  플래그만 되살린다. WASI `poll_oneoff`(busy handler 의 잠) 은 인터럽트되면 플래그를 되살리고 EINTR — SQLite 기본 busy handler 는
+  지연 표로 시간을 세므로 잠이 바로 끝나면 금방 BUSY 로 돌아온다.
+- **호스트 쪽 재시도·닫기**: BUSY 재시도(`retryBusy`·`WorkerDbPort.step`)는 인터럽트된 스레드면 다시 하지 않는다 (`SQLITE_INTERRUPT`).
+  `SqliteWorker.stop()` 의 시간 제한 `tryLock` 이 인터럽트에 `InterruptedException` 을 던져 **인터럽트된 스레드가 커넥션을 못 닫던**
+  §48 의 회귀를 고쳤다 (인터럽트로 끊지 않고 기다린 뒤 플래그만 되살림). 파일 I/O 는 원래 인터럽트와 무관하다 (§32, RandomAccessFile).
+
+사용자에게 보이는 동작: 긴 문장을 돌리는 스레드를 인터럽트하면 다음 확인 지점(≤1000 명령)에서 rc 9 (`SqliteNativeException` /
+JDBC `SQLException` errorCode 9). 뮤텍스·join 대기나 체크포인트처럼 한 명령이 긴 구간은 그 구간이 끝난 뒤. 전처럼 엔진 예외로
+"아무 데서나" 끊기는 일은 없다. 취소는 지금처럼 `cancel()`(`sqlite3_interrupt`) 도 된다.
+
+테스트: `InterruptTest` (SHARED·PER_CONNECTION — 긴 문장 인터럽트 후 같은 커넥션 재사용·플래그 유지, 쓰기 4 + 읽기 4 를 `shutdownNow()`
+로 끊은 뒤 `close` 가 60초 안에 끝나고 다시 연 DB 의 integrity_check), jdbc `InterruptJdbcTest` (errorCode 9, 인터럽트된 스레드의 close).
+`GuestThreadsTest` 의 NATIVE 매핑 인터럽트 테스트는 이제 "플래그가 남고 문장·close 가 정상으로 끝난다" 를 본다.
+
+검증 (Windows 11): sqlite 219 (JDK 25·21) / jdbc 484 (JDK 25·21) / Spring 3, NATIVE sqlite 219 / jdbc 484 — 실패 0.
