@@ -87,4 +87,97 @@ class NativeLockingInteropTest {
         }
         assertEquals("wal", sh(db, "PRAGMA journal_mode"))
     }
+
+    private fun createTable(dir: Path) = SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+        ds.getConnection().use { it.execute("CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, who TEXT, v BLOB)") }
+    }
+
+    @Test
+    fun `sqlite3 와 번갈아 쓰기`() {
+        assumeTrue(sqlite3 != null, "sqlite3 없음")
+        val dir = Files.createTempDirectory("nl-cli")
+        val db = dir.resolve("a.db")
+        createTable(dir)
+        SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+            ds.getConnection().use { c ->
+                val script = buildString {
+                    append(".timeout 5000\n")
+                    for (i in 1..300) {
+                        append("INSERT INTO t(who, v) VALUES ('cli', randomblob(300));\n")
+                        if (i % 100 == 0) append("PRAGMA wal_checkpoint(TRUNCATE);\n")
+                    }
+                }
+                val cli = ProcessBuilder(sqlite3.toString(), db.toString()).redirectErrorStream(true).start().also { procs += it }
+                val feeder = Thread { cli.outputStream.bufferedWriter().use { it.write(script) } }.also { it.start() }
+                for (i in 1..300) c.execute("INSERT INTO t(who, v) VALUES ('jvm', randomblob(300))")
+                feeder.join()
+                val cliOut = cli.inputStream.bufferedReader().readText()
+                assertTrue(cli.waitFor(120, TimeUnit.SECONDS))
+                assertTrue(!cliOut.contains("Error"), cliOut)
+                // 자식 커밋이 다음 읽기 트랜잭션에 보인다
+                assertEquals(300L, c.queryLong("SELECT count(*) FROM t WHERE who='cli'"))
+                assertEquals(600L, c.queryLong("SELECT count(*) FROM t"))
+                assertEquals("ok", c.queryText("PRAGMA integrity_check"))
+            }
+        }
+        assertEquals("ok", sh(db, "PRAGMA integrity_check"))
+        assertEquals("600", sh(db, "SELECT count(*) FROM t"))
+    }
+
+    @Test
+    fun `두 JVM 동시 쓰기`() {
+        val dir = Files.createTempDirectory("nl-2jvm")
+        createTable(dir)
+        SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+            ds.getConnection().use { c ->
+                val child = Child(dir, true, "insert", "300")
+                child.expect("opened")
+                for (i in 1..300) c.execute("INSERT INTO t(who, v) VALUES ('parent', randomblob(200))")
+                while (true) { val l = child.out.readLine() ?: break; if (l == "done") break; assertTrue(l.startsWith("C "), l) }
+                assertTrue(child.p.waitFor(60, TimeUnit.SECONDS))
+                assertEquals(600L, c.queryLong("SELECT count(*) FROM t"))
+                assertEquals("ok", c.queryText("PRAGMA integrity_check"))
+            }
+        }
+    }
+
+    /** 자식(nativeLocking)이 커밋을 이어 가다 kill -9 — 마지막으로 확인된 커밋 번호. */
+    private fun crashChild(dir: Path): Int {
+        createTable(dir)
+        val child = Child(dir, true, "insert", "1000000")
+        child.expect("opened")
+        var last = 0
+        while (last < 200) last = child.out.readLine()!!.removePrefix("C ").toInt()
+        child.p.destroyForcibly().waitFor()
+        assertTrue(Files.exists(dir.resolve("a.db-wal")), "-wal 남음")
+        assertTrue(Files.exists(dir.resolve("a.db-shm")), "-shm 남음")
+        return last
+    }
+
+    @Test
+    fun `크래시 뒤 열기 - sqlol 먼저`() {
+        val dir = Files.createTempDirectory("nl-crash1")
+        val last = crashChild(dir)
+        SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+            ds.getConnection().use { c ->
+                assertTrue(c.queryLong("SELECT count(*) FROM t") >= last)
+                assertEquals("ok", c.queryText("PRAGMA integrity_check"))
+            }
+        }
+        if (sqlite3 != null) assertEquals("ok", sh(dir.resolve("a.db"), "PRAGMA integrity_check"))
+    }
+
+    @Test
+    fun `크래시 뒤 열기 - sqlite3 먼저`() {
+        assumeTrue(sqlite3 != null, "sqlite3 없음")
+        val dir = Files.createTempDirectory("nl-crash2")
+        val last = crashChild(dir)
+        val db = dir.resolve("a.db")
+        assertEquals("ok", sh(db, "PRAGMA integrity_check"))
+        val n = sh(db, "SELECT count(*) FROM t").toLong()
+        assertTrue(n >= last)
+        SqliteDataSource(dir, "a.db", opts(true)).use { ds ->
+            ds.getConnection().use { assertEquals(n, it.queryLong("SELECT count(*) FROM t")) }
+        }
+    }
 }
