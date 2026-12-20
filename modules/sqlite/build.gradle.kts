@@ -159,6 +159,34 @@ tasks.named<Jar>("jar") {
     from(compat.output)
 }
 
+// compat 클래스를 JDK 11/17/21 에서 실제로 돌리는 하네스 (BUILD §31) — JUnit 테스트(JDK 25 바이트코드)가 못 밟는
+// heap/byte[] 원자 true 경로(11~21)와 절대 벌크 MethodHandle 없는 경로(11/12)를 덮는다. `./gradlew :modules:sqlite:compatHarness`
+val compatHarness: SourceSet by sourceSets.creating {
+    java.srcDir("src/compatHarness/java")
+    compileClasspath += compat.output
+    runtimeClasspath += compat.output
+}
+dependencies {
+    "compatHarnessImplementation"("run.endive:runtime:1.1.0")
+}
+tasks.named<JavaCompile>("compileCompatHarnessJava") {
+    options.release.set(11)
+}
+val compatHarnessRuns = listOf(11, 17, 21).map { v ->
+    tasks.register<JavaExec>("compatHarnessJdk$v") {
+        group = "verification"
+        description = "PagedMemory compat 하네스를 JDK $v 에서 실행"
+        classpath = compatHarness.runtimeClasspath
+        mainClass.set("org.example.sqlite.core.CompatHarness")
+        javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(v)) })
+    }
+}
+tasks.register("compatHarness") {
+    group = "verification"
+    description = "PagedMemory compat 하네스를 JDK 11, 17, 21 에서 실행"
+    dependsOn(compatHarnessRuns)
+}
+
 kotlin {
     sourceSets {
 

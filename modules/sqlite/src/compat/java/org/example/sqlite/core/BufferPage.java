@@ -6,7 +6,6 @@ import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.Arrays;
 
 /**
  * {@link ByteBuffer} 페이지 — direct / heap / mapped (BUILD §25·§29·§31). <b>최저 JVM = 11</b> ({@code --release 11}).
@@ -82,6 +81,9 @@ public final class BufferPage extends Page {
     /** {@code buf} 의 [0, 65536) 를 페이지로 (direct·heap·mapped). 용량이 정확히 65536 이어야 한다. */
     BufferPage(ByteBuffer buf) {
         if (buf.capacity() != SIZE) throw new IllegalArgumentException("page buffer must be " + SIZE + " bytes: " + buf.capacity());
+        // direct 버퍼의 원자 연산(VarHandle)은 정렬된 주소에서만 — 페이지 시작이 8바이트 정렬이어야 페이지 안 정렬 = 실제 정렬
+        if (buf.isDirect() && buf.alignmentOffset(0, 8) != 0)
+            throw new IllegalArgumentException("direct page buffer must be 8-byte aligned (offset " + buf.alignmentOffset(0, 8) + ")");
         this.b = buf.duplicate().order(ByteOrder.LITTLE_ENDIAN);
         this.atomic = buf.isDirect() || HEAP_ATOMICS;
     }
@@ -184,10 +186,13 @@ public final class BufferPage extends Page {
 
     @Override
     void fill(int off, int len, byte v) {
-        byte[] src;
-        if (v == 0) src = ZEROS;
-        else { src = new byte[len]; Arrays.fill(src, v); }
-        write(off, src, 0, len);
+        if (v == 0) { write(off, ZEROS, 0, len); return; }
+        // 0 아닌 값: 할당 없이 절대 putLong (앞뒤 정렬 안 된 바이트만 put)
+        int end = off + len;
+        while (off < end && (off & 7) != 0) b.put(off++, v);
+        long w = (v & 0xFFL) * 0x0101010101010101L;
+        for (; off + 8 <= end; off += 8) b.putLong(off, w);
+        while (off < end) b.put(off++, v);
     }
 
     @Override

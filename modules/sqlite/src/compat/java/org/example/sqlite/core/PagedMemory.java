@@ -86,7 +86,11 @@ public final class PagedMemory implements Memory {
             if (n > maximumPages() || n < prev) return -1;
             Page[] fresh = new Page[size];
             for (int i = 0; i < size; i++) {
-                fresh[i] = alloc.allocate();
+                try {
+                    fresh[i] = alloc.allocate();
+                } catch (OutOfMemoryError | RuntimeException e) {
+                    return -1;   // 예: "Direct buffer memory" — memory.grow 실패로 (아직 아무것도 공개하지 않았다)
+                }
                 // 공유 메모리에 원자 불가 페이지가 조용히 섞이지 않게 (allocator 의 atomic() 만 믿지 않는다).
                 // 예외 대신 -1 — memory.grow 실패는 wasm 의 정상 결과라 Java 예외가 wasm 프레임을 넘지 않는다.
                 if (shared() && !fresh[i].atomic()) return -1;

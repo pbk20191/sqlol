@@ -1635,10 +1635,10 @@ CREATE) / eponymous 전용 `xCreate=0` / `create()` 를 덮은 모듈용 `xCreat
 - 페이지 혼합이 가능하다 (`replacePage` 는 지금은 패키지 내부·테스트 전용). `-shm` mmap 이나 커넥션 간 공유 페이지를 꽂는 기반 — 미구현.
 - 줄 수: 1149 → 1031 (Page 구현 셋이 메서드 목록을 각자 가져서 기대보다 덜 줄었다; 공통 로직은 한 곳).
 
-**검증**: `PagedMemoryTest` 12개 — 공유 가능한 allocator 마다(direct, SegmentPage, 이 JVM 에서 되면 heap/ArrayPage) 병렬 벌크 경합,
+**검증**: `PagedMemoryTest` 15개 — 공유 가능한 allocator 마다(direct, SegmentPage, 이 JVM 에서 되면 heap/ArrayPage) 병렬 벌크 경합,
 좁은/넓은 원자 + 페이지 마지막 정렬 워드, trap·LE·grow, 겹치는 copy 양방향(경계 둘), grow 와 동시 접근, C 문자열(endive 기본과 동등),
 혼합 페이지(Segment/Buffer/Array/Segment) 경계 걸친 값·copy·fill·C 문자열, SegmentPage 크기·정렬 거부, 실제 DB 동시 쓰기.
-전체: sqlite 3모드 각 148 (기존 142 + PagedMemoryTest 12 − 옮겨 온 NioBufferMemoryTest 6) / jdbc 473, 실패 0.
+전체: sqlite 3모드 각 151 (기존 142 + PagedMemoryTest 15 − 옮겨 온 NioBufferMemoryTest 6) / jdbc 473, 실패 0.
 
 **성능 게이트** (`MemoryBackendBenchTest`, JDK 25, 셀마다 3회 중앙값, 기준선 = 변경 전 `7ba1933` 같은 머신 재측정)
 | 셀 | 기준선 ms | PagedMemory ms | 비율 |
@@ -1650,7 +1650,19 @@ CREATE) / eponymous 전용 `xCreate=0` / `create()` 를 덮은 모듈용 `xCreat
 | DIRECT C=64 | 61917 | 65287 | 1.054 |
 | HEAP C=64 | 65585 | 66646 | 1.016 |
 - 기하평균 1.009 (≤ 1.05), 최대 1.054 (≤ 1.10) → 통과.
-- 눈여겨볼 것: DIRECT C=64 GC 962~1197ms → 1342~1419ms (횟수 144~165 → 170~184). 후보: `BufferPage.fill` 이 0 아닌 값이면 페이지 조각마다
-  `byte[]` 를 새로 만든다 (예전엔 fill 호출당 1번). 마이크로 순차 int 는 HEAP 101~106 → 111~124ms (Page 가상 호출 한 단계), DIRECT 는 그대로.
+- 눈여겨볼 것: DIRECT C=64 GC 962~1197ms → 1342~1419ms (횟수 144~165 → 170~184). 후보였던 `BufferPage.fill` 의 페이지 조각마다
+  `byte[]` 할당은 뒤의 개선에서 없앴다 (아래). 마이크로 순차 int 는 HEAP 101~106 → 111~124ms (Page 가상 호출 한 단계), DIRECT 는 그대로.
 - JVM 에 살아 있는 Page 타입이 2개(BufferPage·SegmentPage)라 핫 경로는 bimorphic. 테스트처럼 3종을 한 JVM 에서 섞으면 megamorphic 이 되므로
   벤치는 단독 실행 (`--tests MemoryBackendBenchTest`).
+
+**머지 후 개선 (최종 리뷰에서 미룬 것들, 각각 실패하는 테스트 먼저)**
+- `BufferPage.fill` (0 아닌 값): 조각마다 `byte[len]` 할당 → 할당 없는 절대 `putLong` 루프 (앞뒤 정렬 안 된 바이트만 `put`).
+  `fill 0 아닌 값 - 페이지마다 배열을 새로 만들지 않는다`: 4MiB fill 할당 4,227,776B → 16KiB 미만 (ThreadMXBean).
+- `BufferPage` 생성자: direct 버퍼 시작이 8바이트 정렬이 아니면 `IllegalArgumentException` (`alignmentOffset(0, 8)`) — 나중에 mapped/slice 페이지를
+  꽂을 때 VarHandle 원자 연산이 날 예외로 터지지 않게.
+- `grow`: 페이지 할당이 실패하면(`OutOfMemoryError: Direct buffer memory` 등) 예외 대신 -1. 지역 배열에 먼저 만들고 다 되면 공개하므로
+  실패해도 크기·페이지 표가 그대로 (예전 두 클래스부터 있던 문제).
+- **compat 하네스** `src/compatHarness/java/.../CompatHarness.java` (`--release 11`) + `./gradlew :modules:sqlite:compatHarness` → JDK 11·17·21 toolchain 으로
+  각각 실행 (JUnit 테스트는 JDK 25 바이트코드라 옛 JVM 에서 못 돈다). JDK 25 가 못 밟는 heap ByteBuffer·`byte[]` 원자 true 경로(11~21)와
+  절대 벌크 MethodHandle 없는 `duplicate()` 경로(JDK 11: `absBulk=false`)를 덮는다: 공유 allocator 마다 병렬 벌크 경합, 좁은/넓은/경합 원자,
+  페이지 끝 좁은 원자, trap·LE, 겹치는 copy, fill, 페이지 걸친 C 문자열; 원자 불가 allocator 의 공유 거부. 3개 JDK 모두 OK.

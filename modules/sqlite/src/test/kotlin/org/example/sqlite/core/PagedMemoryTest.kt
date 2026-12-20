@@ -11,6 +11,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /** §31 PagedMemory — 페이지 백엔드(Page) 마다 같은 계약: 병렬 벌크, 원자 연산, trap·LE, grow 동시성, 겹치는 copy. */
 class PagedMemoryTest {
@@ -271,6 +272,44 @@ class PagedMemoryTest {
         assertFailsWith<WasmRuntimeException> { m.read(4 * 65536) }
         handOut = 4
         assertFailsWith<UnsupportedOperationException> { PagedMemory(MemoryLimits(5, 64, true), lying) }
+    }
+
+    @Test
+    fun `fill 0 아닌 값 - 페이지마다 배열을 새로 만들지 않는다`() {
+        val tmx = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+        for (a in listOf(BufferPage.direct(), SegmentPage.heap())) {
+            val m = PagedMemory(MemoryLimits(64, 64, true), a)
+            m.fill(0x5A, 0, 64 * 65536)                                    // 워밍업
+            val tid = Thread.currentThread().id
+            val before = tmx.getThreadAllocatedBytes(tid)
+            m.fill(0xFF.toByte(), 3, 64 * 65536 - 5)                        // 4MiB, 양 끝 정렬 안 됨
+            val allocated = tmx.getThreadAllocatedBytes(tid) - before
+            assertTrue(allocated < 16 * 1024, "$a: fill 4MiB 가 ${allocated}B 할당")
+            assertEquals(0x5A.toByte(), m.read(2)); assertEquals(0xFF.toByte(), m.read(3))
+            assertEquals(0xFF.toByte(), m.read(64 * 65536 - 6)); assertEquals(0x5A.toByte(), m.read(64 * 65536 - 5))
+        }
+    }
+
+    @Test
+    fun `BufferPage - 8바이트 정렬 안 된 direct 버퍼 거부`() {
+        val raw = java.nio.ByteBuffer.allocateDirect(65536 + 8)
+        assertFailsWith<IllegalArgumentException> { BufferPage(raw.slice(1, 65536)) }
+        BufferPage(raw.slice(8, 65536))
+    }
+
+    @Test
+    fun `grow 중 페이지 할당 실패 - 예외 대신 -1, 크기 그대로`() {
+        var n = 0
+        val flaky = object : PageAllocator {
+            override fun allocate(): Page = if (n++ == 5) throw OutOfMemoryError("Direct buffer memory") else BufferPage.direct().allocate()
+            override fun atomic() = true
+        }
+        val m = PagedMemory(lim(), flaky)          // 0..3
+        assertEquals(-1, m.grow(3))                 // 4 성공, 5 실패
+        assertEquals(4, m.pages())
+        assertFailsWith<WasmRuntimeException> { m.read(4 * 65536) }
+        assertEquals(4, m.grow(1))                  // 다음 grow 는 정상
+        assertEquals(5, m.pages())
     }
 
     @Test
