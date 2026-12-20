@@ -1,5 +1,8 @@
 package org.example.sqlite.core;
 
+import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
+
 import java.nio.charset.Charset;
 
 /**
@@ -13,6 +16,7 @@ import java.nio.charset.Charset;
  * {@link BufferPage} ({@code ByteBuffer}), {@code SegmentPage} ({@code MemorySegment}, main 소스셋).
  * {@code sealed} 를 쓰지 않는 이유: 이 파일은 {@code --release 11} 이고, JIT 는 sealed 를 devirtualization 에 쓰지 않는다.
  */
+@NullMarked
 public abstract class Page {
     public static final int SIZE = 65536;
 
@@ -85,7 +89,7 @@ public abstract class Page {
     }
 
     /** NUL 종단 문자열을 이 페이지 안에서 끝낼 수 있으면 읽고, 아니면 null ({@link PagedMemory} 일반 경로로). */
-    String readCString(int off, Charset cs) { return null; }
+    @Nullable String readCString(int off, Charset cs) { return null; }
 
     /** NUL 포함 전체를 이 페이지 안에 쓸 수 있으면 쓰고 true, 아니면 아무것도 쓰지 않고 false. */
     boolean writeCString(int off, String s, Charset cs) { return false; }

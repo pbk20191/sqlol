@@ -1,5 +1,8 @@
 package org.example.sqlite.core;
 
+import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
+
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
@@ -11,6 +14,7 @@ import java.util.Arrays;
  * <p>접근 = {@link MethodHandles#byteArrayViewVarHandle} (LE). JDK 22+ 는 {@code byte[]} 뷰의 원자 접근을 막았으므로
  * ({@link #ATOMICS} 로 감지) 그때 {@code atomic()=false} — 원자 메서드 = 일반 접근, 비공유 메모리 전용.
  */
+@NullMarked
 public final class ArrayPage extends Page {
     private static final VarHandle I16 = MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.LITTLE_ENDIAN);
     private static final VarHandle I32 = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);

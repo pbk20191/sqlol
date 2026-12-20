@@ -1,5 +1,8 @@
 package org.example.sqlite.core;
 
+import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
+
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -19,17 +22,18 @@ import java.nio.ByteOrder;
  *       {@code atomic()=false} (원자 메서드 = 일반 접근, 비공유 메모리 전용).</li>
  * </ul>
  */
+@NullMarked
 public final class BufferPage extends Page {
     private static final VarHandle INT = MethodHandles.byteBufferViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
     private static final VarHandle LONG = MethodHandles.byteBufferViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
     private static final byte[] ZEROS = new byte[SIZE];
 
     /** {@code ByteBuffer.get(int, byte[], int, int)} (JDK 13+), 없으면 null. 타입 (ByteBuffer,int,byte[],int,int)void. */
-    private static final MethodHandle ABS_GET = findAbsolute("get", byte[].class);
+    private static final @Nullable MethodHandle ABS_GET = findAbsolute("get", byte[].class);
     /** {@code ByteBuffer.put(int, byte[], int, int)} (JDK 13+), 없으면 null. */
-    private static final MethodHandle ABS_PUT = findAbsolute("put", byte[].class);
+    private static final @Nullable MethodHandle ABS_PUT = findAbsolute("put", byte[].class);
     /** {@code ByteBuffer.put(int, ByteBuffer, int, int)} (JDK 16+), 없으면 null. 타입 (ByteBuffer,int,ByteBuffer,int,int)void. */
-    private static final MethodHandle ABS_PUT_BUF = findAbsolute("put", ByteBuffer.class);
+    private static final @Nullable MethodHandle ABS_PUT_BUF = findAbsolute("put", ByteBuffer.class);
     /** 이 JVM 에서 heap ByteBuffer 의 VarHandle 원자 접근이 되는가 (JDK 11~21 true, 22+ false). */
     public static final boolean HEAP_ATOMICS = probeHeapAtomics();
 
@@ -50,7 +54,7 @@ public final class BufferPage extends Page {
     /** {@link ByteBuffer#allocate} 페이지 — JVM 힙. 공유 메모리는 JDK 11~21 에서만 ({@link #HEAP_ATOMICS}). */
     public static PageAllocator heap() { return HEAP; }
 
-    private static MethodHandle findAbsolute(String name, Class<?> src) {
+    private static @Nullable MethodHandle findAbsolute(String name, Class<?> src) {
         try {
             return MethodHandles.publicLookup()
                     .findVirtual(ByteBuffer.class, name, MethodType.methodType(ByteBuffer.class, int.class, src, int.class, int.class))

@@ -1,5 +1,7 @@
 package org.example.sqlite.core;
 
+import org.jspecify.annotations.NullMarked;
+
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -18,6 +20,7 @@ import run.endive.wasm.types.MemoryLimits;
  *
  * <p>실행: {@code ./gradlew :modules:sqlite:compatHarness} (JDK 11, 17, 21 각각).
  */
+@NullMarked
 public final class CompatHarness {
     private static int failures;
 

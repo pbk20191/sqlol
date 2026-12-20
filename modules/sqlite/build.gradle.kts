@@ -141,6 +141,10 @@ val compat: SourceSet by sourceSets.creating {
 }
 dependencies {
     "compatImplementation"("run.endive:runtime:1.1.0")
+    // Java 파일의 널 표시 (@NullMarked / @Nullable) — sqlite-jdbc 와 같은 JSpecify. 컴파일 전용 (런타임엔 없어도 됨)
+    "compatCompileOnly"("org.jspecify:jspecify:1.0.0")
+    compileOnly("org.jspecify:jspecify:1.0.0")
+    testCompileOnly("org.jspecify:jspecify:1.0.0")
 }
 tasks.named<JavaCompile>("compileCompatJava") {
     options.release.set(11)
@@ -168,6 +172,7 @@ val compatHarness: SourceSet by sourceSets.creating {
 }
 dependencies {
     "compatHarnessImplementation"("run.endive:runtime:1.1.0")
+    "compatHarnessCompileOnly"("org.jspecify:jspecify:1.0.0")
 }
 tasks.named<JavaCompile>("compileCompatHarnessJava") {
     options.release.set(11)

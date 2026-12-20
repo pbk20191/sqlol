@@ -1,5 +1,8 @@
 package org.example.sqlite.core;
 
+import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
+
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.VarHandle;
@@ -15,6 +18,7 @@ import java.nio.charset.StandardCharsets;
  * {@code long[]} 로 만든 힙 세그먼트는 8바이트 정렬이 보장되므로 int/long 원자 연산이 락 없이 VarHandle 로 된다.
  * 바이트 순서는 항상 LE 레이아웃으로만 접근한다 — 바탕 {@code long[]} 를 long 으로 직접 읽지 말 것.
  */
+@NullMarked
 public final class SegmentPage extends Page {
     private static final ByteOrder LE = ByteOrder.LITTLE_ENDIAN;
     private static final ValueLayout.OfByte U8 = ValueLayout.JAVA_BYTE;
@@ -97,7 +101,7 @@ public final class SegmentPage extends Page {
     }
 
     @Override
-    String readCString(int off, Charset cs) {
+    @Nullable String readCString(int off, Charset cs) {
         if (maxBytesPerChar(cs) == 0) return null;
         try {
             return s.getString(off, cs);   // JDK 의 SWAR strlen

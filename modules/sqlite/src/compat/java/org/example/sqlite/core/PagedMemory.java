@@ -1,5 +1,8 @@
 package org.example.sqlite.core;
 
+import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
+
 import static java.lang.Math.min;
 import static run.endive.runtime.ConstantEvaluators.computeConstantValue;
 
@@ -34,16 +37,18 @@ import run.endive.wasm.types.PassiveDataSegment;
  *
  * <p>공유 메모리인데 allocator 가 원자 연산을 못 하면 생성 시 거부한다.
  */
+@NullMarked
 public final class PagedMemory implements Memory {
     private static final int PAGE_SHIFT = 16;
     private static final int PAGE_MASK = PAGE_SIZE - 1;
 
     private final MemoryLimits limits;
     private final PageAllocator alloc;
-    private final Page[] pages;
+    /** [0, nPages) 는 항상 채워져 있고, 그 위는 null (grow 전) — 핫 경로는 null 을 NPE → out of bounds 로 바꾼다. */
+    private final @Nullable Page[] pages;
     private volatile int nPages;
     private final ReentrantLock growLock = new ReentrantLock();
-    private DataSegment[] dataSegments;
+    private DataSegment @Nullable [] dataSegments;
 
     public PagedMemory(MemoryLimits limits, PageAllocator alloc) {
         if (limits.shared() && !alloc.atomic())
@@ -106,10 +111,10 @@ public final class PagedMemory implements Memory {
     // ---- 초기화 ----
 
     @Override
-    public void initialize(Instance instance, DataSegment[] dataSegments) { initialize(instance, dataSegments, 0); }
+    public void initialize(Instance instance, DataSegment @Nullable [] dataSegments) { initialize(instance, dataSegments, 0); }
 
     @Override
-    public void initialize(Instance instance, DataSegment[] dataSegments, int memoryIndex) {
+    public void initialize(Instance instance, DataSegment @Nullable [] dataSegments, int memoryIndex) {
         this.dataSegments = dataSegments;
         if (dataSegments == null) return;
         for (DataSegment s : dataSegments) {
