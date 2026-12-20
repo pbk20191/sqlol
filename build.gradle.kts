@@ -41,13 +41,9 @@ dependencies {
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit5")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
-    // Source: https://mvnrepository.com/artifact/org.jetbrains.kotlinx/kotlinx-coroutines-swing
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-javafx:1.10.2")
-//    implementation("org.springframework.boot:spring-boot-starter-data-r2dbc")
-    implementation("com.h2database:h2:2.4.240")
-    // Source: https://mvnrepository.com/artifact/io.r2dbc/r2dbc-h2
-//    implementation("io.r2dbc:r2dbc-h2:1.1.0.RELEASE")
+    // DB = sqlol 자체 (SQLite→wasm→JVM 바이트코드, jdbc:sqlite:) — Hibernate 는 커뮤니티 SQLiteDialect
+    implementation(project(":modules:sqlite-jdbc"))
+    implementation("org.hibernate.orm:hibernate-community-dialects")
     implementation("org.springframework.boot:spring-boot-starter-data-jpa")
     implementation("org.springframework.boot:spring-boot-starter-jdbc")
     implementation(kotlin("stdlib"))

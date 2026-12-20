@@ -28,6 +28,7 @@ class SqlolApplication {
             System.setProperty("jdk.pollerMode", "2")
             System.setProperty("reactor.schedulers.defaultBoundedElasticOnVirtualThreads", "true")
             System.setProperty("java.awt.headless", "true")
+            java.nio.file.Files.createDirectories(java.nio.file.Path.of("data"))   // jdbc:sqlite:./data/sqlol.db
             runApplication<SqlolApplication>(*args) {
 
                 this.setWebApplicationType(WebApplicationType.REACTIVE)
