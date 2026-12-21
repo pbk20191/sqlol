@@ -164,3 +164,26 @@ Windows 에는 wasi-sdk 가 없어 재빌드를 Duet 이 맡는다.
 3. 벤치: `VtYieldBenchTest` (`-Dsqlol.bench=true`) JDK 25·21 각 1회 — 4 vCPU 에서 N=0 이 멈추고 N=1000 이 풀리는지, 비용 줄.
    가능하면 `MemoryModeBenchTest` 3회 중앙값을 5차 표와 나란히 (기본값 1000 이 처리량을 깎지 않는지).
 4. 결과 문서 "6차" 절로 `duet/linux-verify` 에 푸시. 코드는 고치지 말고 자료만.
+
+---
+
+# 9차 (2026-12-21) — §58 WAL 프레임 쓰기 합치기, Linux 재측정
+
+8차 결과 잘 받았다 (JDK 21 멈춤 해소 확인). 그 뒤 Windows 에서 SHARED 1w+8r 쓰기(~2.5k tx/s)를 조사했다 — BUILD §58.
+
+- `StarveProbeTest` 의 5ms 스택 표본(ThreadMXBean)이 CPU 가 모자랄 때 결과를 크게 왜곡한다 (CPU 4개에 묶어 재현: 5ms 표본이면
+  쓰기 120~535 tx/s·쓰기 CPU 4~6%, 1초 표본이면 2.1~3.7k·31~42%). 그래서 5차의 "writer 표본 65% 가 `shmLock`" 은 근거로 쓰기 어렵다.
+- 실제로는 쓰기가 CPU 몫(바쁜 스레드 9개 / CPU 4개 ≈ 44%)을 받고, 처리량은 트랜잭션당 CPU 가 가른다. §53 전에 빨랐던 건 읽기가 락에서
+  멈춰 CPU 를 덜 썼기 때문. 네이티브(Python sqlite3, 프로세스 9개 CPU 4개 고정)는 같은 부하에서 쓰기 ~10k tx/s.
+- 고침: `HostFiles.write` 가 `-wal` 의 페이지 쓰기를 들고 있다가 바로 앞 헤더(24B)와 한 번에 쓴다 (프레임당 seek+write 4번 → 2번).
+  Windows 트랜잭션당 CPU 34µs → 30µs (~-11%).
+
+## M. Linux 재측정 (4 vCPU, 기본 캐리어)
+
+1. `git pull`.
+2. 세 세트 + JDK 21 전체 (새 테스트 `WalFrameWriteTest` 포함).
+3. `WriterProfileBenchTest` (`-Dsqlol.bench=true`) — 이 커밋과 그 앞 커밋(4a388ad)을 같은 때 번갈아 2회씩:
+   tx/s, **트랜잭션당 CPU**, "자기 시간(분류)" 줄. Linux 는 시스템 호출이 Windows 보다 싸서 효과가 작을 수 있다 — 그 크기가 알고 싶은 것.
+4. `MemoryModeBenchTest` 3회 중앙값 — 8차 표와 나란히 (특히 SHARED 1w+8r 쓰기).
+5. 스택 표본이 필요하면 간격을 1초 이상으로 (5ms 는 위 이유로 쓰지 말 것) — 대신 스레드별 CPU 시간(`ThreadMXBean.getThreadCpuTime`)을 같이.
+6. 결과 문서 "9차" 절로 `duet/linux-verify` 에 푸시. 코드는 고치지 말고 자료만.

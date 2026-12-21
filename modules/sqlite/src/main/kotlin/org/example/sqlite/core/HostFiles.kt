@@ -39,6 +39,11 @@ internal object HostFiles {
     private val READ_STRIPES = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
 
     private const val OK = 0
+    /** WAL 프레임 헤더 크기 (`WAL_FRAME_HDRSIZE`). */
+    private const val WAL_FRAME_HDR = 24
+    /** 들고 있을 쓰기 크기 — SQLite 페이지 크기 범위 (512..65536). */
+    private const val HOLD_MIN = 512
+    private const val HOLD_MAX = 65536
     private const val BUSY = 5
     const val IOERR_LOCK = 3850   // SQLITE_IOERR | (15<<8)
 
@@ -66,6 +71,14 @@ internal object HostFiles {
         val readLocks = Array(READ_STRIPES) { ReentrantLock() }
 
         fun holdsLocks(): Boolean = dbLevel != 0 || dms != null || slot.any { it != null }
+
+        /** WAL 프레임 쓰기 합치기 (§58) 대상 — `-wal` 파일만. */
+        val wal = path.fileName.toString().endsWith("-wal")
+        /** 들고 있는 페이지: [frame] 의 [WAL_FRAME_HDR] 부터 [heldLen] 바이트, 파일 위치 [heldPos]. [io] 아래에서만 바꾼다. */
+        @Volatile var held = false
+        var frame = ByteArray(0)
+        var heldPos = 0L
+        var heldLen = 0
     }
 
     /** 열린 파일 하나 (같은 경로의 핸들들은 채널·락 상태를 나눈다). */
@@ -98,6 +111,7 @@ internal object HostFiles {
 
     private fun maybeClose(e: Entry) {
         if (e.refs > 0 || e.holdsLocks()) return
+        runCatching { flushHeldLocked(e) }
         entries.remove(e.path, e)
         runCatching { e.raf.close() }
         runCatching { e.append?.close() }
@@ -112,6 +126,7 @@ internal object HostFiles {
     /** dst(힙 버퍼)가 꽉 차거나 파일 끝까지 읽는다. 읽은 바이트 수 (끝이면 그보다 적다). */
     fun read(h: Handle, dst: ByteBuffer, pos: Long): Int {
         val e = h.en
+        if (e.held) flushHeldLocked(e)
         val a = dst.array(); val off = dst.arrayOffset() + dst.position(); val len = dst.remaining()
         var n = 0
         // 비어 있는 줄을 먼저 찾고, 다 차 있으면 스레드별 줄에서 기다린다
@@ -141,21 +156,55 @@ internal object HostFiles {
         e.readers[i] ?: RandomAccessFile(e.path.toFile(), "r").also { e.readers[i] = it }
     }
 
-    /** src(힙 버퍼)를 전부 쓴다. */
+    /**
+     * src(힙 버퍼)를 전부 쓴다.
+     *
+     * §58 WAL 프레임 쓰기 합치기: SQLite 는 프레임마다 페이지를 먼저 쓰고 그 바로 앞 24바이트에 헤더를 쓴다 (`walWriteOneFrame`).
+     * `-wal` 의 [HOLD_MIN]..[HOLD_MAX] 바이트 쓰기는 바로 쓰지 않고 들고 있다가, 다음 쓰기가 그 앞의 헤더면 둘을 한 번에 쓴다
+     * (seek+write 4번 → 2번). 그 밖의 쓰기·읽기·크기·자르기·sync·닫기는 들고 있던 것을 먼저 써서 순서를 그대로 지킨다.
+     */
     fun write(h: Handle, src: ByteBuffer, pos: Long) {
         val e = h.en
+        val a = src.array(); val off = src.arrayOffset() + src.position(); val n = src.remaining()
         e.io.withLock {
-            e.raf.seek(pos)
-            e.raf.write(src.array(), src.arrayOffset() + src.position(), src.remaining())
+            if (e.held) {
+                if (n == WAL_FRAME_HDR && pos + WAL_FRAME_HDR == e.heldPos) {
+                    System.arraycopy(a, off, e.frame, 0, n)
+                    e.held = false   // 실패해도 버린다 — 헤더 쓰기가 실패한 프레임은 SQLite 가 무효로 보고 다시 쓴다
+                    rawWrite(e, pos, e.frame, 0, n + e.heldLen)
+                    src.position(src.limit())
+                    return
+                }
+                flushHeld(e)
+            }
+            if (e.wal && n in HOLD_MIN..HOLD_MAX) {
+                if (e.frame.size < WAL_FRAME_HDR + n) e.frame = ByteArray(WAL_FRAME_HDR + n)
+                System.arraycopy(a, off, e.frame, WAL_FRAME_HDR, n)
+                e.heldPos = pos; e.heldLen = n; e.held = true
+            } else rawWrite(e, pos, a, off, n)
         }
         src.position(src.limit())
     }
 
-    fun size(h: Handle): Long = h.en.raf.length()
-    fun truncate(h: Handle, size: Long) { val e = h.en; e.io.withLock { e.raf.setLength(size) } }
+    private fun rawWrite(e: Entry, pos: Long, a: ByteArray, off: Int, n: Int) {
+        e.raf.seek(pos)
+        e.raf.write(a, off, n)
+    }
+
+    /** [e.io] 아래에서. 쓰기가 실패하면 그대로 들고 있어 다음 동작이 다시 시도한다 (예외는 그 동작의 오류가 된다). */
+    private fun flushHeld(e: Entry) {
+        if (!e.held) return
+        rawWrite(e, e.heldPos, e.frame, WAL_FRAME_HDR, e.heldLen)
+        e.held = false
+    }
+
+    private fun flushHeldLocked(e: Entry) { e.io.withLock { flushHeld(e) } }
+
+    fun size(h: Handle): Long { val e = h.en; if (e.held) flushHeldLocked(e); return e.raf.length() }
+    fun truncate(h: Handle, size: Long) { val e = h.en; e.io.withLock { flushHeld(e); e.raf.setLength(size) } }
     /** `RandomAccessFile` 은 fdatasync 구분이 없다 — 항상 fsync. */
     @Suppress("UNUSED_PARAMETER")
-    fun sync(h: Handle, metadata: Boolean) { h.en.raf.fd.sync() }
+    fun sync(h: Handle, metadata: Boolean) { val e = h.en; if (e.held) flushHeldLocked(e); e.raf.fd.sync() }
 
     /**
      * [arena] 수명의 매핑 (그 arena 를 닫으면 바로 풀린다). GC 에 맡기면 안 된다: Windows 는 매핑이 남은 파일을 자를 수 없어
