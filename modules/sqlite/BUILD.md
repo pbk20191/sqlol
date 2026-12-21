@@ -2396,3 +2396,31 @@ PER_CONNECTION r=8 = 622 vs 770, SHARED 고정 8MiB r=8 = 646 vs 668. 고정 힙
   — 후자는 **손대지 않은 9624050 에서도 Linux(CPU 4)에서 나고** 3ee628b 에서는 3.8초에 통과한다 (§53 뒤). 가상 스레드 캐리어를
   24개로 주면(`-Djdk.virtualThreadScheduler.parallelism=24`) 이 브랜치에서도 기본·SHARED 모두 1~6초에 통과. 자세한 건 결과 문서 5차.
 - wasm 은 서로 다른 두 경로에서 같은 바이트 (`1f5459362b0937e9d43ee23ad1bc2efb`).
+
+## §55. JDK 25+ 가상 스레드 양보는 `parkNanos(1)` — `Thread.yield()` 가 타이머로 깬 스레드에 차례를 못 넘긴다 (2026-12-21, Windows)
+
+증상 (Duet 결과 문서 5차 I5): `FixedHeapTest` 일관성 테스트가 Linux(CPU 4)에서 5분 시간 초과. Windows 에서 캐리어를 4개로
+(`-Djdk.virtualThreadScheduler.parallelism=4`, 이제 테스트 JVM 으로 전달된다) 주면 똑같이 재현, 5개면 6초에 통과.
+
+- 계측: 읽기 4개는 초당 ~570 문장씩 계속 진행, 커밋은 50 에서 멈춤 — 한 writer 는 첫 `wal_checkpoint(RESTART)` 의 busy handler,
+  다른 writer 는 `BEGIN IMMEDIATE` 의 busy handler 에서 잠든 채 **다시 올라오지 못함** (busy_timeout 5초가 끝나지도 않는다).
+  읽기 4개가 막히는 곳 없이 캐리어 4개를 다 쥐어서다. §53 전엔 읽기가 페이지 캐시 락에서 잠깐씩 park 해 틈이 났다 (§53 이 원인이
+  아니라 가리던 것을 걷어냈다).
+- `yieldEveryOps = 1000` 도 안 풀렸다 — 양보는 초당 ~3,300회 일어나는데 writer 는 그대로. **순수 Java 로 재현**
+  (캐리어 4, 쉬지 않는 가상 스레드 4 + `sleep(10)` 루프 하나, 3초 동안 깨어난 횟수, 이상값 ~300):
+
+  | 회전하는 쪽이 부르는 것 | JDK 21.0.3 | JDK 25.0.5 (jbr) | JDK 26.0.1 |
+  |---|---|---|---|
+  | 없음 | 0 | 0 | 0 |
+  | `Thread.yield()` | 190 | **0** | **0** |
+  | `Thread.sleep(0)` | 190 | **0** | — |
+  | `LockSupport.parkNanos(1)` | 193 | 295 | 296 |
+
+  JDK 25 부터 타이머로 깨는 가상 스레드는 yield 하는 스레드들 뒤로 차례가 오지 않는다 (§23 의 측정은 writer 가 락에서 unpark
+  되는 경우라 yield 로 풀렸다). 호출당 비용 (경합 없음): JDK 25 yield 0.5~0.7µs / parkNanos(1) 0.9~1.0µs, JDK 21 yield 0.4~0.7µs / parkNanos(1) ~5µs.
+- 고침: `xProgress` 의 양보를 `JvmVfsRuntime.vtYield()` 로 — JDK 25+ 는 `parkNanos(1)`, 21 은 그대로 `Thread.yield()`.
+  인터럽트 플래그가 서 있으면 parkNanos 는 바로 돌아오고 플래그를 지우지 않는다 (§49 그대로).
+- 테스트: 일관성 테스트에 `yieldEveryOps = 1000` — 쉬지 않는 가상 스레드 읽기가 캐리어 수만큼이면 앱도 이걸 켜야 한다 (§23).
+  기본값(0 = 끔)은 그대로: 양보는 사용자가 고르는 동작으로 둔다.
+- 결과 (Windows): 캐리어 4개로 sqlite 221 실패 0 (일관성 테스트 포함). 기본 캐리어로 sqlite 221 (JDK 25·21)·jdbc 484 (25·21)·Spring 3·
+  NATIVE 락 sqlite 221·jdbc 484 모두 실패 0. 맞춤 페이지 캐시(§54) wasm 위.

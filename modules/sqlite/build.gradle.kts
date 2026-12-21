@@ -284,6 +284,8 @@ tasks.withType<Test>().configureEach {
     // §32/§34 상호운용 테스트의 네이티브 CLI 위치 (없으면 PATH → 흔한 Unix 위치)
     System.getProperty("sqlol.sqlite3")?.let { systemProperty("sqlol.sqlite3", it) }
     System.getProperty("sqlol.benchHeap")?.let { maxHeapSize = it }
+    // 가상 스레드 캐리어 수 — 코어가 적은 기계(예: Linux 4 vCPU)를 재현할 때. 예: -Djdk.virtualThreadScheduler.parallelism=4
+    System.getProperty("jdk.virtualThreadScheduler.parallelism")?.let { systemProperty("jdk.virtualThreadScheduler.parallelism", it) }
 }
 
 // §39 Java 21 에서 전체 테스트 — **jar** 를 클래스패스에 (Multi-Release 선택은 jar 에서만 일어난다: 21 = 기본본).
