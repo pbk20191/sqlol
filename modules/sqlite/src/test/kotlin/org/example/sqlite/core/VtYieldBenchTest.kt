@@ -37,19 +37,23 @@ class VtYieldBenchTest {
             val total = wc[0].queryLong("SELECT count(*) FROM t")
             assertEquals(1200L, total)
             val res = if (doneMs >= 0) "writer 1200건 ${"%.0f".format(doneMs)}ms" else "writer 30초 안에 못 끝냄 (${wroteAt}/1200)"
-            val line = "[vty N=$n] $res, 읽기 ${"%.0f".format(readsAt / elapsed)}q/s, 양보 ${ds.rt.vtYields.sum()}회"
+            val line = "[vty N=$n] $res, 읽기 ${"%.0f".format(readsAt / elapsed)}q/s, 양보 ${yields(ds)}회"
             (wc + rc).forEach { it.close() }
             return line
         }
     }
 
-    private fun overhead(n: Int, virtual: Boolean): Double {
+    /** PER_CONNECTION(기본)은 커넥션마다 런타임이 따로라 [SqliteDataSource.rt] 하나로는 0 만 보인다 — 전부 더한다. */
+    private fun yields(ds: SqliteDataSource) = ds.runtimes().sumOf { it.vtYields.sum() }
+
+    private fun overhead(n: Int, virtual: Boolean): Pair<Double, Long> {
         SqliteDataSource(Files.createTempDirectory("vto"), "o.db", SqliteOptions(yieldEveryOps = n)).use { ds ->
             ds.getConnection().use { c ->
                 c.execute("CREATE TABLE t(x, y)")
                 c.execute("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<100000) INSERT INTO t SELECT i % 1000, i FROM r")
                 val q = "SELECT sum(y), count(DISTINCT x) FROM t WHERE y % 3 = 0"
-                val body = { repeat(3) { c.queryLong(q) }; val t0 = System.nanoTime(); repeat(20) { c.queryLong(q) }; (System.nanoTime() - t0) / 1e6 / 20 }
+                val body = { repeat(3) { c.queryLong(q) }; val y0 = yields(ds); val t0 = System.nanoTime(); repeat(20) { c.queryLong(q) }
+                    (System.nanoTime() - t0) / 1e6 / 20 to (yields(ds) - y0) / 20 }
                 return if (virtual) Executors.newVirtualThreadPerTaskExecutor().use { it.submit(body).get() } else body()
             }
         }
@@ -61,7 +65,8 @@ class VtYieldBenchTest {
         println("[vty] carriers=${System.getProperty("jdk.virtualThreadScheduler.parallelism") ?: Runtime.getRuntime().availableProcessors()}")
         for (n in listOf(0, 10_000, 1000, 100)) println(load(n))
         for (n in listOf(0, 10_000, 1000, 100)) {
-            println("[vty-cost N=$n] 쿼리 1건(10만 행 스캔): 플랫폼 ${"%.2f".format(overhead(n, false))}ms, 가상 ${"%.2f".format(overhead(n, true))}ms")
+            val (p, _) = overhead(n, false); val (v, y) = overhead(n, true)
+            println("[vty-cost N=$n] 쿼리 1건(10만 행 스캔): 플랫폼 ${"%.2f".format(p)}ms, 가상 ${"%.2f".format(v)}ms (양보 ${y}회/건)")
         }
     }
 }
