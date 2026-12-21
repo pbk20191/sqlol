@@ -180,10 +180,13 @@ Windows 에는 wasi-sdk 가 없어 재빌드를 Duet 이 맡는다.
 
 ## M. Linux 재측정 (4 vCPU, 기본 캐리어)
 
+WAL 프레임 쓰기 합치기(17cd950)는 SQLite 쓰기 순서(페이지 먼저, 헤더 나중)를 어겨 `native-locking` 에서 되돌렸다 (BUILD §58).
+코드는 `wal-frame-combine` 브랜치에 따로 있다. 이 브랜치 HEAD 의 `HostFiles` 는 4a388ad 와 같다.
+
 1. `git pull`.
-2. 세 세트 + JDK 21 전체 (새 테스트 `WalFrameWriteTest` 포함).
-3. `WriterProfileBenchTest` (`-Dsqlol.bench=true`) — 이 커밋과 그 앞 커밋(4a388ad)을 같은 때 번갈아 2회씩:
-   tx/s, **트랜잭션당 CPU**, "자기 시간(분류)" 줄. Linux 는 시스템 호출이 Windows 보다 싸서 효과가 작을 수 있다 — 그 크기가 알고 싶은 것.
+2. 세 세트 + JDK 21 전체.
+3. (선택) `WriterProfileBenchTest` (`-Dsqlol.bench=true`) — 이 브랜치 HEAD 와 `origin/wal-frame-combine` 을 같은 때 번갈아 2회씩:
+   tx/s, **트랜잭션당 CPU**, "자기 시간(분류)" 줄. Linux 에서 합치기 효과가 얼마인지 기록용 (채택 여부와 무관).
 4. `MemoryModeBenchTest` 3회 중앙값 — 8차 표와 나란히 (특히 SHARED 1w+8r 쓰기).
-5. 스택 표본이 필요하면 간격을 1초 이상으로 (5ms 는 위 이유로 쓰지 말 것) — 대신 스레드별 CPU 시간(`ThreadMXBean.getThreadCpuTime`)을 같이.
+5. 스택 표본이 필요하면 간격을 1초 이상으로 (5ms 는 BUILD §58 이유로 쓰지 말 것) — 대신 스레드별 CPU 시간(`ThreadMXBean.getThreadCpuTime`)을 같이.
 6. 결과 문서 "9차" 절로 `duet/linux-verify` 에 푸시. 코드는 고치지 말고 자료만.

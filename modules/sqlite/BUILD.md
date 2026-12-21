@@ -2474,7 +2474,7 @@ PER_CONNECTION r=8 = 622 vs 770, SHARED 고정 8MiB r=8 = 646 vs 668. 고정 힙
   (읽기·쓰기 합산 — 짧은 문장도 진행 카운터가 쌓이는 것으로 보이나 누가 양보했는지는 안 나눴다) 20초 동안 커밋이 진행했다.
   다만 한 번 5초 가까이 커밋이 멈췄다 풀린 구간이 있었다 — 따로 볼 거리.
 
-## §58. WAL 프레임 쓰기 합치기 + SHARED 1w+8r 쓰기 조사 (2026-12-21, Windows)
+## §58. SHARED 1w+8r 쓰기 조사 + WAL 프레임 쓰기 합치기 (되돌림 — `wal-frame-combine` 브랜치로 분리) (2026-12-21, Windows)
 
 **조사: SHARED 쓰기 1 + 읽기 8 이 Linux 4 vCPU 에서 ~2.5k tx/s (§53 전 6~8.5k) — 락이 아니라 CPU 몫.**
 - Duet 의 `StarveProbeTest` 는 5ms 마다 `ThreadMXBean` 으로 스택을 뜬다. CPU 가 모자라면 그 표본이 결과를 크게 왜곡한다
@@ -2491,7 +2491,9 @@ wasm 코드 43% (VDBE 로 보이는 `func_201` 21%, 벤치의 `printf` 패딩 `s
 linear memory 19% (`PagedMemory` 페이지 표 — §31 구조 비용), fsync 6% (체크포인트). wasm 은 §50 에서 name 섹션을 지워
 내부 함수 이름이 없다 — export 표와 본문 크기로 짐작했다 (`func_N` = import 80개를 포함한 함수 인덱스).
 
-**고침: WAL 프레임 쓰기 합치기 (`HostFiles.write`)**
+**WAL 프레임 쓰기 합치기 (`HostFiles.write`) — 시도 후 되돌림.** 17cd950 에 넣었다가 SQLite 의 "페이지 먼저, 헤더 나중" 쓰기 순서를
+어기는 것이라 본선에서 뺐다. 코드·테스트(`WalFrameWriteTest`)는 `wal-frame-combine` 브랜치(17cd950)에 그대로 있다.
+`native-locking` 의 `HostFiles` 는 4a388ad 와 같다 (쓰기마다 seek+write). 아래는 그 시도의 기록.
 - SQLite 3.55 `walWriteOneFrame` 은 프레임마다 페이지(szPage)를 먼저, 그 바로 앞 24바이트에 헤더를 나중에 쓴다. 우리 쓰기는
   `RandomAccessFile` seek+write (인터럽트 무관이 필요해 위치 지정 `FileChannel` 을 못 쓴다) 라 프레임 하나에 시스템 호출 4번.
 - `-wal` 파일의 512..65536 바이트 쓰기는 바로 쓰지 않고 `Entry` 에 복사해 들고 있다가, 다음 쓰기가 그 앞 24바이트(헤더)면
@@ -2505,3 +2507,7 @@ linear memory 19% (`PagedMemory` 페이지 표 — §31 구조 비용), fsync 6%
   28~29% → 20~23%. 처리량은 fsync 편차로 흔들려(22~30k) 비교에 쓰지 않았다.
 - 테스트: `WalFrameWriteTest` — 합쳐 쓰기, 들고 있는 동안 읽기·크기·sync·다른 쓰기·같은 자리 덮어쓰기·자르기 전에 먼저 쓰기,
   닫을 때 쓰기, WAL 이 아닌 파일은 안 들기.
+- 다른 길 (안 함): `RandomAccessFile.write(byte[],off,len)` 의 `off` 는 배열 안 위치라 seek 는 그대로 필요하고, 위치 지정 쓰기(pwrite)는
+  `FileChannel.write(ByteBuffer, long)` 뿐인데 인터럽트에 채널이 닫힌다. `-wal` 전용 채널 + 인터럽트 때 다시 열고 재시도는 락 면에서는
+  안전하나 (SQLite 는 `-wal` 에 락을 걸지 않는다) 기대 이득이 `seek0` 몫 ~4% 라 보류. WAL 쓰기 순서(X+24 → X → X+4144)가
+  이어지지 않아 seek 건너뛰기도 안 된다.
