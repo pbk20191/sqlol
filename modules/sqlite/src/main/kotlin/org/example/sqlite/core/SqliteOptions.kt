@@ -141,7 +141,7 @@ enum class TempStore {
  *   - 거절(RejectedExecutionException)하면 정렬은 보조 스레드 없이 계속하고, 매핑은 SQLITE_IOERR_SHMMAP.
  *   워커 커넥션 자체는 스레드를 쓰지 않는다 (§22).
  * @param yieldEveryOps 0 보다 크면 SQLite VM 명령 이 개수마다, 호출 스레드가 가상 스레드일 때 캐리어를 내어 준다
- *   (§23 — JDK 21 `Thread.yield()`, JDK 25+ `LockSupport.parkNanos(1)`, §55). 기본 10000 (§56).
+ *   (§23 — `LockSupport.parkNanos(1)`, §55·§57). 기본 10000 (§56).
  *   가상 스레드 여러 개가 쿼리를 쉬지 않고 돌릴 때 다른 가상 스레드가 캐리어를 못 얻어 굶는 것을 막는다 — 끄면(0)
  *   쉬지 않는 가상 스레드 쿼리가 캐리어 수만큼일 때 busy handler 에서 잠든 쓰기가 다시 돌지 못해 멈출 수 있다.
  *   플랫폼 스레드에선 양보하지 않는다 (진행 콜백은 인터럽트 확인 §49 때문에 어차피 불린다 — 주기가 이 값).

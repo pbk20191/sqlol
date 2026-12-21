@@ -55,7 +55,7 @@ import kotlin.concurrent.write
  *   슬롯이 모자라 대기열에서 막히는 실행기는 교착된다. 거절(RejectedExecutionException)하면 그 spawn 만 실패하고
  *   SQLite 는 보조 스레드 없이 계속한다.
  * @param yieldEveryOps 0 보다 크면 워커 커넥션마다 SQLite progress handler 를 VM 명령 이 개수마다 걸어, 호출 스레드가
- *   **가상 스레드일 때만** 캐리어를 내어 준다 (§23, JDK 25+ 는 `parkNanos(1)` — §55). 오래 도는 쿼리가 캐리어를 독점해 다른 가상 스레드(예: 락을 기다리던
+ *   **가상 스레드일 때만** 캐리어를 내어 준다 (§23, `parkNanos(1)` — §55·§57). 오래 도는 쿼리가 캐리어를 독점해 다른 가상 스레드(예: 락을 기다리던
  *   writer)가 굶는 것을 막는다. 플랫폼 스레드에선 콜백만 불리고 양보하지 않는다. 0 = 끔.
  */
 internal class JvmVfsRuntime(
@@ -850,16 +850,12 @@ internal class JvmVfsRuntime(
         private const val WASI_EINTR = 27L
 
         /**
-         * JDK 25 부터 `Thread.yield()` (와 `sleep(0)`) 는 캐리어가 모두 바쁠 때 **타이머로 깨어난** 가상 스레드
-         * (busy handler 의 sleep 등)에게 차례를 넘기지 못한다 — 순수 Java 로도 재현 (§55). `parkNanos(1)` 은 넘긴다.
-         * JDK 21 은 yield 로 충분하고 parkNanos 가 ~5µs 로 비싸 그대로 둔다.
+         * 가상 스레드에서 캐리어를 내어 준다 — `Thread.yield()` 가 아니라 `parkNanos(1)`.
+         * yield 는 캐리어가 모두 바쁠 때 **타이머로 깨어난** 가상 스레드(busy handler 의 sleep 등)에게 차례를 넘긴다는 보장이 없다:
+         * JDK 25+ 는 아예 못 넘기고 (§55), JDK 21 도 양보가 드물면 (기본 10000) 못 넘겨 멈춘다 (§57). parkNanos 는 두 JDK 모두 넘긴다.
+         * 인터럽트 플래그가 서 있으면 parkNanos 는 바로 돌아온다 (플래그 유지, §49).
          */
-        private val YIELD_BY_PARK = Runtime.version().feature() >= 25
-
-        /** 가상 스레드에서 캐리어를 내어 준다 — 인터럽트 플래그가 서 있으면 parkNanos 는 바로 돌아온다 (플래그 유지, §49). */
-        internal fun vtYield() {
-            if (YIELD_BY_PARK) java.util.concurrent.locks.LockSupport.parkNanos(1) else Thread.yield()
-        }
+        internal fun vtYield() = java.util.concurrent.locks.LockSupport.parkNanos(1)
         private const val MAX_PAGES = 32768
         /** wal-index 슬롯 상한 — 8MiB = region 쌍 128개 (WAL 프레임 약 100만 개분). 지연 할당. */
         private const val SHM_BYTES = 8 * 1024 * 1024

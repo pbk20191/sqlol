@@ -2457,3 +2457,19 @@ PER_CONNECTION r=8 = 622 vs 770, SHARED 고정 8MiB r=8 = 646 vs 668. 고정 힙
   대가는 읽기가 캐리어를 내놓는 간격 — 이 스캔 기준 1000 명령 ≈ 0.6ms 라 최대 ~6ms. 인터럽트 확인(§49) 주기도 같이 10000 이 된다.
 - 대안으로 명령 개수 대신 시간(예: 2ms 넘게 쥐면 양보)도 있었으나 옵션 의미가 바뀌어 보류.
 - 테스트: 일관성 테스트는 이제 기본값으로 돈다 (`yieldEveryOps` 지정 제거).
+
+## §57. 양보는 JDK 21 도 `parkNanos(1)` (2026-12-21, Duet Linux 7차 + Windows 재현)
+
+- 증상 (Duet 7차, `09e6267` 기본 10000): Linux 4 vCPU **JDK 21** 에서 `FixedHeapTest` 일관성 테스트가 4회 중 3회 5분 시간 초과.
+  JDK 25 는 통과. 덤프는 §55 와 같은 모습 — 쓰기 둘은 busy 잠(`VirtualThread.sleepNanos`), 읽기 4개만 `sqlite3_step` 안에서 돈다.
+- Windows 재현: JDK 21 (corretto 21.0.3) `-Djdk.virtualThreadScheduler.parallelism=4` → 3회 모두 150초 넘게 멈춤.
+  같은 조건에서 `vtYield()` 를 `parkNanos(1)` 로만 바꾸니 3회 모두 통과 (18~24초, gradle 포함).
+- 해석: §55 의 순수 Java 재현에선 JDK 21 yield 가 통했지만, 그건 양보를 쉬지 않고 부를 때다. 이 테스트의 읽기(`SELECT sum(bal)`, 2000행)는
+  쿼리당 VM 명령 ~1만이라 10000 이면 양보가 드물고, JDK 21 의 yield 는 그때 타이머로 깬 writer 에게 차례를 넘긴다는 보장이 없다
+  (1000 이던 6차엔 통과). parkNanos 는 타이머를 거쳐 다시 스케줄러 큐로 들어가므로 깨어나 기다리던 writer 와 공정하게 줄을 선다.
+- 비용: 띄엄띄엄(50·300µs 간격) 부를 때 JDK 21 parkNanos 6.1·7.5µs, yield 1.8·2.0µs (Windows, `Spaced.java`). JDK 25 parkNanos 6~9µs 와 같은 급.
+  기본 10000 이면 10만 행 스캔 1건에 53회라 무시할 만하다 (§56 표: Linux 에서도 ~1% 추정, Duet 7차 JDK 25 실측 +4%).
+- 고침: `JvmVfsRuntime.vtYield()` = 언제나 `LockSupport.parkNanos(1)`. JDK 버전 분기(`YIELD_BY_PARK`) 삭제.
+- 참고 (탐침, 커밋 안 함): 점 조회만 쉬지 않고 도는 읽기 4 + 쓰기 2, N=1000·캐리어 4·JDK 25 에서도 양보가 초당 ~2,700회 일어나고
+  (읽기·쓰기 합산 — 짧은 문장도 진행 카운터가 쌓이는 것으로 보이나 누가 양보했는지는 안 나눴다) 20초 동안 커밋이 진행했다.
+  다만 한 번 5초 가까이 커밋이 멈췄다 풀린 구간이 있었다 — 따로 볼 거리.
