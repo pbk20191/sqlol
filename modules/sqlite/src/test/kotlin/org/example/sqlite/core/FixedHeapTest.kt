@@ -101,10 +101,10 @@ class FixedHeapTest {
 
     @Test
     fun `일관성 - 작은 고정 풀에서 동시 쓰기와 읽기, 체크포인트 반복`() {
-        // 읽기 4개가 쉬지 않고 도는 가상 스레드라, 캐리어가 4개뿐인 기계(Linux 4 vCPU)에선 busy handler 에서 잠든 쓰기가
-        // 다시 올라가지 못해 멈췄다 (§55) — 이런 부하가 쓰라고 있는 것이 yieldEveryOps (§23).
+        // 읽기 4개가 쉬지 않고 도는 가상 스레드라, 캐리어가 4개뿐인 기계(Linux 4 vCPU)에선 yieldEveryOps 를 끄면
+        // busy handler 에서 잠든 쓰기가 다시 올라가지 못해 멈춘다 (§55) — 기본값(1000, §56)이 이것을 막는다.
         SqliteDataSource(Files.createTempDirectory("fixedheap-cons"), "c.db",
-            SqliteOptions(fixedHeapMiB = 4, yieldEveryOps = 1000)).use { ds ->
+            SqliteOptions(fixedHeapMiB = 4)).use { ds ->
             ds.getConnection().use { con ->
                 con.execute("CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER, pad BLOB)")
                 con.execute("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 2000) " +

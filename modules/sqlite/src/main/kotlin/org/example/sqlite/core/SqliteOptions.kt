@@ -141,8 +141,10 @@ enum class TempStore {
  *   - 거절(RejectedExecutionException)하면 정렬은 보조 스레드 없이 계속하고, 매핑은 SQLITE_IOERR_SHMMAP.
  *   워커 커넥션 자체는 스레드를 쓰지 않는다 (§22).
  * @param yieldEveryOps 0 보다 크면 SQLite VM 명령 이 개수마다, 호출 스레드가 가상 스레드일 때 캐리어를 내어 준다
- *   (§23 — JDK 21 `Thread.yield()`, JDK 25+ `LockSupport.parkNanos(1)`, §55).
- *   가상 스레드 여러 개가 쿼리를 쉬지 않고 돌릴 때 다른 가상 스레드가 캐리어를 못 얻어 굶는 것을 막는다. 0 = 끔.
+ *   (§23 — JDK 21 `Thread.yield()`, JDK 25+ `LockSupport.parkNanos(1)`, §55). 기본 1000 (§56).
+ *   가상 스레드 여러 개가 쿼리를 쉬지 않고 돌릴 때 다른 가상 스레드가 캐리어를 못 얻어 굶는 것을 막는다 — 끄면(0)
+ *   쉬지 않는 가상 스레드 쿼리가 캐리어 수만큼일 때 busy handler 에서 잠든 쓰기가 다시 돌지 못해 멈출 수 있다.
+ *   플랫폼 스레드에선 양보하지 않는다 (진행 콜백은 인터럽트 확인 §49 때문에 어차피 1000 명령마다 불린다).
  * @param attachDirs `ATTACH` 를 허용할 호스트 디렉터리 (§24). guest 경로가 호스트 절대 경로와 같아서
  *   `ATTACH '/abs/dir/other.db' AS o` 처럼 쓴다 (Windows 는 `/C:/dir/other.db` — [attachPath] 로 만든다). 기본은 DB 파일이 있는 디렉터리(guest `/db`)만. 붙인 파일도 소유권을 거치므로
  *   다른 DataSource 가 연 파일은 ATTACH 가 실패하고(SQLITE_BUSY), ATTACH 해 둔 동안엔 그 파일을 따로 열 수 없다.
@@ -157,7 +159,7 @@ data class SqliteOptions @JvmOverloads constructor(
     val jvmPageCache: Boolean = true,
     val fixedHeapMiB: Int? = null,
     val executor: java.util.concurrent.ExecutorService? = null,
-    val yieldEveryOps: Int = 0,
+    val yieldEveryOps: Int = 1000,
     val attachDirs: List<java.nio.file.Path> = emptyList(),
     val linearMemory: LinearMemory? = null,
     val memoryMode: MemoryMode = MemoryMode.default(),

@@ -137,3 +137,30 @@ Windows 에는 wasi-sdk 가 없어 재빌드를 Duet 이 맡는다.
 5. 결과 문서 "4차" 절, wasm·build.sh·BUILD.md 를 한 커밋으로 `duet/linux-verify` 에 푸시.
 
 남은 ~20% (`JvmVfsLocks.shmLock`·`JvmPageCache$CachedFile.write` 의 ReentrantLock, fsync) 는 Windows 쪽에서 본다 — 손대지 말 것.
+
+---
+
+# 6차 (2026-12-21) — 5차 I5 멈춤: 원인과 고침 (§55·§56), Linux 재확인
+
+5차 결과 잘 받았다. 맞춤 페이지 캐시(§54)는 `39849b6` 그대로 기본이 됐다. I5(일관성 테스트 4 vCPU 멈춤)는 Windows 에서
+`-Djdk.virtualThreadScheduler.parallelism=4` 로 재현해 원인을 잡았다.
+
+- 원인: 가상 스레드 캐리어 굶음. 쉬지 않는 읽기 가상 스레드 4개가 캐리어 4개를 다 쥐고, busy handler 에서 잠든 쓰기가 깨어나도
+  올라탈 캐리어가 없다 (busy_timeout 도 그 잠이 끝나야 센다). §53 은 원인이 아니고 원래 있던 걸 드러냈을 뿐.
+- `yieldEveryOps = 1000` 도 안 풀렸던 이유: **JDK 25+ 에서 `Thread.yield()`/`sleep(0)` 은 타이머로 깬 가상 스레드에 차례를 안 넘긴다.**
+  `LockSupport.parkNanos(1)` 은 넘긴다 (순수 Java 재현: 캐리어 4 + 회전 4, sleep(10) 깨어남 3초 — JDK 21 yield 190 / JDK 25·26 yield 0 /
+  parkNanos(1) 295). JDK 21 은 yield 로 된다.
+- 고침 (§55, `6618371`): `JvmVfsRuntime.vtYield()` — JDK 25+ `parkNanos(1)`, 21 `Thread.yield()`.
+  gradle test 가 `-Djdk.virtualThreadScheduler.parallelism` 을 테스트 JVM 에 넘긴다.
+- 기본값 (§56, 이번 커밋): `SqliteOptions.yieldEveryOps` 기본 **0 → 1000**. 진행 콜백은 원래도 인터럽트 확인(§49)으로 1000 명령마다
+  불렸으므로 플랫폼 스레드 비용은 없음 (양보는 `isVirtual` 일 때만). Windows `VtYieldBenchTest`: JDK 25 캐리어 4 에서 N=0 은
+  writer 30초에 135/1200, N=1000 은 450ms. 10만 행 스캔 비용은 ±4% (노이즈). 일관성 테스트는 이제 옵션 지정 없이 기본값으로 돈다.
+- Windows 결과: sqlite 221 (25·21)·jdbc 484 (25·21)·Spring 3·NATIVE 221/484 모두 실패 0. 캐리어 4 로 `FixedHeapTest` 3/0 (28초).
+
+## I. Linux 재확인 (4 vCPU 그대로, 기본 캐리어)
+
+1. `git pull` (이번 커밋 포함).
+2. 세 세트 + JDK 21 전체 — 특히 `FixedHeapTest` 일관성 테스트가 **아무 옵션 없이** 통과하는지 (I5 해소 확인).
+3. 벤치: `VtYieldBenchTest` (`-Dsqlol.bench=true`) JDK 25·21 각 1회 — 4 vCPU 에서 N=0 이 멈추고 N=1000 이 풀리는지, 비용 줄.
+   가능하면 `MemoryModeBenchTest` 3회 중앙값을 5차 표와 나란히 (기본값 1000 이 처리량을 깎지 않는지).
+4. 결과 문서 "6차" 절로 `duet/linux-verify` 에 푸시. 코드는 고치지 말고 자료만.

@@ -1278,7 +1278,7 @@ SQLite 전역 상태·C 힙·WASI fd 표가 커넥션마다 따로라 여러 프
   다른 가상 스레드(락을 기다리던 writer 등)가 다시 올라가지 못한다.
 - 처방: `SqliteOptions(yieldEveryOps = N)` / `JvmVfsRuntime(..., yieldEveryOps = N)`. 워커 커넥션마다 `sqlite3_progress_handler(db, N, xProgress, -1)`
   를 걸고, 호스트 `xProgress` 가 **호출 스레드가 가상 스레드일 때만** `Thread.yield()`. endive 는 순수 Java 라 wasm 실행 중에도 네이티브
-  프레임이 없어 그 지점에서 unmount 된다. 플랫폼 스레드에선 콜백만 불리고 양보하지 않는다. 기본 0 = 끔.
+  프레임이 없어 그 지점에서 unmount 된다. 플랫폼 스레드에선 콜백만 불리고 양보하지 않는다. 기본 0 = 끔 (§56 에서 1000 으로).
   사용자 progress handler(JDBC)가 걸려 있는 동안엔 그 간격으로 같은 양보를 하고, 해제하면 양보 전용으로 되돌린다.
 - 측정 (4코어, 캐리어 4, 가상 스레드 4 reader(쉬지 않고 `count(DISTINCT)`) + 4 writer × 300):
   | N | 커넥션별 메모리 모드 (§21) | 공유 메모리 기본 모드 |
@@ -2421,6 +2421,24 @@ PER_CONNECTION r=8 = 622 vs 770, SHARED 고정 8MiB r=8 = 646 vs 668. 고정 힙
 - 고침: `xProgress` 의 양보를 `JvmVfsRuntime.vtYield()` 로 — JDK 25+ 는 `parkNanos(1)`, 21 은 그대로 `Thread.yield()`.
   인터럽트 플래그가 서 있으면 parkNanos 는 바로 돌아오고 플래그를 지우지 않는다 (§49 그대로).
 - 테스트: 일관성 테스트에 `yieldEveryOps = 1000` — 쉬지 않는 가상 스레드 읽기가 캐리어 수만큼이면 앱도 이걸 켜야 한다 (§23).
-  기본값(0 = 끔)은 그대로: 양보는 사용자가 고르는 동작으로 둔다.
+  기본값은 이때 0(끔)으로 두었다가 §56 에서 1000 으로 바꿨다.
 - 결과 (Windows): 캐리어 4개로 sqlite 221 실패 0 (일관성 테스트 포함). 기본 캐리어로 sqlite 221 (JDK 25·21)·jdbc 484 (25·21)·Spring 3·
   NATIVE 락 sqlite 221·jdbc 484 모두 실패 0. 맞춤 페이지 캐시(§54) wasm 위.
+
+## §56. `yieldEveryOps` 기본값 1000 (2026-12-21, Windows)
+
+- 이유: §55 로 보면 끄고 두는 쪽이 함정이다. 쉬지 않는 가상 스레드 쿼리가 캐리어 수(보통 코어 수)만큼이면 busy handler 에서
+  잠든 쓰기가 다시 돌지 못해 사실상 멈춘다 (busy_timeout 도 그 잠이 끝나야 센다). 4 vCPU 컨테이너의 가상 스레드 앱이면 흔한 조건.
+- 숨은 동작이 아니다: `SqliteOptions.yieldEveryOps` 에 값이 보이고 0 으로 끈다. 결과·락 의미는 그대로, 스케줄링에만 관여.
+- 플랫폼 스레드는 영향 없음: 진행 콜백은 인터럽트 확인(§49) 때문에 원래부터 1000 명령마다 불렸다 (`INTERRUPT_CHECK_OPS`).
+  양보는 `isVirtual` 일 때만. 사용자 progress handler 를 걸어도 같은 콜백에서 양보하므로 슬롯 충돌 없음 (주기는 사용자 것).
+- 측정 (`VtYieldBenchTest`, 가상 스레드 writer 4 × 300건 + 쉬지 않는 reader 4; 비용 = 10만 행 스캔 1건):
+
+  | 조건 | N=0 writer | N=1000 writer | 스캔 플랫폼 N=0 → 1000 | 스캔 가상 N=0 → 1000 | N=100 가상 |
+  |---|---|---|---|---|---|
+  | JDK 25, 캐리어 24 | 701ms | 345ms | 315 → 313ms | 314 → 325ms | 365ms |
+  | JDK 25, 캐리어 4 | **30초에 135/1200** | 450ms | 313 → 307ms | 325 → 313ms | 356ms |
+  | JDK 21, 캐리어 24 | 758ms | 445ms | 293 → 288ms | 296 → 294ms | 318ms |
+
+  1000 의 비용은 노이즈 안 (±4%). 100 은 가상 스레드에서 +13~16% 라 기본으로는 과하다.
+- 테스트: 일관성 테스트는 이제 기본값으로 돈다 (`yieldEveryOps` 지정 제거).
