@@ -1,7 +1,9 @@
 import run.endive.build.time.compiler.Config
 import run.endive.build.time.compiler.Generator
 import run.endive.compiler.InterpreterFallback
+import java.io.DataInputStream
 import java.io.File
+import java.nio.ByteBuffer
 
 buildscript {
     repositories {
@@ -70,6 +72,17 @@ abstract class GenerateEndiveModules : DefaultTask() {
     @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)
     abstract val sqliteJvmWasm: org.gradle.api.file.RegularFileProperty
 
+    /**
+     * endive 의 함수 쪼개기 (§59) — 바이트코드 8000 을 넘는 함수(VDBE 실행기 등)를 작은 메서드로 나눈다.
+     * HotSpot 은 그보다 큰 메서드를 JIT 하지 않아 (`-XX:+DontCompileHugeMethods` 기본값) 안 나누면 인터프리터로만 돈다.
+     */
+    @get:org.gradle.api.tasks.Input
+    abstract val methodSplitting: org.gradle.api.provider.Property<Boolean>
+
+    /** 쪼갤 때 겨누는 조각 크기 (`endive.hugeMethodLimit`, endive 기본 8000). endive 는 크기를 어림하므로 8000 보다 낮춰 여유를 둔다. */
+    @get:org.gradle.api.tasks.Input
+    abstract val splitLimit: org.gradle.api.provider.Property<Int>
+
     @get:org.gradle.api.tasks.OutputDirectory
     abstract val outputClasses: org.gradle.api.file.DirectoryProperty
 
@@ -81,6 +94,8 @@ abstract class GenerateEndiveModules : DefaultTask() {
 
     @org.gradle.api.tasks.TaskAction
     fun generate() {
+        // Compiler 클래스가 로드될 때 한 번 읽는다 — 데몬이 이미 다른 값으로 로드했으면 바뀌지 않으므로 아래 checkMethodSizes 가 지킨다
+        System.setProperty("endive.hugeMethodLimit", splitLimit.get().toString())
         // 지운 모듈의 생성물이 남아 jar 에 실리지 않게 (§36: JvmVfsModuleSt 제거 후 실제로 남았다)
         listOf(outputClasses, outputSources, outputResources).forEach { d -> d.asFile.get().let { it.deleteRecursively(); it.mkdirs() } }
         generateOne(sqliteJvmWasm.asFile.get(), "com.example.wasm.JvmVfsModule")
@@ -95,6 +110,7 @@ abstract class GenerateEndiveModules : DefaultTask() {
             .withTargetWasmFolder(outputResources.asFile.get().toPath())
             .withInterpreterFallback(InterpreterFallback.FAIL)
             .withInterpretedFunctions(emptySet())
+            .withMethodSplitting(methodSplitting.get())
             .withModuleInterface(name)
             .build()
         val generator = Generator(config)
@@ -103,6 +119,47 @@ abstract class GenerateEndiveModules : DefaultTask() {
         generator.generateSources()
         generator.generateModuleInterface(name)
         disableInterruptPolling(outputClasses.asFile.get(), name)
+        if (methodSplitting.get()) checkMethodSizes(outputClasses.asFile.get())
+    }
+
+    /**
+     * §59: JIT 한도(8000)를 넘는 메서드가 남았으면 경고 — 그 메서드는 인터프리터로만 돈다. 정확성 문제는 아니라 실패시키지 않는다.
+     * ASM 은 코드 길이를 알려 주지 않아 클래스 파일의 Code 속성(code_length)을 직접 읽는다.
+     */
+    private fun checkMethodSizes(classes: File) {
+        val big = ArrayList<String>()
+        classes.walk().filter { it.extension == "class" }.forEach { f ->
+            DataInputStream(f.inputStream().buffered()).use { d ->
+                d.readInt(); d.readInt()
+                val n = d.readUnsignedShort(); val utf = HashMap<Int, String>()
+                var i = 1
+                while (i < n) {
+                    when (val tag = d.readUnsignedByte()) {
+                        1 -> utf[i] = d.readUTF()
+                        5, 6 -> { d.readLong(); i++ }
+                        7, 8, 16, 19, 20 -> d.readUnsignedShort()
+                        15 -> { d.readUnsignedByte(); d.readUnsignedShort() }
+                        3, 4, 9, 10, 11, 12, 17, 18 -> d.readInt()
+                        else -> error("상수 풀 태그 $tag: $f")
+                    }
+                    i++
+                }
+                d.skipNBytes(6); d.skipNBytes(2L * d.readUnsignedShort())
+                repeat(2) {   // 필드, 메서드 (필드에는 Code 가 없다)
+                    repeat(d.readUnsignedShort()) {
+                        d.readUnsignedShort(); val name = utf[d.readUnsignedShort()]; d.readUnsignedShort()
+                        repeat(d.readUnsignedShort()) {
+                            val attr = utf[d.readUnsignedShort()]; val body = d.readNBytes(d.readInt())
+                            if (attr == "Code") {
+                                val len = ByteBuffer.wrap(body).getInt(4)
+                                if (len > 8000) big += "$name=$len"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (big.isNotEmpty()) logger.warn("경고: JIT 한도(8000바이트)를 넘는 생성 메서드 ${big.size}개 — 인터프리터로만 돈다 (sqlol.splitLimit 을 낮춰 볼 것): $big")
     }
 
     /**
@@ -140,6 +197,9 @@ val generateWasmAot by tasks.registering(GenerateEndiveModules::class) {
     description = "endive build-time-compiler 를 인프로세스로 실행해 wasm → Java/클래스 생성"
 
     sqliteJvmWasm.set(layout.projectDirectory.file("chicory-aot/sqlite3-jvm.wasm"))
+    // 비교용으로 끄기: -Psqlol.methodSplitting=false
+    splitLimit.set(providers.gradleProperty("sqlol.splitLimit").map { it.toInt() }.orElse(6600))
+    methodSplitting.set(providers.gradleProperty("sqlol.methodSplitting").map { it.toBoolean() }.orElse(true))
     outputClasses.set(generatedClassDir)
     outputSources.set(generatedJavaDir)
     outputResources.set(generatedResourcesDir)

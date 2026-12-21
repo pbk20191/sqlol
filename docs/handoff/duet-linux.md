@@ -187,6 +187,9 @@ WAL 프레임 쓰기 합치기(17cd950)는 SQLite 쓰기 순서(페이지 먼저
 2. 세 세트 + JDK 21 전체.
 3. (선택) `WriterProfileBenchTest` (`-Dsqlol.bench=true`) — 이 브랜치 HEAD 와 `origin/wal-frame-combine` 을 같은 때 번갈아 2회씩:
    tx/s, **트랜잭션당 CPU**, "자기 시간(분류)" 줄. Linux 에서 합치기 효과가 얼마인지 기록용 (채택 여부와 무관).
+   **함수 쪼개기 비교 (BUILD §59, 이번에 가장 알고 싶은 것)**: `WriterProfileBenchTest` 와 `MemoryModeBenchTest` 를
+   `-Psqlol.methodSplitting=false` 와 기본(켬, 6600)으로 번갈아 2회씩, JDK 25 와 21 (`test21`) 에서. 값을 바꿀 때마다 `./gradlew --stop`.
+   트랜잭션당 CPU, "인터프리터로 돈 몫", 점 조회, 정렬을 적는다. 빌드 로그에 "JIT 한도" 경고가 없어야 한다.
 4. `MemoryModeBenchTest` 3회 중앙값 — 8차 표와 나란히 (특히 SHARED 1w+8r 쓰기).
 5. 스택 표본이 필요하면 간격을 1초 이상으로 (5ms 는 BUILD §58 이유로 쓰지 말 것) — 대신 스레드별 CPU 시간(`ThreadMXBean.getThreadCpuTime`)을 같이.
 6. 결과 문서 "9차" 절로 `duet/linux-verify` 에 푸시. 코드는 고치지 말고 자료만.

@@ -43,10 +43,15 @@ class WriterProfileBenchTest {
         }
     }
 
+    /** `func_N`, 또는 endive 함수 쪼개기(§59)의 조각 `chunkK_func_N`. */
+    private fun isWasm(f: jdk.jfr.consumer.RecordedFrame) = WASM.matches(f.method.name)
+
+    private companion object { val WASM = Regex("(chunk\\d+_)?func_\\d+") }
+
     private fun cat(f: jdk.jfr.consumer.RecordedFrame): String {
         val c = f.method.type.name; val m = f.method.name
         return when {
-            m.startsWith("func_") -> "wasm 코드"
+            isWasm(f) -> "wasm 코드"
             c.endsWith("HostFiles") || c.startsWith("sun.nio") || c.startsWith("java.nio") || c.contains("FileDispatcher") || c.contains("FileChannel") -> "파일 I/O"
             c.endsWith("PagedMemory") || c.contains("SegmentPage") || c.contains("Memory") -> "linear memory"
             c.contains("JvmPageCache") -> "JvmPageCache"
@@ -60,6 +65,7 @@ class WriterProfileBenchTest {
     private fun report(jfr: java.nio.file.Path, thread: String) {
         val self = HashMap<String, Int>(); val selfFrame = HashMap<String, Int>(); val incl = HashMap<String, Int>()
         val wasmSelf = HashMap<String, Int>(); val hostFromWasm = HashMap<String, Int>()
+        val interpreted = HashMap<String, Int>()   // JIT 되지 않은 채 돈 메서드 (§59)
         var total = 0; var native = 0; var gcMs = 0.0
         RecordingFile(jfr).use { rf ->
             while (rf.hasMoreEvents()) {
@@ -73,10 +79,11 @@ class WriterProfileBenchTest {
                 val top = fs[0]
                 self.merge(cat(top), 1, Int::plus)
                 selfFrame.merge("${top.method.type.name.substringAfterLast('.')}.${top.method.name}:${top.lineNumber}", 1, Int::plus)
-                if (top.method.name.startsWith("func_")) wasmSelf.merge(top.method.name, 1, Int::plus)
+                if (top.type == "Interpreted") interpreted.merge(top.method.name, 1, Int::plus)
+                if (isWasm(top)) wasmSelf.merge(top.method.name, 1, Int::plus)
                 fs.map { cat(it) }.toSet().forEach { incl.merge(it, 1, Int::plus) }
                 // wasm 에서 부른 호스트 함수 — 첫 func_ 프레임 바로 위 (호출된 쪽) 의 sqlol 프레임
-                val wi = fs.indexOfFirst { it.method.name.startsWith("func_") }
+                val wi = fs.indexOfFirst { isWasm(it) }
                 if (wi > 0) fs.subList(0, wi).lastOrNull { it.method.type.name.startsWith("org.example") }
                     ?.let { hostFromWasm.merge("${it.method.type.name.substringAfterLast('.')}.${it.method.name}", 1, Int::plus) }
             }
@@ -88,6 +95,7 @@ class WriterProfileBenchTest {
         sb.append("  wasm 에서 부른 호스트 (포함): ").append(hostFromWasm.entries.sortedByDescending { it.value }.take(12).joinToString { "${it.key}=${pct(it.value)}" }).append('\n')
         sb.append("  자기 프레임 상위:\n").append(selfFrame.entries.sortedByDescending { it.value }.take(25).joinToString("\n") { "    ${pct(it.value)} ${it.key}" }).append('\n')
         sb.append("  wasm 자기 함수 상위: ").append(wasmSelf.entries.sortedByDescending { it.value }.take(15).joinToString { "${it.key}=${pct(it.value)}" })
+        sb.append("\n  인터프리터로 돈 몫: ${pct(interpreted.values.sum())} — ").append(interpreted.entries.sortedByDescending { it.value }.take(8).joinToString { "${it.key}=${pct(it.value)}" })
         println(sb)
     }
 }

@@ -1095,6 +1095,7 @@ MemPage.aData). 페이지를 다른 슬롯으로 되살리면 PgHdr 를 무효�
   (비참조 칸은 null). 생성 exports 도 같은 규약(`gcAggSet(int, Object)` → `new Object[]{ null, arg1 }`).
 - 큰 함수: endive AOT 는 함수를 쪼개지 않는다. 너무 크면 인터프리터 폴백 또는 빌드 실패 — 이 레포는 `InterpreterFallback.FAIL` +
   인터프리트 집합 0 으로 `-O2` 빌드가 통과하므로 `sqlite3VdbeExec` 는 JVM 64KB 메서드 한계 안에 들어온다.
+  (§59 에서 바뀜: 64KB 안이라도 8000바이트를 넘으면 JIT 되지 않는다 — endive 1.3.1 의 `withMethodSplitting` 으로 쪼갠다.)
 
 ### C 문자열 경로 — `CStrings.kt` (core, §20 에서 `LinearStrings` 를 대체)
 - 처음엔 `LinearStrings` 가 `ByteArrayMemory` 의 페이지 배열을 리플렉션(`privateLookupIn`)으로 직접 읽었다. 내부 필드에 기대는 방식이라
@@ -2511,3 +2512,34 @@ linear memory 19% (`PagedMemory` 페이지 표 — §31 구조 비용), fsync 6%
   `FileChannel.write(ByteBuffer, long)` 뿐인데 인터럽트에 채널이 닫힌다. `-wal` 전용 채널 + 인터럽트 때 다시 열고 재시도는 락 면에서는
   안전하나 (SQLite 는 `-wal` 에 락을 걸지 않는다) 기대 이득이 `seek0` 몫 ~4% 라 보류. WAL 쓰기 순서(X+24 → X → X+4144)가
   이어지지 않아 seek 건너뛰기도 안 된다.
+
+## §59. endive 함수 쪼개기 — VDBE 실행기가 그동안 인터프리터로만 돌았다 (2026-12-22, Windows)
+
+**원인.** HotSpot 은 바이트코드 8000바이트를 넘는 메서드를 JIT 하지 않는다 (`-XX:+DontCompileHugeMethods` 기본값). 생성된 메서드 29개가
+8000 이상이었고, 그중 `func_201`(VDBE 실행기로 짐작)이 ~63KB, `func_137`(`sqlite3_str_vappendf`)이 ~16KB. JFR 프레임 종류로 보면 쓰기 표본의
+35% 가 인터프리터였다. AOT 가 바이트코드를 만들었다고 해서 기계어로 도는 것은 아니었다.
+
+**고침** (`build.gradle.kts`, `GenerateEndiveModules`)
+- `Config.withMethodSplitting(true)` (endive 1.3.1, 기본 꺼짐): 큰 함수를 `chunkK_func_N` 여러 개로 나눈다. wasm 은 그대로다.
+- endive 는 조각 크기를 어림해서 자른다. 기본 목표 8000 이면 조각 3개가 한도를 넘고, 하필 가장 뜨거운 `chunk1_func_201` 이 8480 이라
+  여전히 인터프리터로 돈다 (표본의 17%). 목표를 **6600** 으로 낮추면 (`endive.hugeMethodLimit`) 넘는 메서드가 0개.
+- 생성 뒤 실제 `code_length` 를 읽어 8000 을 넘는 메서드가 있으면 경고한다. `endive.hugeMethodLimit` 은 Compiler 클래스가 로드될 때 한 번만
+  읽으므로, 값을 바꿔 비교할 때는 `./gradlew --stop` 을 먼저 한다.
+- 비교용 스위치: `-Psqlol.methodSplitting=false`, `-Psqlol.splitLimit=N`.
+
+**측정** (번갈아 2회, JDK 25, 24코어; 쓰기 혼자는 `WriterProfileBenchTest`, 나머지는 `MemoryModeBenchTest` PER_CONNECTION)
+
+| | 끔 | 8000 | 7200 | **6600** |
+|---|---|---|---|---|
+| 쓰기 혼자 CPU/tx | 34.4 · 34.5µs | 26.2 · 25.9 | 19.7 · 19.5 | **19.7 · 20.0** |
+| 쓰기 혼자 tx/s | 26.4k · 27.0k | 34.2k · 34.6k | 45.0k · 44.5k | **44.3k · 44.0k** |
+| 인터프리터 몫 | 35% | 17% | 0% | **0%** |
+| 점 조회 | 11.8 · 11.7µs | 11.3 · 11.3 | 7.5 · 7.9 | **7.3 · 7.1** |
+| 20만 행 정렬 | 1359 · 1352ms | 1044 · 1045 | 374 · 361 | **364 · 369** |
+
+- 섞인 부하의 읽기는 1.5~2배쯤 (1w+8r: 306k·281k → 578k·487k q/s). 그 부하의 **쓰기는 빨라지지 않았다** (6.4k·5.5k → 4.4k·5.6k tx/s) — 편차가 커서 줄었다고도 단정 못 한다.
+- 이제 쓰기 CPU 는 파일 I/O 가 절반이다 (`write0` ~41%, `seek0` ~7%). §58 의 비중(I/O 30%, seek 4%)은 쪼개기 전 값.
+- Linux 와 JDK 21 의 성능은 아직 재지 않았다.
+- **seek 는 그대로 둔다** (§58 의 `FileChannel` 안 정정): 프레임 순서(4096 → 24)로 쓰는 작은 벤치에서 Windows 의 `FileChannel` 위치 지정 쓰기는
+  seek+write 보다 ~15% **느리다** (JBR 25: 6.4 대 5.5µs/프레임, OpenJDK 26·GraalVM 25·Corretto 21 도 같은 방향). seek 를 아예 없앤
+  하한도 ~0.6µs/프레임이라 얻을 것이 트랜잭션의 3~4%. 참고: JBR 의 `RandomAccessFile` 은 속이 `FileChannel` 이지만 인터럽트 상태에서도 닫히지 않는다 (확인함).
