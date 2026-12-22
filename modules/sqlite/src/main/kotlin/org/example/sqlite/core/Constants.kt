@@ -38,6 +38,8 @@ internal value class OpenFlags(val bits: Int) {
         val READONLY = OpenFlags(0x1)
         val READWRITE = OpenFlags(0x2)
         val CREATE = OpenFlags(0x4)
+        /** 커넥션 뮤텍스를 만들지 않는다 (SQLite 의 multi-thread 모드) — 한 커넥션의 직렬화는 [SqliteWorker.run] 의 락이 맡는다 (§61). */
+        val NOMUTEX = OpenFlags(0x8000)
         /** sqlite3_open 과 같은 기본 (READWRITE | CREATE). */
         val DEFAULT = READWRITE or CREATE
     }

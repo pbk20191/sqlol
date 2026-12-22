@@ -28,7 +28,7 @@ internal class SqliteWorker private constructor(
     private val session: Session,
     /**
      * per-child 직렬화 — child 의 `__stack_pointer` 는 하나라 동시 진입 금지. 재진입 가능해야 한다: UDF/훅 콜백이
-     * step 안에서 같은 커넥션으로 SQL 을 다시 실행할 수 있다. 커넥션별 런타임(child 없음)에선 main 인스턴스의 [JvmVfsRuntime.mainLock].
+     * step 안에서 같은 커넥션으로 SQL 을 다시 실행할 수 있다. SQLite 의 커넥션 뮤텍스는 끄므로(§61) 이 락이 유일한 직렬화다. 커넥션별 런타임(child 없음)에선 main 인스턴스의 [JvmVfsRuntime.mainLock].
      */
     private val lock: ReentrantLock = ReentrantLock(),
 ) {
@@ -182,7 +182,9 @@ internal class SqliteWorker private constructor(
         val db: Int
 
         init {
-            val rc = x.sqlite3OpenV2(sqlPtr(guestPath), pp, openFlags.bits, 0)
+            // NOMUTEX (§61): 이 db 를 쓰는 호출은 전부 [run] 의 락 아래다. 그 락을 거치지 않고 db 를 건드리는 코드를 넣으면 안 된다
+            // (유일한 예외 = 뮤텍스를 쓰지 않는 sqlite3_interrupt).
+            val rc = x.sqlite3OpenV2(sqlPtr(guestPath), pp, (openFlags or OpenFlags.NOMUTEX).bits, 0)
             db = mem.readInt(pp)
             if (rc != 0) throw SqliteNativeException(rc, "sqlite3_open($guestPath) rc=$rc")
         }

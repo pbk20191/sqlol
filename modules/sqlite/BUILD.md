@@ -1861,7 +1861,7 @@ NT 는 SHARED 범위 전체를 `LockFileEx` shared). Java `FileChannel.lock` 이
    다르면 DB 캐시 세대 증가(전체 무효화), salt 가 바뀌면 WAL 캐시도. WAL 프레임은 salt 가 같은 동안 커밋된 오프셋이 다시 쓰이지 않는다.
 3. **NO_THREADS 전문화의 이득이 없다** (이 기계에서 잡음 안). AOT 머신 한 벌(압축 ~0.95MB)·wasm 2MB 를 지울 수 있다. 남길 것 = main 인스턴스에서
    직접 실행 + 인터럽트 플래그 직접 쓰기 (child 인스턴스 생략 → 커넥션별 열기 비용·메모리 감소). 스레드 빌드에서 뮤텍스 비용이 문제면
-   커넥션별 런타임에 `SQLITE_CONFIG_MULTITHREAD`(코어 뮤텍스 유지, 커넥션 뮤텍스 끔 — 보조 정렬 스레드 안전) 후보.
+   커넥션별 런타임에 `SQLITE_CONFIG_MULTITHREAD`(코어 뮤텍스 유지, 커넥션 뮤텍스 끔 — 보조 정렬 스레드 안전) 후보. → §61 에서 열기 플래그(NOMUTEX)로 채택.
 4. **SHARED + HEAP 이 더는 무너지지 않는다**: §26 의 8r 붕괴(24k → 0.85k)는 줄무늬 락 HeapMemory 시절. §31 이후 HEAP = `SegmentPage`(힙
    `long[]`, VarHandle 원자 연산 락 없음) → SHARED 에서도 DIRECT 와 같거나 낫다. **모든 모드 기본을 HEAP 으로** 해도 된다. 힙 밖에 남는 건
    nativeLocking 의 `-shm` 매핑(≤ 8MiB) 뿐 — 다른 프로세스와 공유하려면 피할 수 없다.
@@ -2557,3 +2557,31 @@ int 마다 페이지 조회와 경계 검사를 한다.
 - **측정** (`WriterProfileBenchTest`, 번갈아 3회): 트랜잭션당 CPU 19.7·19.3·19.3µs → **17.3·17.3·17.2µs (~-11%)**. 체크섬은 표본의 ~2%(`Page.walSum`)로 줄었다.
   처리량은 fsync 편차에 묻혀 (44.2~45.4k → 43.8~48.8k tx/s) 늘었다고 단정하지 못한다.
 - 테스트: `WalChecksumTest` — 끼워졌는지, 페이지 종류 3가지에서 **원래 wasm 본문**과 메모리 전체가 같은지(무작위 2000회씩), 거절할 때 아무것도 안 쓰는지.
+
+## §61. 커넥션 뮤텍스 끔 (`SQLITE_OPEN_NOMUTEX`) + 네이티브 비교 + 읽기 프로파일 (2026-12-22, Windows)
+
+**네이티브와 비교** — 같은 3.55.0 아말감·같은 기능 옵션을 gcc 13.2 `-O2` 로 컴파일한 C 벤치. 단일 스레드 CPU 시간, WAL, synchronous=NORMAL.
+"전/후" 는 아래 뮤텍스 변경의 전/후 (번갈아 2회 평균), `ReaderProfileBenchTest`·`WriterProfileBenchTest`.
+
+| | 네이티브 | sqlol 전 | sqlol 후 | 후/네이티브 |
+|---|---|---|---|---|
+| 점 조회 (prepared) | 6.1µs | 4.97µs | **4.50µs** | 0.7배 |
+| 텍스트 인덱스 조회 | 9.6µs | 8.44µs | **7.84µs** | 0.8배 |
+| INSERT 자동 커밋 | 13.0µs | 17.2µs | **16.2µs** | 1.2배 |
+| 행 200개 × 4열 | 51.6µs | 444µs | **276µs** | 5.3배 |
+| 20만 행 sum | 14.6ms | 74ms | 74ms | 5배 |
+| 20만 행 정렬 | 42.4ms | 414ms | 420ms | 10배 |
+
+점 조회가 네이티브보다 빠른 건 코드가 빨라서가 아니라 OS 호출이 적어서로 보인다 (기본 JVM 락, 캐시 미스를 `JvmPageCache` 가 받음). NATIVE 락에선 줄어들 것 — 재지 않았다.
+
+**커넥션 뮤텍스.** 행 가져오기 프로파일의 상위 `func_2905`/`func_2907` 은 libc 의 `pthread_mutex_lock`/`unlock` 이었다. serialized 모드의 SQLite 는
+`sqlite3_column_*` 마다 커넥션 뮤텍스를 잡고 푸는데, 우리는 커넥션마다 `SqliteWorker.run` 의 `ReentrantLock` 으로 이미 직렬화한다.
+- **고침**: `Session` 이 커넥션을 `SQLITE_OPEN_NOMUTEX` 로 연다 (SQLite 가 지원하는 multi-thread 모드). 코어 뮤텍스(malloc·페이지 캐시·정렬 스레드)는 그대로.
+- **조건**: 한 커넥션을 두 스레드가 동시에 쓰지 않을 것. 점검한 것 — `s.x`/`s.db` 를 쓰는 코드는 전부 `run`/`submit` 안, 콜백(UDF·훅·가상 테이블)은 락을 쥔
+  그 스레드, 백업의 파일 쪽 db 는 같은 `submit` 안에서만, 닫기는 락 아래. 락 밖은 `interruptDb` 하나이고 `sqlite3_interrupt` 는 뮤텍스 없이 플래그만 쓴다.
+  애초에 인스턴스의 `__stack_pointer` 가 하나라 같은 인스턴스 동시 진입은 뮤텍스가 있어도 안전하지 않았다.
+- 테스트: `ConnectionSharingTest` — 한 커넥션을 스레드 8개가 읽고 쓰는 동안 다른 스레드가 cancel, 끝나고 값·`integrity_check` 확인 (두 메모리 모드).
+
+**해 보고 버린 것 — VDBE 조각 구성** (§59 의 조각 사이 이동을 줄이려고)
+- 안 쪼개고 `-XX:-DontCompileHugeMethods`: `func_201` 이 그래도 대부분 인터프리터로 돈다 (스캔 표본의 87%) → 스캔 401ms, 정렬 1621ms. 노드 한도를 늘려도 같다.
+- 조각 20000·40000 + 같은 옵션: 스캔 298·88ms. 조각 5000·3500·2500: 70~74ms 로 6600 과 편차 안. → **6600 유지**.
