@@ -157,12 +157,6 @@ public final class PagedMemory implements Memory {
     /** 경계 검사 없이 — 할당 안 된 칸은 null 이라 NPE/IOOBE 를 [wrap] 이 out of bounds 로 바꾼다 (핫패스 volatile 읽기 제거). */
     private Page page(int addr) { return pages[addr >>> PAGE_SHIFT]; }
 
-    /** {@code [addr, addr+len)} 이 통째로 들어 있는 페이지. 페이지를 걸치거나 할당 범위 밖이면 null. */
-    @Nullable Page pageOfRange(int addr, int len) {
-        int i = addr >>> PAGE_SHIFT;
-        return len > PAGE_SIZE - (addr & PAGE_MASK) || i >= pages.length ? null : pages[i];
-    }
-
     // ---- 벌크 ----
 
     @Override

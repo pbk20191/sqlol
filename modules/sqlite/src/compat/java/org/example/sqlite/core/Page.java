@@ -69,19 +69,6 @@ public abstract class Page {
         dst.write(dstOff, tmp, 0, len);
     }
 
-    /**
-     * WAL 체크섬 누적 ({@link WalChecksum}): {@code [off, off+len)} 의 LE int 쌍마다 {@code s1 += x + s2; s2 += y + s1}.
-     * {@code len} 은 8의 배수. 결과는 {@code s2 << 32 | s1}.
-     */
-    final long walSum(int off, int len, int s1, int s2) {
-        for (int end = off + len; off < end; off += 8) {
-            long v = get64(off);
-            s1 += (int) v + s2;
-            s2 += (int) (v >>> 32) + s1;
-        }
-        return ((long) s2 << 32) | (s1 & 0xFFFFFFFFL);
-    }
-
     private static final long LO = 0x0101010101010101L;
     private static final long HI = 0x8080808080808080L;
 
