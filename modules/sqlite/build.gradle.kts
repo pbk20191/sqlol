@@ -4,6 +4,7 @@ import run.endive.compiler.InterpreterFallback
 import java.io.DataInputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 
 buildscript {
     repositories {
@@ -119,7 +120,79 @@ abstract class GenerateEndiveModules : DefaultTask() {
         generator.generateSources()
         generator.generateModuleInterface(name)
         disableInterruptPolling(outputClasses.asFile.get(), name)
+        patchWalChecksum(outputClasses.asFile.get(), name)
         if (methodSplitting.get()) checkMethodSizes(outputClasses.asFile.get())
+    }
+
+    /**
+     * §60: 생성된 `walChecksumBytes` 맨 앞에 `if (WalChecksum.tryRun(...)) return;` 을 끼운다. 원래 본문은 그대로 남아 빠른 경로가 거절하면 돈다.
+     * wasm 에 이름이 없어(§50) 시그니처와 **명령열의 SHA-256** 으로 찾는다 — 함수 번호가 바뀌어도 찾고, 본문이 한 명령이라도 다르면 건드리지 않는다.
+     * 못 찾으면 느릴 뿐 틀리지 않으므로 경고만 한다 (`WalChecksumTest` 가 실패로 알린다). SQLite·clang·endive 를 올려 본문이 바뀌면
+     * 경고에 찍힌 후보가 `walChecksumBytes` 인지 눈으로 확인하고 지문을 갱신한다.
+     */
+    private fun patchWalChecksum(classes: File, name: String) {
+        val o = org.objectweb.asm.Opcodes.ASM9
+        val desc = "(IIIIILrun/endive/runtime/Memory;Lrun/endive/runtime/Instance;)V"
+        val candidates = ArrayList<String>(); var patched = 0
+        classes.walk().filter { it.name.startsWith(name.substringAfterLast('.') + "MachineFuncGroup_") }.forEach { f ->
+            val node = org.objectweb.asm.tree.ClassNode(o)
+            val reader = org.objectweb.asm.ClassReader(f.readBytes())
+            reader.accept(node, 0)
+            val hits = node.methods.filter { it.desc == desc && it.name.startsWith("func_") }.filter { m ->
+                val text = StringBuilder()
+                val labels = HashMap<org.objectweb.asm.tree.LabelNode, Int>()
+                for (i in m.instructions) if (i is org.objectweb.asm.tree.LabelNode) labels[i] = labels.size
+                for (i in m.instructions) when (i) {
+                    is org.objectweb.asm.tree.LabelNode -> text.append("L${labels[i]};")
+                    is org.objectweb.asm.tree.VarInsnNode -> text.append("${i.opcode} ${i.`var`};")
+                    is org.objectweb.asm.tree.IntInsnNode -> text.append("${i.opcode} ${i.operand};")
+                    is org.objectweb.asm.tree.LdcInsnNode -> text.append("${i.opcode} ${i.cst};")
+                    is org.objectweb.asm.tree.JumpInsnNode -> text.append("${i.opcode} ${labels[i.label]};")
+                    is org.objectweb.asm.tree.IincInsnNode -> text.append("${i.opcode} ${i.`var`} ${i.incr};")
+                    is org.objectweb.asm.tree.MethodInsnNode -> text.append("${i.opcode} ${i.name}${i.desc};")
+                    else -> if (i.opcode >= 0) text.append("${i.opcode};")
+                }
+                val hash = MessageDigest.getInstance("SHA-256").digest(text.toString().toByteArray())
+                    .joinToString("") { "%02x".format(it) }
+                // 경고용 후보: int 를 16번 넘게 읽고 다른 wasm 함수를 부르지 않는 것
+                val calls = m.instructions.filterIsInstance<org.objectweb.asm.tree.MethodInsnNode>()
+                if (calls.count { it.name == "memoryReadInt" } > 16 && calls.none { it.name.startsWith("func_") }) candidates += "${m.name}=$hash"
+                hash == WAL_CHECKSUM_SHA256
+            }
+            if (hits.isEmpty()) return@forEach
+            val targets = hits.map { it.name }.toSet()
+            val writer = org.objectweb.asm.ClassWriter(reader, 0)
+            reader.accept(object : org.objectweb.asm.ClassVisitor(o, writer) {
+                override fun visitMethod(access: Int, mName: String, d: String, sig: String?, ex: Array<String>?): org.objectweb.asm.MethodVisitor {
+                    val mv = super.visitMethod(access, mName, d, sig, ex)
+                    if (mName !in targets || d != desc) return mv
+                    patched++
+                    return object : org.objectweb.asm.MethodVisitor(o, mv) {
+                        override fun visitCode() {
+                            super.visitCode()
+                            for (i in 0..4) super.visitVarInsn(org.objectweb.asm.Opcodes.ILOAD, i)
+                            super.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 5)
+                            super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, "org/example/sqlite/core/WalChecksum", "tryRun",
+                                "(IIIIILrun/endive/runtime/Memory;)Z", false)
+                            val slow = org.objectweb.asm.Label()
+                            super.visitJumpInsn(org.objectweb.asm.Opcodes.IFEQ, slow)
+                            super.visitInsn(org.objectweb.asm.Opcodes.RETURN)
+                            super.visitLabel(slow)
+                            super.visitFrame(org.objectweb.asm.Opcodes.F_SAME, 0, null, 0, null)
+                        }
+                        override fun visitMaxs(stack: Int, locals: Int) = super.visitMaxs(maxOf(stack, 6), locals)
+                    }
+                }
+            }, 0)
+            f.writeBytes(writer.toByteArray())
+        }
+        check(patched <= 1) { "walChecksumBytes 지문이 ${patched}개 메서드와 맞음" }
+        if (patched == 0) logger.warn("경고: walChecksumBytes 를 못 찾아 빠른 경로를 끼우지 않았다 (느릴 뿐 결과는 같다). 후보: $candidates")
+    }
+
+    private companion object {
+        /** `walChecksumBytes` 생성 코드의 지문 — SQLite 3.55.0, wasi-sdk 35 -O2, endive 1.3.1. */
+        const val WAL_CHECKSUM_SHA256 = "51e7eace1ca658c68120144f9cf758def3b43b36ca706e3502ae47247e1df59b"
     }
 
     /**

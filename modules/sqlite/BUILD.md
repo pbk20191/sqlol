@@ -2543,3 +2543,17 @@ linear memory 19% (`PagedMemory` 페이지 표 — §31 구조 비용), fsync 6%
 - **seek 는 그대로 둔다** (§58 의 `FileChannel` 안 정정): 프레임 순서(4096 → 24)로 쓰는 작은 벤치에서 Windows 의 `FileChannel` 위치 지정 쓰기는
   seek+write 보다 ~15% **느리다** (JBR 25: 6.4 대 5.5µs/프레임, OpenJDK 26·GraalVM 25·Corretto 21 도 같은 방향). seek 를 아예 없앤
   하한도 ~0.6µs/프레임이라 얻을 것이 트랜잭션의 3~4%. 참고: JBR 의 `RandomAccessFile` 은 속이 `FileChannel` 이지만 인터럽트 상태에서도 닫히지 않는다 (확인함).
+
+## §60. WAL 체크섬 빠른 경로 (2026-12-22, Windows)
+
+§59 뒤 쓰기 표본의 ~17% 가 `walChecksumBytes`(`func_887` 3% + 거기서 부르는 `PagedMemory.readInt` 13~14%)였다. 4KB 페이지를 int 1024개로 읽으며
+int 마다 페이지 조회와 경계 검사를 한다.
+
+- **고침**: `WalChecksum.tryRun` — 페이지를 한 번만 찾고 8바이트씩 읽어 같은 식을 계산한다. 빌드(`patchWalChecksum`)가 생성된 `walChecksumBytes` 맨 앞에
+  `if (tryRun(...)) return;` 을 끼운다. SQLite C 코드와 wasm 은 그대로이고 **계산 결과·파일 형식·쓰기 순서도 그대로다.** 바이트 순서가 다르거나,
+  64바이트보다 작거나, 64KiB 페이지를 걸치거나, 메모리가 `PagedMemory` 가 아니면 원래 코드가 돈다.
+- **찾는 법**: wasm 에 이름이 없어(§50) 생성 명령열의 SHA-256 으로 찾는다. 본문이 한 명령이라도 다르면 건드리지 않고 경고한다 (느릴 뿐 결과는 같다).
+  SQLite·wasi-sdk·endive 를 올린 뒤 경고가 나거나 `WalChecksumTest` 가 실패하면, 찍힌 후보가 `walChecksumBytes` 인지 확인하고 `WAL_CHECKSUM_SHA256` 을 갱신한다.
+- **측정** (`WriterProfileBenchTest`, 번갈아 3회): 트랜잭션당 CPU 19.7·19.3·19.3µs → **17.3·17.3·17.2µs (~-11%)**. 체크섬은 표본의 ~2%(`Page.walSum`)로 줄었다.
+  처리량은 fsync 편차에 묻혀 (44.2~45.4k → 43.8~48.8k tx/s) 늘었다고 단정하지 못한다.
+- 테스트: `WalChecksumTest` — 끼워졌는지, 페이지 종류 3가지에서 **원래 wasm 본문**과 메모리 전체가 같은지(무작위 2000회씩), 거절할 때 아무것도 안 쓰는지.
